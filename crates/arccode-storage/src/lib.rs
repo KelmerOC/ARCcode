@@ -1,7 +1,12 @@
 //! External persistence primitives for ARCcode.
 //!
-//! All state, configuration, caches, and backups live in OS-standard
+//! All state, configuration, caches, databases, and backups live in OS-standard
 //! application directories via [`directories`], never inside user projects.
+
+pub mod db;
+pub mod drafts;
+pub mod memory;
+pub mod secrets;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -16,7 +21,7 @@ use directories::ProjectDirs;
 pub struct AppPaths {
     /// Directory for user configuration JSON (`settings.json`, `combos.json`, etc.).
     pub config_dir: PathBuf,
-    /// Directory for local data (SQLite DB, checkpoints, installed skills).
+    /// Directory for local data (`arccode.db`, checkpoints, installed skills).
     pub data_local_dir: PathBuf,
     /// Directory for ephemeral caches and redacted logs.
     pub cache_dir: PathBuf,
@@ -34,6 +39,35 @@ impl AppPaths {
             cache_dir: proj.cache_dir().to_path_buf(),
         })
     }
+
+    /// Builds an isolated [`AppPaths`] rooted under `base` (useful for tests/sandboxes).
+    pub fn from_root(base: &Path) -> Self {
+        Self {
+            config_dir: base.join("config"),
+            data_local_dir: base.join("data"),
+            cache_dir: base.join("cache"),
+        }
+    }
+
+    /// Path to `data_local_dir/arccode.db`.
+    pub fn db_path(&self) -> PathBuf {
+        self.data_local_dir.join("arccode.db")
+    }
+
+    /// Directory for redacted runtime logs (`cache_dir/logs`).
+    pub fn logs_dir(&self) -> PathBuf {
+        self.cache_dir.join("logs")
+    }
+
+    /// Directory for full command logs trimmed with Head+Tail (`cache_dir/truncated_outputs`).
+    pub fn truncated_outputs_dir(&self) -> PathBuf {
+        self.cache_dir.join("truncated_outputs")
+    }
+
+    /// Path to a versioned JSON config file in `config_dir`.
+    pub fn config_file(&self, name: &str) -> PathBuf {
+        self.config_dir.join(name)
+    }
 }
 
 /// Errors returned by storage and file migration operations.
@@ -47,6 +81,10 @@ pub enum StorageError {
     Json(serde_json::Error),
     /// Versioned schema validation or migration error.
     Schema(SchemaError),
+    /// SQLite database error.
+    Database(rusqlite::Error),
+    /// OS keyring error.
+    Keyring(String),
 }
 
 impl fmt::Display for StorageError {
@@ -58,6 +96,8 @@ impl fmt::Display for StorageError {
             Self::Io(err) => write!(f, "storage I/O error: {err}"),
             Self::Json(err) => write!(f, "storage JSON error: {err}"),
             Self::Schema(err) => write!(f, "storage schema error: {err}"),
+            Self::Database(err) => write!(f, "storage SQLite error: {err}"),
+            Self::Keyring(msg) => write!(f, "storage keyring error: {msg}"),
         }
     }
 }
@@ -65,10 +105,11 @@ impl fmt::Display for StorageError {
 impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ProjectDirsUnavailable => None,
+            Self::ProjectDirsUnavailable | Self::Keyring(_) => None,
             Self::Io(err) => Some(err),
             Self::Json(err) => Some(err),
             Self::Schema(err) => Some(err),
+            Self::Database(err) => Some(err),
         }
     }
 }
@@ -91,11 +132,52 @@ impl From<SchemaError> for StorageError {
     }
 }
 
+impl From<rusqlite::Error> for StorageError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Database(value)
+    }
+}
+
 /// Returns the deterministic `.bak` backup path for `path` (e.g. `settings.json.bak`).
 pub fn backup_path_for(path: &Path) -> PathBuf {
     let mut raw: OsString = path.as_os_str().to_os_string();
     raw.push(".bak");
     PathBuf::from(raw)
+}
+
+/// Writes full verbose command output under `cache_dir/truncated_outputs/<run_id>.log`
+/// so Head+Tail trimming never writes inside user project folders.
+pub fn write_truncated_output(
+    paths: &AppPaths,
+    run_id: &str,
+    content: &str,
+) -> Result<PathBuf, StorageError> {
+    let dir = paths.truncated_outputs_dir();
+    fs::create_dir_all(&dir)?;
+    let safe_id: String = run_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = dir.join(format!("{safe_id}.log"));
+    fs::write(&path, content)?;
+    Ok(path)
+}
+
+/// Reads a paginated slice of lines from a stored truncated output log.
+pub fn read_truncated_output_page(
+    path: &Path,
+    start_line: usize,
+    line_count: usize,
+) -> Result<String, StorageError> {
+    let content = fs::read_to_string(path)?;
+    let slice: Vec<&str> = content.lines().skip(start_line).take(line_count).collect();
+    Ok(slice.join("\n"))
 }
 
 /// Summary produced by [`migrate_json_file_with_backup`].
@@ -147,6 +229,14 @@ pub fn migrate_json_file_with_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::StorageDb;
+    use crate::drafts::{clear_draft, load_draft, save_draft};
+    use crate::memory::{
+        DEFAULT_MEMORY_TOKEN_BUDGET, MemoryScope, MemoryStatus, build_injected_memory_context,
+        mem_get_observation, mem_search, mem_timeline, set_memory_status, upsert_memory,
+    };
+    use crate::secrets::{InMemorySecretStore, SecretStore};
+    use arccode_core::cir::{CirMessage, ContentBlock, Role};
     use arccode_core::schema::{SchemaError, SchemaMigration};
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -249,5 +339,136 @@ mod tests {
         assert_eq!(report.backup_path, None);
         assert!(!dir.path.join("combos.json.bak").exists());
         assert_eq!(fs::read_to_string(&file_path).expect("read"), original);
+    }
+
+    #[test]
+    fn engram_three_layers_and_800_token_budget() {
+        let db = StorageDb::open_in_memory().expect("open sqlite in-memory");
+        let id1 = upsert_memory(
+            &db,
+            &MemoryScope::Project(String::from("arccode")),
+            "arch.core",
+            "Pure Core Boundary",
+            "arccode-core forbids UI, disk, network, and OS crates.",
+            "Full detail: cargo tree -e normal -p arccode-core must stay serde-only.",
+            1000,
+        )
+        .expect("upsert 1");
+        let id2 = upsert_memory(
+            &db,
+            &MemoryScope::Project(String::from("arccode")),
+            "arch.ui",
+            "Ink Nudge AA",
+            "All themes validate WCAG AA 4.5:1 text contrast.",
+            "OLED Black uses #000000 with nudged foregrounds.",
+            2000,
+        )
+        .expect("upsert 2");
+        assert_ne!(id1, id2);
+
+        // Layer 1 search
+        let hits = mem_search(&db, "Boundary", Some("arccode"), 5).expect("mem_search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].topic_key, "arch.core");
+
+        // Layer 2 timeline
+        let timeline = mem_timeline(&db, id1, 1, 1).expect("mem_timeline");
+        assert_eq!(timeline.len(), 2);
+
+        // Layer 3 full observation
+        let obs = mem_get_observation(&db, id1)
+            .expect("mem_get_observation")
+            .expect("obs exists");
+        assert!(obs.detail.contains("cargo tree"));
+
+        // Hygiene status excludes needs_review from default search
+        set_memory_status(&db, id1, MemoryStatus::NeedsReview).expect("set status");
+        let after_hide = mem_search(&db, "Boundary", Some("arccode"), 5).expect("search");
+        assert!(after_hide.is_empty());
+
+        // Budget <= 800 tokens enforced even with many entries
+        for i in 0..20 {
+            upsert_memory(
+                &db,
+                &MemoryScope::Global,
+                &format!("bulk.{i}"),
+                &format!("Bulk Memory {i}"),
+                &"Detailed context snippet ".repeat(12),
+                "Full body",
+                3000 + i,
+            )
+            .expect("bulk upsert");
+        }
+        let ctx = build_injected_memory_context(&db, "", Some("arccode"), 2000).expect("context");
+        assert!(ctx.len().div_ceil(4) <= DEFAULT_MEMORY_TOKEN_BUDGET);
+    }
+
+    #[test]
+    fn drafts_cir_secrets_and_zero_user_project_pollution() {
+        let user_project = TempDirGuard::new("user_proj");
+        let app_root = TempDirGuard::new("app_ext");
+        let paths = AppPaths::from_root(&app_root.path);
+
+        let db = StorageDb::open_external(&paths).expect("open external wal db");
+        db.upsert_thread("t1", "proj-hash", "MVP Thread", "build", 100)
+            .expect("upsert thread");
+        db.append_cir_message(
+            "t1",
+            &CirMessage {
+                id: 1,
+                role: Role::User,
+                blocks: vec![ContentBlock::Text {
+                    text: String::from("hello"),
+                }],
+                estimated_tokens: 2,
+                pinned: false,
+            },
+        )
+        .expect("append cir");
+        let loaded = db.load_cir_messages("t1").expect("load cir");
+        assert_eq!(loaded.len(), 1);
+
+        save_draft(&db, "t1", "unsent draft", 200).expect("save draft");
+        assert_eq!(
+            load_draft(&db, "t1").expect("load draft").as_deref(),
+            Some("unsent draft")
+        );
+        clear_draft(&db, "t1").expect("clear draft");
+        assert_eq!(load_draft(&db, "t1").expect("load cleared"), None);
+
+        let log_file = write_truncated_output(&paths, "run-42", "l1\nl2\nl3").expect("write log");
+        assert!(log_file.starts_with(&paths.cache_dir));
+        assert_eq!(
+            read_truncated_output_page(&log_file, 1, 2).expect("read page"),
+            "l2\nl3"
+        );
+
+        let secrets = InMemorySecretStore::default();
+        secrets
+            .set_secret("provider.openrouter", "sk-or-v1-secret")
+            .expect("set secret");
+        assert_eq!(
+            secrets
+                .get_secret("provider.openrouter")
+                .expect("get secret")
+                .as_deref(),
+            Some("sk-or-v1-secret")
+        );
+        secrets
+            .delete_secret("provider.openrouter")
+            .expect("delete secret");
+        assert_eq!(
+            secrets.get_secret("provider.openrouter").expect("deleted"),
+            None
+        );
+
+        // User project folder remains 100% untouched.
+        let project_entries: Vec<_> = fs::read_dir(&user_project.path)
+            .expect("read user project dir")
+            .collect();
+        assert!(
+            project_entries.is_empty(),
+            "ARCcode must never create files inside user project folder"
+        );
     }
 }
