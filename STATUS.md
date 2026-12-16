@@ -1,9 +1,9 @@
 # STATUS.md — Estado Vivo del Proyecto ARCcode
 
-> **Última actualización:** 2026-12-15  
+> **Última actualización:** 2026-12-16  
 > **Ruta oficial del repositorio:** `D:\Test-repos\LlmCode` *(100% de la documentación base, investigación, diagramas y auditoría residen aquí sin dependencias externas)*  
-> **Fase actual:** Pre-Fase 0 (Planificación y Auditoría Fase 5 completadas; 0 código fuente escrito)  
-> **Último tag verde (Win / macOS / Linux):** *(ninguno — pendiente cierre de Fase 0 `v0.0.0-foundation`)*
+> **Fase actual:** Fase 0 completada (`v0.0.0-foundation`); listo para iniciar Fase 1 (`v0.1.0-mvp`) tras confirmación  
+> **Último tag verde (Win / macOS / Linux):** `v0.0.0-foundation` *(checks locales en verde en Windows con `stable-x86_64-pc-windows-gnu`; CI Win/macOS/Linux + MSRV 1.91.0 configurado en `.github/workflows/ci.yml`)*
 
 ---
 
@@ -12,7 +12,7 @@
 | Fase | Tag objetivo | Estado | Resumen |
 | :--- | :--- | :--- | :--- |
 | **Planificación (Fases 1–5 + GitHub Top 10 / Multi-CLI)** | — | **Completado** | Investigación real (5 informes, incl. Top 10 GitHub y Multi-CLI Herdr), Plan Maestro, 5 diagramas, `ADR-001..011` y Auditoría `High`+`Neon`. |
-| **Fase 0: Cimientos** | `v0.0.0-foundation` | Pendiente | Workspace Rust `1.91+`, 5 crates esqueleto y CI multi-SO. |
+| **Fase 0: Cimientos** | `v0.0.0-foundation` | **Completado** | Workspace Rust `1.91+` (`edition = 2024`), 5 crates esqueleto, 5 traits base, `schema_version: 1` + migrador `.bak`, `scripts/check_policy.py` y CI multi-SO. |
 | **Fase 1: MVP Usable** | `v0.1.0-mvp` | Pendiente | `arccode-core`, `Build`/`Plan` (`Mod+Shift+B`), combos/CIR (499/evicción), Tier 1, `CREATE_NO_WINDOW`, `TabState::Unbuilt`, *Ink Nudge* AA, memoria Engram 3 capas. |
 | **Fase 2a: PTY, Mediador y Sandbox** | `v0.2a.0-sandbox-pty` | Pendiente | PTY (`alacritty_terminal`+IME+`ARCCODE_ENV=1`), proxy `axum`, Mediador 6 recursos, `/undo`/`/redo` + `tooBroad`, diffs `numstat`/`gix`, motor híbrido JSON/OSC, 2 CLIs. |
 | **Fase 2b: Multi-Agente y Orquestación** | `v0.2b.0-multiagent` | Pendiente | Vista Herdr (`PendingIdle`, `IdleSkip`, `AgentJobTracker`, `agent_blocked`, 100 ms pre-Enter, `--seq`, `explain`), Cola FIFO, `/grill-me`, `/swarm`, resto CLIs. |
@@ -38,6 +38,6 @@
 
 ## 3. Tareas en Curso y Bloqueos
 
-- **En curso:** Análisis profundo de GitHub Top 10 y Orquestación Multi-CLI (`Herdr` + `OpenCode` + `Gentle` + routers + `Agy`) integrado íntegramente en `docs/research/`, `docs/plan_maestro_arccode.md`, `docs/diagrams/`, `docs/phases/` y `ADR-011`; listo para auditoría rápida `High`+`Neon` y arranque de **Fase 0 (`v0.0.0-foundation`)**.
-- **Bloqueos abiertos:** Ninguno.
+- **En curso:** Fase 0 (`v0.0.0-foundation`) cerrada y verificada localmente en Windows; pendiente confirmación para iniciar **Fase 1 (`v0.1.0-mvp`)**.
+- **Bloqueos abiertos / Notas de entorno local:** En este host Windows, `stable-x86_64-pc-windows-msvc` (`1.96.1`) carece de `link.exe` (sin Visual Studio Build Tools C++), y en `PATH` `llvm-mingw` precede a `WinLibs mingw64`. Todos los checks locales pasaron con `stable-x86_64-pc-windows-gnu` (`1.99.0`) anteponiendo `WinLibs mingw64\bin` al `PATH` de sesión. La ejecución en macOS/Linux queda configurada en `.github/workflows/ci.yml` (pendiente de runner remoto).
 - **Regla operativa:** Todo commit/PR que cierre un hito debe actualizar este archivo en el mismo cambio (ver [`AGENTS.md`](AGENTS.md)).

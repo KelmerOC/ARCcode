@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/arccode-core",
+    "crates/arccode-runtime",
+    "crates/arccode-storage",
+    "crates/arccode-voice",
+    "crates/arccode-ui",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+authors = ["ARCcode Contributors"]
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal workspace crates
+arccode-core = { path = "crates/arccode-core" }
+arccode-runtime = { path = "crates/arccode-runtime" }
+arccode-storage = { path = "crates/arccode-storage" }
+arccode-voice = { path = "crates/arccode-voice" }
+arccode-ui = { path = "crates/arccode-ui" }
+
+# Closed dependency allowlist from DECISIONS.md (ADR-003)
+iced = { version = "0.14.0", features = ["canvas", "wgpu", "tiny-skia"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["stream", "rustls", "charset", "http2", "system-proxy"] }
+axum = "0.8.9"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+rmcp = { version = "3.15.0", features = ["client", "server", "macros", "transport-io"] }
+portable-pty = "0.9.0"
+alacritty_terminal = "0.26.0"
+notify = "9.0.0"
+gix = { version = "0.70.0", default-features = false }
+tiktoken-rs = "0.12.1"
+keyring = "4.2.0"
+notify-rust = "4.19.0"
+directories = "6.0.0"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Threading"] }
+libc = "0.2.191"
+cpal = "0.18.2"
+nnnoiseless = { version = "0.5.2", default-features = false }
