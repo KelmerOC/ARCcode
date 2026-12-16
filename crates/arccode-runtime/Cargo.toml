@@ -10,6 +10,10 @@ publish.workspace = true
 [dependencies]
 arccode-core = { workspace = true }
 arccode-storage = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tiktoken-rs = { workspace = true }
 tokio = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

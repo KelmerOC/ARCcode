@@ -1,5 +1,7 @@
 //! OS-specific primitives isolated from domain and UI crates.
 
+use std::process::Command;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -42,5 +44,17 @@ pub fn current_capabilities() -> PlatformCapabilities {
             process_creation_flags: 0,
             supports_posix_process_groups: false,
         }
+    }
+}
+
+/// Configures a background subprocess (`CREATE_NO_WINDOW` on Windows to avoid black console flashes).
+pub fn configure_background_command(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        windows::configure_background_command(cmd);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
     }
 }

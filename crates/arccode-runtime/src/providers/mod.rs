@@ -1,0 +1,375 @@
+//! Tier 1 LLM provider adapters and `reqwest 0.13.5` (`rustls`) streaming transport.
+
+pub mod ai_studio;
+pub mod cerebras;
+pub mod ollama;
+pub mod openrouter;
+
+use std::future::Future;
+use std::pin::Pin;
+
+use arccode_core::cir::{CirMessage, ContentBlock, Role};
+use arccode_core::router::HttpFailureKind;
+use reqwest::header::HeaderMap;
+use tokio::sync::mpsc;
+
+use crate::sse_parser::{SseItem, SseParser, inspect_sse_json_error};
+
+/// Supported Tier 1 provider identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    AiStudio,
+    OpenRouter,
+    Cerebras,
+    Ollama,
+}
+
+impl ProviderKind {
+    pub fn parse(id: &str) -> Option<Self> {
+        match id {
+            "ai_studio" => Some(Self::AiStudio),
+            "openrouter" => Some(Self::OpenRouter),
+            "cerebras" => Some(Self::Cerebras),
+            "ollama" => Some(Self::Ollama),
+            _ => None,
+        }
+    }
+}
+
+/// Outbound provider-agnostic turn request constructed from CIR.
+#[derive(Debug, Clone)]
+pub struct LlmRequest {
+    pub provider_id: String,
+    pub model_id: String,
+    pub account_id: String,
+    pub api_key: Option<String>,
+    /// Sticky session identifier preserved across failovers (`prompt caching`).
+    pub session_id: String,
+    pub messages: Vec<CirMessage>,
+    pub needs_tools: bool,
+    pub needs_json_schema: bool,
+}
+
+/// Normalized streaming chunk emitted by any provider adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamChunk {
+    TextDelta(String),
+    ReasoningDelta(String),
+    Keepalive,
+    ToolCall {
+        id: String,
+        name: String,
+        args_json: String,
+    },
+    Usage {
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    },
+    Done,
+}
+
+pub type StreamBoxFuture<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    mpsc::Receiver<Result<StreamChunk, HttpFailureKind>>,
+                    HttpFailureKind,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
+/// Injectable streaming LLM transport (`ReqwestLlmTransport` in prod, mock in tests).
+pub trait LlmTransport: Send + Sync {
+    fn send_stream<'a>(&'a self, request: &'a LlmRequest) -> StreamBoxFuture<'a>;
+}
+
+/// Production `reqwest 0.13.5` (`rustls`, 0 OpenSSL) streaming transport.
+#[derive(Debug, Clone)]
+pub struct ReqwestLlmTransport {
+    client: reqwest::Client,
+}
+
+impl Default for ReqwestLlmTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReqwestLlmTransport {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
+    }
+
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+}
+
+impl LlmTransport for ReqwestLlmTransport {
+    fn send_stream<'a>(&'a self, request: &'a LlmRequest) -> StreamBoxFuture<'a> {
+        Box::pin(async move {
+            let kind = ProviderKind::parse(&request.provider_id).ok_or_else(|| {
+                HttpFailureKind::BadRequest400 {
+                    context_overflow: false,
+                    message: format!("Unknown provider_id: {}", request.provider_id),
+                }
+            })?;
+
+            let req_builder = match kind {
+                ProviderKind::AiStudio => ai_studio::build_request(&self.client, request)?,
+                ProviderKind::OpenRouter => openrouter::build_request(&self.client, request)?,
+                ProviderKind::Cerebras => cerebras::build_request(&self.client, request)?,
+                ProviderKind::Ollama => ollama::build_request(&self.client, request),
+            };
+
+            let mut resp = req_builder.send().await.map_err(|err| {
+                if err.is_timeout() {
+                    HttpFailureKind::TtftTimeout
+                } else {
+                    HttpFailureKind::TransientUpstream { status: 503 }
+                }
+            })?;
+
+            let status = resp.status().as_u16();
+            if status != 200 {
+                let retry_after = parse_retry_after_secs(resp.headers());
+                let body = resp.text().await.unwrap_or_default();
+                return Err(classify_http_status(status, retry_after, &body));
+            }
+
+            let (tx, rx) = mpsc::channel(64);
+            tokio::spawn(async move {
+                let mut parser = SseParser::new();
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(bytes)) => {
+                            for item in parser.push_bytes(&bytes) {
+                                if !dispatch_sse_item(kind, item, &tx).await {
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            for item in parser.finish() {
+                                if !dispatch_sse_item(kind, item, &tx).await {
+                                    return;
+                                }
+                            }
+                            let _ = tx.send(Ok(StreamChunk::Done)).await;
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = tx
+                                .send(Err(HttpFailureKind::TransientUpstream { status: 502 }))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+            });
+
+            Ok(rx)
+        })
+    }
+}
+
+async fn dispatch_sse_item(
+    kind: ProviderKind,
+    item: SseItem,
+    tx: &mpsc::Sender<Result<StreamChunk, HttpFailureKind>>,
+) -> bool {
+    match item {
+        SseItem::Keepalive => tx.send(Ok(StreamChunk::Keepalive)).await.is_ok(),
+        SseItem::Event { data, .. } => {
+            let trimmed = data.trim();
+            if trimmed == "[DONE]" {
+                return tx.send(Ok(StreamChunk::Done)).await.is_ok();
+            }
+            if let Some((code, message)) = inspect_sse_json_error(trimmed) {
+                let _ = tx
+                    .send(Err(HttpFailureKind::EmbeddedErrorIn200 { code, message }))
+                    .await;
+                return false;
+            }
+            let chunks = match kind {
+                ProviderKind::AiStudio => ai_studio::parse_sse_data(trimmed),
+                ProviderKind::OpenRouter | ProviderKind::Cerebras | ProviderKind::Ollama => {
+                    parse_openai_sse_data(trimmed, kind == ProviderKind::Cerebras)
+                }
+            };
+            for chunk in chunks {
+                if tx.send(chunk).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Attaches a JSON body serialized via `serde_json` without requiring `reqwest/json`.
+pub fn with_json_body(
+    builder: reqwest::RequestBuilder,
+    payload: &serde_json::Value,
+) -> reqwest::RequestBuilder {
+    let body = serde_json::to_string(payload).unwrap_or_else(|_| String::from("{}"));
+    builder
+        .header("Content-Type", "application/json")
+        .body(body)
+}
+
+/// Converts CIR messages into OpenAI-compatible JSON message array.
+pub fn cir_to_openai_messages(messages: &[CirMessage]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|msg| {
+            let role = match msg.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            let text_joined: String = msg
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    ContentBlock::ToolResult {
+                        content,
+                        evicted: false,
+                        ..
+                    } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            serde_json::json!({
+                "role": role,
+                "content": text_joined,
+            })
+        })
+        .collect()
+}
+
+/// Parses OpenAI/OpenRouter/Cerebras/Ollama SSE JSON payloads into [`StreamChunk`]s.
+pub fn parse_openai_sse_data(
+    data: &str,
+    strict_tool_json: bool,
+) -> Vec<Result<StreamChunk, HttpFailureKind>> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+
+    if let Some(usage) = val.get("usage")
+        && let (Some(pt), Some(ct)) = (
+            usage.get("prompt_tokens").and_then(|v| v.as_u64()),
+            usage.get("completion_tokens").and_then(|v| v.as_u64()),
+        )
+    {
+        out.push(Ok(StreamChunk::Usage {
+            prompt_tokens: pt as usize,
+            completion_tokens: ct as usize,
+        }));
+    }
+
+    if let Some(choices) = val.get("choices").and_then(|v| v.as_array())
+        && let Some(first) = choices.first()
+        && let Some(delta) = first.get("delta")
+    {
+        if let Some(reasoning) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(|v| v.as_str())
+            && !reasoning.is_empty()
+        {
+            out.push(Ok(StreamChunk::ReasoningDelta(reasoning.to_string())));
+        }
+        if let Some(content) = delta.get("content").and_then(|v| v.as_str())
+            && !content.is_empty()
+        {
+            out.push(Ok(StreamChunk::TextDelta(content.to_string())));
+        }
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in tool_calls {
+                let id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("call_0")
+                    .to_string();
+                if let Some(func) = tc.get("function") {
+                    let name = func
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let args_json = func
+                        .get("arguments")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("{}")
+                        .to_string();
+                    if strict_tool_json
+                        && !args_json.is_empty()
+                        && serde_json::from_str::<serde_json::Value>(&args_json).is_err()
+                    {
+                        out.push(Err(HttpFailureKind::BadRequest400 {
+                            context_overflow: false,
+                            message: String::from(
+                                "Cerebras strict JSON tool-call validation failed",
+                            ),
+                        }));
+                        continue;
+                    }
+                    if !name.is_empty() {
+                        out.push(Ok(StreamChunk::ToolCall {
+                            id,
+                            name,
+                            args_json,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+pub fn classify_http_status(
+    status: u16,
+    retry_after_secs: Option<u64>,
+    body: &str,
+) -> HttpFailureKind {
+    match status {
+        499 => HttpFailureKind::ClientAborted499,
+        429 => HttpFailureKind::RateLimited429 { retry_after_secs },
+        401..=403 => HttpFailureKind::AuthOrBilling {
+            status,
+            reason: body.chars().take(200).collect(),
+        },
+        400 => {
+            let lower = body.to_ascii_lowercase();
+            let context_overflow = lower.contains("context")
+                || lower.contains("maximum")
+                || lower.contains("too many tokens");
+            HttpFailureKind::BadRequest400 {
+                context_overflow,
+                message: body.chars().take(200).collect(),
+            }
+        }
+        502 | 503 | 529 => HttpFailureKind::TransientUpstream { status },
+        _ => HttpFailureKind::TransientUpstream { status },
+    }
+}
