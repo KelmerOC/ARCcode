@@ -84,9 +84,9 @@ impl RuntimeEngine {
         let secrets: Arc<dyn SecretStore> = Arc::new(OsKeyringStore);
         let transport: Arc<dyn LlmTransport> = Arc::new(ReqwestLlmTransport::new());
         let fetcher: Arc<dyn ModelDiscoveryFetcher> = Arc::new(ReqwestDiscoveryFetcher::new());
-        Ok(Self::with_components_and_fetcher(
-            paths, db, secrets, transport, fetcher,
-        ))
+        let mut engine = Self::with_components_and_fetcher(paths, db, secrets, transport, fetcher);
+        engine.active_project_dir = detect_initial_project_dir();
+        Ok(engine)
     }
 
     /// Creates an isolated engine for headless/smoke tests using the default HTTP discovery fetcher.
@@ -194,6 +194,18 @@ impl RuntimeEngine {
         self.active_project_dir = Some(dir);
     }
 
+    pub fn active_project_dir(&self) -> Option<&PathBuf> {
+        self.active_project_dir.as_ref()
+    }
+
+    fn effective_project_dir(&self) -> String {
+        self.active_project_dir
+            .clone()
+            .or_else(detect_initial_project_dir)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
     pub fn catalog(&self) -> &CatalogDocument {
         &self.catalog
     }
@@ -282,6 +294,13 @@ impl RuntimeEngine {
             .flatten();
         if let Some(ref k) = api_key {
             self.redactor.register_secret(k);
+        }
+
+        if force_refresh {
+            let fp = key_fingerprint(api_key.as_deref());
+            let db_guard = self.db.lock().expect("db lock poisoned");
+            let _ = clear_paid_overrides_for_provider(&db_guard, provider_id, Some(&fp));
+            let _ = clear_key_verifications_for_provider(&db_guard, provider_id, Some(&fp));
         }
 
         let base_url = (provider_id == PROVIDER_OLLAMA).then(|| self.ollama_base_url.clone());
@@ -389,6 +408,20 @@ impl RuntimeEngine {
                 let db_guard = self.db.lock().expect("db lock poisoned");
                 let _ = clear_key_verifications_for_provider(&db_guard, provider_id, Some(&fp));
                 let _ = clear_paid_overrides_for_provider(&db_guard, provider_id, Some(&fp));
+                if let Ok(Some(mut reloaded)) = load_provider_catalog(
+                    &db_guard,
+                    provider_id,
+                    &fp,
+                    unix_now_ms_i64(),
+                    self.cache_ttl_ms,
+                ) {
+                    if let Some(prev) = self.provider_snapshots.get(provider_id) {
+                        reloaded.source = prev.source;
+                        reloaded.stale = prev.stale;
+                    }
+                    self.provider_snapshots
+                        .insert(provider_id.to_string(), reloaded);
+                }
             }
             self.router.clear_provider_paid_overrides(provider_id);
         }
@@ -400,22 +433,27 @@ impl RuntimeEngine {
             load_key_verifications_map(&db_guard, provider_id, &fp).unwrap_or_default()
         };
 
-        let mut queue: VecDeque<String> = self
+        let mut queue = self
             .provider_snapshots
             .get(provider_id)
-            .map(|snap| {
-                snap.models
-                    .iter()
-                    .filter(|m| {
-                        m.modality == ModelModality::ChatCode
-                            && !m.is_legacy_or_snapshot
-                            && m.pricing != ModelPricingTier::PaidOnly
-                    })
-                    .filter(|m| force_reprobe || !existing_verifs.contains_key(&m.model_id))
-                    .map(|m| m.model_id.clone())
-                    .collect()
-            })
+            .map(|snap| probe_candidates_for_snapshot(snap, force_reprobe, &existing_verifs))
             .unwrap_or_default();
+
+        if queue.is_empty()
+            && (force_reprobe
+                || self
+                    .provider_snapshots
+                    .get(provider_id)
+                    .is_none_or(|s| s.models.is_empty()))
+        {
+            self.refresh_provider_and_emit(provider_id, true, event_tx)
+                .await;
+            queue = self
+                .provider_snapshots
+                .get(provider_id)
+                .map(|snap| probe_candidates_for_snapshot(snap, force_reprobe, &existing_verifs))
+                .unwrap_or_default();
+        }
 
         if queue.is_empty() {
             let _ = event_tx
@@ -428,6 +466,22 @@ impl RuntimeEngine {
                     marked_paid: 0,
                 })
                 .await;
+            if force_reprobe {
+                let provider_label = provider_display_label(provider_id);
+                let detail = self
+                    .provider_snapshots
+                    .get(provider_id)
+                    .and_then(|s| s.last_error.as_deref())
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                let _ = event_tx
+                    .send(UiEvent::Notice {
+                        message: format!(
+                            "{provider_label}: no se encontraron modelos gratuitos candidatos para verificar{detail}."
+                        ),
+                    })
+                    .await;
+            }
             return;
         }
 
@@ -436,6 +490,8 @@ impl RuntimeEngine {
         let mut verified_free = 0usize;
         let mut marked_paid = 0usize;
         let mut marked_degraded = 0usize;
+        let mut inconclusive = 0usize;
+        let mut last_inconclusive_reason: Option<String> = None;
         let account_id = if provider_id == PROVIDER_OLLAMA {
             String::from("local")
         } else {
@@ -538,7 +594,13 @@ impl RuntimeEngine {
                         );
                         marked_degraded += 1;
                     }
-                    ModelProbeStatus::Inconclusive { .. } => {}
+                    ModelProbeStatus::Inconclusive { reason } => {
+                        inconclusive += 1;
+                        let clean_reason = self.redactor.redact(reason);
+                        if last_inconclusive_reason.is_none() {
+                            last_inconclusive_reason = Some(clean_reason);
+                        }
+                    }
                 }
                 checked += 1;
 
@@ -630,11 +692,29 @@ impl RuntimeEngine {
             .await;
 
         let provider_label = provider_display_label(provider_id);
+        let notice_msg = if verified_free == 0
+            && marked_degraded == 0
+            && marked_paid == 0
+            && inconclusive > 0
+        {
+            let reason = last_inconclusive_reason
+                .as_deref()
+                .unwrap_or("Error de autenticación o red");
+            format!(
+                "{provider_label}: verificación inconclusa ({inconclusive}/{total} — {reason})."
+            )
+        } else if inconclusive > 0 {
+            format!(
+                "{provider_label} verificado: {verified_free} ✓ gratis, {marked_degraded} ✕ no disponibles, {marked_paid} solo pago ocultos ({inconclusive} inconclusos)."
+            )
+        } else {
+            format!(
+                "{provider_label} verificado: {verified_free} ✓ gratis, {marked_degraded} ✕ no disponibles, {marked_paid} solo pago ocultos."
+            )
+        };
         let _ = event_tx
             .send(UiEvent::Notice {
-                message: format!(
-                    "{provider_label} verificado: {verified_free} ✓ gratis, {marked_degraded} ✕ no disponibles, {marked_paid} solo pago ocultos."
-                ),
+                message: notice_msg,
             })
             .await;
     }
@@ -701,14 +781,24 @@ impl RuntimeEngine {
                     self.active_project_dir = Some(PathBuf::from(raw_path));
                 }
             }
-            "terminal.toggle" | "terminal.spawn" => {
+            "terminal.toggle" | "terminal.spawn" | "terminal.restart" => {
                 let pane_id = cmd
                     .args
                     .get("pane_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("main-pty")
                     .to_string();
-                if let Some(existing) = self.active_ptys.get(&pane_id) {
+                let force_restart = cmd.id.0 == "terminal.restart"
+                    || cmd
+                        .args
+                        .get("force_restart")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                if force_restart {
+                    if let Some(old_pty) = self.active_ptys.remove(&pane_id) {
+                        kill_pty_fast(old_pty);
+                    }
+                } else if let Some(existing) = self.active_ptys.get(&pane_id) {
                     let snapshot = existing.snapshot();
                     let _ = event_tx
                         .send(UiEvent::TerminalSnapshotUpdated { snapshot })
@@ -735,11 +825,7 @@ impl RuntimeEngine {
                             .collect()
                     })
                     .unwrap_or(default_args);
-                let wt_dir = self
-                    .active_project_dir
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                let wt_dir = self.effective_project_dir();
                 let policy = SandboxPolicy::for_worktree(wt_dir, &pane_id);
                 match PtySession::spawn(
                     pane_id.clone(),
@@ -801,7 +887,7 @@ impl RuntimeEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("main-pty");
                 if let Some(pty) = self.active_ptys.remove(pane_id) {
-                    pty.kill();
+                    kill_pty_fast(pty);
                     let _ = event_tx
                         .send(UiEvent::TerminalExited {
                             pane_id: pane_id.to_string(),
@@ -822,11 +908,18 @@ impl RuntimeEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or(cli_id)
                     .to_string();
+                let force_restart = cmd
+                    .args
+                    .get("force_restart")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let cols = cmd.args.get("cols").and_then(|v| v.as_u64()).unwrap_or(96) as u16;
+                let rows = cmd.args.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
                 let bin_name = match cli_id {
                     "opencode" => "opencode",
                     _ => "claude",
                 };
-                if find_binary_in_path(bin_name).is_none() {
+                let Some(bin_path) = find_binary_in_path(bin_name) else {
                     let _ = event_tx
                         .send(UiEvent::Notice {
                             message: format!(
@@ -835,6 +928,9 @@ impl RuntimeEngine {
                         })
                         .await;
                     return;
+                };
+                if force_restart && let Some(old_pty) = self.active_ptys.remove(&pane_id) {
+                    kill_pty_fast(old_pty);
                 }
                 if let Err(err) = self.ensure_proxy_started().await {
                     let _ = event_tx
@@ -846,23 +942,20 @@ impl RuntimeEngine {
                     return;
                 }
                 let proxy_url = self.proxy_server.as_ref().map(|p| p.base_url.clone());
-                let wt_dir = self
-                    .active_project_dir
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                let wt_dir = self.effective_project_dir();
                 let home = std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
                     .ok();
                 let policy =
                     policy_for_pilot_cli(cli_id, &wt_dir, &pane_id, proxy_url, home.as_deref());
+                let (spawn_prog, spawn_args) = resolve_cli_spawn_command(&bin_path);
                 match PtySession::spawn(
                     pane_id.clone(),
                     &policy,
-                    bin_name,
-                    &[],
-                    96,
-                    24,
+                    &spawn_prog,
+                    &spawn_args,
+                    cols,
+                    rows,
                     Some(event_tx.clone()),
                 ) {
                     Ok(pty) => {
@@ -1016,7 +1109,7 @@ impl RuntimeEngine {
                 let pty_ids: Vec<String> = self.active_ptys.keys().cloned().collect();
                 for pid in pty_ids {
                     if let Some(pty) = self.active_ptys.remove(&pid) {
-                        pty.kill();
+                        kill_pty_fast(pty);
                         let _ = event_tx
                             .send(UiEvent::TerminalExited {
                                 pane_id: pid,
@@ -1514,7 +1607,7 @@ impl RuntimeEngine {
                     .is_some_and(|k| !k.trim().is_empty());
                 if !has_key {
                     return Err(format!(
-                        "{}. Agrégala en Ajustes (⚙) antes de enviar mensajes.",
+                        "{}. Agrégala en Ajustes antes de enviar mensajes.",
                         missing_key_message(provider_id, true)
                     ));
                 }
@@ -1551,7 +1644,7 @@ impl RuntimeEngine {
 
         if combo.candidates.is_empty() {
             return Err(String::from(
-                "No hay ningún proveedor configurado con modelos reales disponibles. Abre Ajustes (⚙) e ingresa una API key (Google AI Studio, OpenRouter o Cerebras) o inicia Ollama.",
+                "No hay ningún proveedor configurado con modelos reales disponibles. Abre Ajustes e ingresa una API key (Google AI Studio, OpenRouter o Cerebras) o inicia Ollama.",
             ));
         }
 
@@ -1799,6 +1892,109 @@ impl RuntimeEngine {
             }
         }
     }
+}
+
+fn probe_candidates_for_snapshot(
+    snap: &ProviderCatalogSnapshot,
+    force_reprobe: bool,
+    existing_verifs: &HashMap<String, KeyVerificationEntry>,
+) -> VecDeque<String> {
+    snap.models
+        .iter()
+        .filter(|m| {
+            m.modality == ModelModality::ChatCode
+                && !m.is_legacy_or_snapshot
+                && m.pricing != ModelPricingTier::PaidOnly
+        })
+        .filter(|m| force_reprobe || !existing_verifs.contains_key(&m.model_id))
+        .map(|m| m.model_id.clone())
+        .collect()
+}
+
+fn kill_pty_fast(pty: PtySession) {
+    pty.kill();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || drop(pty));
+    }
+}
+
+fn resolve_cli_spawn_command(bin_path: &std::path::Path) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    {
+        let lower = bin_path.to_string_lossy().to_ascii_lowercase();
+        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            return (
+                String::from("cmd.exe"),
+                vec![String::from("/C"), bin_path.to_string_lossy().to_string()],
+            );
+        }
+    }
+    (bin_path.to_string_lossy().to_string(), Vec::new())
+}
+
+fn find_project_ancestor(start: &std::path::Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if dir.join("Cargo.toml").is_file() || dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn is_target_build_subdir(dir: &std::path::Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    norm.ends_with("/target/release")
+        || norm.ends_with("/target/debug")
+        || norm.ends_with("/target")
+}
+
+fn is_home_or_system_dir(dir: &std::path::Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if norm.ends_with("/windows/system32") || norm.ends_with("/windows/syswow64") {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let home_norm = PathBuf::from(home)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !home_norm.is_empty() && norm == home_norm {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the initial active project directory so the embedded PTY opens inside
+/// the active repository/workspace rather than `$HOME` or `target/release`.
+pub fn detect_initial_project_dir() -> Option<PathBuf> {
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(proj) = find_project_ancestor(&cwd) {
+            return Some(proj);
+        }
+        if !is_target_build_subdir(&cwd) && !is_home_or_system_dir(&cwd) {
+            return Some(cwd);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+        && let Some(proj) = find_project_ancestor(parent)
+    {
+        return Some(proj);
+    }
+    std::env::current_dir()
+        .ok()
+        .filter(|d| !is_home_or_system_dir(d))
 }
 
 fn provider_display_label(provider_id: &str) -> &str {

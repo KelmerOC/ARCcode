@@ -2465,4 +2465,226 @@ mod tests {
             "v1\n"
         );
     }
+
+    #[tokio::test]
+    async fn openrouter_verify_free_models_probes_discovered_models_after_stale_paid_overrides() {
+        use std::sync::Mutex as StdMutex;
+
+        use arccode_core::model_discovery::{
+            ModelProbeStatus, PROVIDER_OPENROUTER, key_fingerprint, parse_openrouter_models,
+        };
+        use arccode_storage::db::StorageDb;
+        use arccode_storage::model_cache::mark_model_paid_only;
+
+        use crate::discovery::{DiscoveryBoxFuture, ModelDiscoveryFetcher, ProbeBoxFuture};
+        use crate::engine::RuntimeEngine;
+
+        struct OpenRouterMockFetcher {
+            probed_models: StdMutex<Vec<String>>,
+            return_401: bool,
+        }
+
+        impl ModelDiscoveryFetcher for OpenRouterMockFetcher {
+            fn fetch_models<'a>(
+                &'a self,
+                provider_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> DiscoveryBoxFuture<'a> {
+                Box::pin(async move {
+                    if provider_id == PROVIDER_OPENROUTER {
+                        let payload = serde_json::json!({
+                            "data": [
+                                {
+                                    "id": "openrouter/free",
+                                    "name": "Free Models Router",
+                                    "context_length": 200000,
+                                    "pricing": { "prompt": "0", "completion": "0" }
+                                },
+                                {
+                                    "id": "qwen/qwen3-coder:free",
+                                    "name": "Qwen 3 Coder (free)",
+                                    "context_length": 262144,
+                                    "pricing": { "prompt": "0", "completion": "0" }
+                                },
+                                {
+                                    "id": "meta-llama/llama-3.3-70b-2025-05:free",
+                                    "name": "Llama 3.3 70B (free)",
+                                    "context_length": 131072,
+                                    "pricing": { "prompt": "0", "completion": "0" }
+                                },
+                                {
+                                    "id": "anthropic/claude-opus-4",
+                                    "name": "Claude Opus 4",
+                                    "context_length": 200000,
+                                    "pricing": { "prompt": "0.000015", "completion": "0.000075" }
+                                }
+                            ]
+                        });
+                        return Ok(parse_openrouter_models(&payload));
+                    }
+                    Ok(Vec::new())
+                })
+            }
+
+            fn probe_model_free_tier<'a>(
+                &'a self,
+                _provider_id: &'a str,
+                model_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> ProbeBoxFuture<'a> {
+                Box::pin(async move {
+                    self.probed_models
+                        .lock()
+                        .expect("lock")
+                        .push(model_id.to_string());
+                    if self.return_401 {
+                        return ModelProbeStatus::Inconclusive {
+                            reason: String::from("HTTP 401: Unauthorized"),
+                        };
+                    }
+                    ModelProbeStatus::VerifiedFree
+                })
+            }
+        }
+
+        let temp = TempDirGuard::new("openrouter_reprobe");
+        let paths = AppPaths::from_root(&temp.path);
+        let db = StorageDb::open_external(&paths).expect("db");
+        let key = "sk-or-v1-mock-test";
+        let fp = key_fingerprint(Some(key));
+        // Pre-seed stale PaidOnly overrides for all free OpenRouter models to simulate regression scenario.
+        for mid in [
+            "openrouter/free",
+            "qwen/qwen3-coder:free",
+            "meta-llama/llama-3.3-70b-2025-05:free",
+        ] {
+            mark_model_paid_only(&db, PROVIDER_OPENROUTER, mid, &fp, "old quota", 1_000)
+                .expect("seed override");
+        }
+
+        let secrets = Arc::new(InMemorySecretStore::default());
+        secrets
+            .set_secret("provider.openrouter", key)
+            .expect("set secret");
+        let transport: Arc<dyn LlmTransport> = Arc::new(MockTransport::new(vec![]));
+        let fetcher_impl = Arc::new(OpenRouterMockFetcher {
+            probed_models: StdMutex::new(Vec::new()),
+            return_401: false,
+        });
+        let fetcher: Arc<dyn ModelDiscoveryFetcher> = fetcher_impl.clone();
+
+        let mut engine = RuntimeEngine::with_components_and_fetcher(
+            paths.clone(),
+            db,
+            secrets,
+            transport,
+            fetcher,
+        );
+        engine.set_probe_delay_ms(0);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("models.refresh"),
+                    args: serde_json::json!({ "provider_id": PROVIDER_OPENROUTER, "force": true }),
+                },
+                &ev_tx,
+            )
+            .await;
+
+        let probed = fetcher_impl.probed_models.lock().expect("lock").clone();
+        assert_eq!(
+            probed.len(),
+            3,
+            "All 3 free OpenRouter models (including dated :free) must be probed"
+        );
+
+        let mut notices = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let UiEvent::Notice { message } = ev {
+                notices.push(message);
+            }
+        }
+        assert!(
+            notices.iter().any(|m| {
+                m.contains(
+                    "OpenRouter verificado: 3 ✓ gratis, 0 ✕ no disponibles, 0 solo pago ocultos.",
+                )
+            }),
+            "Unexpected notices: {notices:?}"
+        );
+        assert!(
+            !notices
+                .iter()
+                .any(|m| m.contains("0 ✓ gratis, 0 ✕ no disponibles, 0 solo pago ocultos")),
+            "Must never regress to 0/0/0: {notices:?}"
+        );
+
+        // Also ensure Inconclusive probes never report misleading 0/0/0.
+        let db2 = StorageDb::open_in_memory().expect("db2");
+        let secrets2 = Arc::new(InMemorySecretStore::default());
+        secrets2
+            .set_secret("provider.openrouter", key)
+            .expect("set secret2");
+        let fetcher2: Arc<dyn ModelDiscoveryFetcher> = Arc::new(OpenRouterMockFetcher {
+            probed_models: StdMutex::new(Vec::new()),
+            return_401: true,
+        });
+        let mut engine2 = RuntimeEngine::with_components_and_fetcher(
+            paths,
+            db2,
+            secrets2,
+            Arc::new(MockTransport::new(vec![])),
+            fetcher2,
+        );
+        engine2.set_probe_delay_ms(0);
+        let (ev_tx2, mut ev_rx2) = mpsc::channel(32);
+        engine2
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("models.verify_free"),
+                    args: serde_json::json!({ "provider_id": PROVIDER_OPENROUTER }),
+                },
+                &ev_tx2,
+            )
+            .await;
+        let mut notices2 = Vec::new();
+        while let Ok(ev) = ev_rx2.try_recv() {
+            if let UiEvent::Notice { message } = ev {
+                notices2.push(message);
+            }
+        }
+        assert!(
+            notices2
+                .iter()
+                .any(|m| m.contains("verificación inconclusa")),
+            "Inconclusive probes should explain why instead of 0/0/0: {notices2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pty_session_resize_propagates_cols_and_rows_to_snapshot() {
+        use crate::pty::{PtySession, default_interactive_shell};
+        use arccode_core::sandbox::SandboxPolicy;
+
+        let proj = TempDirGuard::new("pty_resize");
+        let policy =
+            SandboxPolicy::for_worktree(proj.path.to_string_lossy().to_string(), "resize-pty");
+        let (prog, args) = default_interactive_shell();
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+
+        let pty = PtySession::spawn("resize-pty", &policy, &prog, &args, 80, 24, Some(ev_tx))
+            .expect("spawn pty");
+        assert_eq!(pty.snapshot().cols, 80);
+        assert_eq!(pty.snapshot().rows, 24);
+
+        pty.resize(120, 40).expect("resize pty");
+        let resized = pty.snapshot();
+        assert_eq!(resized.cols, 120);
+        assert_eq!(resized.rows, 40);
+        pty.kill();
+    }
 }

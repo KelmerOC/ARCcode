@@ -4,14 +4,16 @@
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::time::Duration;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::Config as TermConfig;
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config as TermConfig, TermMode};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 
 #[derive(Debug, Clone, Copy)]
 struct PtyDimensions {
@@ -34,9 +36,11 @@ impl Dimensions for PtyDimensions {
 }
 use arccode_core::UiEvent;
 use arccode_core::agent_detect::OscSignal;
-use arccode_core::sandbox::{SandboxPolicy, TerminalSnapshot};
+use arccode_core::sandbox::{
+    SandboxPolicy, TerminalCellSpan, TerminalColor, TerminalSnapshot, TerminalStyledRow,
+};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::platform::{ProcessTreeHandle, SCRUBBED_SECRET_ENV_VARS};
 
@@ -44,7 +48,7 @@ use crate::platform::{ProcessTreeHandle, SCRUBBED_SECRET_ENV_VARS};
 struct PtyEventProxy {
     title: Arc<Mutex<String>>,
     latest_osc: Arc<Mutex<Option<OscSignal>>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    input_tx: std_mpsc::Sender<Vec<u8>>,
 }
 
 impl EventListener for PtyEventProxy {
@@ -64,14 +68,74 @@ impl EventListener for PtyEventProxy {
                 }
             }
             TermEvent::PtyWrite(reply) => {
-                if let Ok(mut w) = self.writer.lock() {
-                    let _ = w.write_all(reply.as_bytes());
-                    let _ = w.flush();
-                }
+                let _ = self.input_tx.send(reply.into_bytes());
             }
             _ => {}
         }
     }
+}
+
+/// Maps an `alacritty_terminal` VTE color into `(TerminalColor, is_dim)`.
+pub fn map_vte_color(c: Color) -> (TerminalColor, bool) {
+    match c {
+        Color::Spec(rgb) => (TerminalColor::Rgb(rgb.r, rgb.g, rgb.b), false),
+        Color::Indexed(idx) => (TerminalColor::Indexed(idx), false),
+        Color::Named(named) => match named {
+            NamedColor::Black => (TerminalColor::Indexed(0), false),
+            NamedColor::Red => (TerminalColor::Indexed(1), false),
+            NamedColor::Green => (TerminalColor::Indexed(2), false),
+            NamedColor::Yellow => (TerminalColor::Indexed(3), false),
+            NamedColor::Blue => (TerminalColor::Indexed(4), false),
+            NamedColor::Magenta => (TerminalColor::Indexed(5), false),
+            NamedColor::Cyan => (TerminalColor::Indexed(6), false),
+            NamedColor::White => (TerminalColor::Indexed(7), false),
+            NamedColor::BrightBlack => (TerminalColor::Indexed(8), false),
+            NamedColor::BrightRed => (TerminalColor::Indexed(9), false),
+            NamedColor::BrightGreen => (TerminalColor::Indexed(10), false),
+            NamedColor::BrightYellow => (TerminalColor::Indexed(11), false),
+            NamedColor::BrightBlue => (TerminalColor::Indexed(12), false),
+            NamedColor::BrightMagenta => (TerminalColor::Indexed(13), false),
+            NamedColor::BrightCyan => (TerminalColor::Indexed(14), false),
+            NamedColor::BrightWhite => (TerminalColor::Indexed(15), false),
+            NamedColor::DimBlack => (TerminalColor::Indexed(0), true),
+            NamedColor::DimRed => (TerminalColor::Indexed(1), true),
+            NamedColor::DimGreen => (TerminalColor::Indexed(2), true),
+            NamedColor::DimYellow => (TerminalColor::Indexed(3), true),
+            NamedColor::DimBlue => (TerminalColor::Indexed(4), true),
+            NamedColor::DimMagenta => (TerminalColor::Indexed(5), true),
+            NamedColor::DimCyan => (TerminalColor::Indexed(6), true),
+            NamedColor::DimWhite => (TerminalColor::Indexed(7), true),
+            NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => {
+                (TerminalColor::DefaultFg, false)
+            }
+            NamedColor::DimForeground => (TerminalColor::DefaultFg, true),
+            NamedColor::Background => (TerminalColor::DefaultBg, false),
+        },
+    }
+}
+
+/// Feeds raw VT100/ANSI bytes into an isolated in-memory `Term` and returns its [`TerminalSnapshot`].
+/// Useful for deterministic unit tests of ANSI 16/256/RGB colors, `INVERSE`, `DECCKM`, and alt screen.
+pub fn snapshot_from_vt_bytes(
+    pane_id: &str,
+    cols: u16,
+    rows: u16,
+    bytes: &[u8],
+) -> TerminalSnapshot {
+    let (tx, _rx) = std_mpsc::channel();
+    let proxy = PtyEventProxy {
+        title: Arc::new(Mutex::new(String::new())),
+        latest_osc: Arc::new(Mutex::new(None)),
+        input_tx: tx,
+    };
+    let dims = PtyDimensions {
+        columns: usize::from(cols.max(20)),
+        screen_lines: usize::from(rows.max(5)),
+    };
+    let mut term = Term::new(TermConfig::default(), &dims, proxy.clone());
+    let mut processor: Processor = Processor::new();
+    processor.advance(&mut term, bytes);
+    build_snapshot(pane_id, &term, &proxy, 1)
 }
 
 /// Returns the platform's default interactive shell command (`cmd.exe` on Windows, `$SHELL`/`sh` on Unix).
@@ -94,18 +158,22 @@ pub fn default_interactive_shell() -> (String, Vec<String>) {
 pub struct PtySession {
     pub pane_id: String,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    input_tx: Mutex<Option<std_mpsc::Sender<Vec<u8>>>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     term: Arc<Mutex<Term<PtyEventProxy>>>,
     proxy: PtyEventProxy,
     tree_handle: ProcessTreeHandle,
     content_seq: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
+    dirty: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    suppress_exit_event: Arc<AtomicBool>,
 }
 
 impl PtySession {
     /// Spawns a sandboxed interactive PTY process with `ARCCODE_ENV=1`, `ARCCODE_PANE_ID`,
-    /// scrubbed host API keys, and optional `UiEvent::TerminalSnapshotUpdated` streaming.
+    /// scrubbed host API keys, dedicated non-blocking writer with immediate `flush()`,
+    /// and ~16 ms coalesced `UiEvent::TerminalSnapshotUpdated` streaming.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         pane_id: impl Into<String>,
@@ -140,10 +208,11 @@ impl PtySession {
         for secret_var in SCRUBBED_SECRET_ENV_VARS {
             cmd.env_remove(secret_var);
         }
-        // Mandatory anti-nesting guard (`ARCCODE_ENV=1`) + pane ID + localhost proxy URL.
+        // Mandatory anti-nesting guard (`ARCCODE_ENV=1`) + pane ID + truecolor TUI env + localhost proxy URL.
         cmd.env("ARCCODE_ENV", "1");
         cmd.env("ARCCODE_PANE_ID", &pane_id);
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
         if let Some(proxy_url) = &policy.proxy_base_url {
             cmd.env("OPENAI_BASE_URL", proxy_url);
             cmd.env("ANTHROPIC_BASE_URL", proxy_url);
@@ -164,16 +233,27 @@ impl PtySession {
             .master
             .try_clone_reader()
             .map_err(|e| format!("pty clone_reader failed: {e}"))?;
-        let writer = Arc::new(Mutex::new(
-            pair.master
-                .take_writer()
-                .map_err(|e| format!("pty take_writer failed: {e}"))?,
-        ));
+        let mut raw_writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("pty take_writer failed: {e}"))?;
+
+        let (input_tx, input_rx) = std_mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name(format!("arccode-pty-writer-{pane_id}"))
+            .spawn(move || {
+                while let Ok(bytes) = input_rx.recv() {
+                    if raw_writer.write_all(&bytes).is_err() || raw_writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn pty writer thread failed: {e}"))?;
 
         let proxy = PtyEventProxy {
             title: Arc::new(Mutex::new(String::new())),
             latest_osc: Arc::new(Mutex::new(None)),
-            writer: Arc::clone(&writer),
+            input_tx: input_tx.clone(),
         };
         let term_size = PtyDimensions {
             columns: usize::from(cols),
@@ -186,11 +266,69 @@ impl PtySession {
         )));
         let content_seq = Arc::new(AtomicU64::new(1));
         let alive = Arc::new(AtomicBool::new(true));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let suppress_exit_event = Arc::new(AtomicBool::new(false));
+
+        let tokio_handle = tokio::runtime::Handle::try_current().ok();
+        let reader_direct_tx = if tokio_handle.is_none() {
+            event_tx.clone()
+        } else {
+            None
+        };
+
+        if let (Some(handle), Some(tx)) = (tokio_handle, event_tx) {
+            let term_for_task = Arc::clone(&term);
+            let proxy_for_task = proxy.clone();
+            let seq_for_task = Arc::clone(&content_seq);
+            let alive_for_task = Arc::clone(&alive);
+            let dirty_for_task = Arc::clone(&dirty);
+            let notify_for_task = Arc::clone(&notify);
+            let suppress_for_task = Arc::clone(&suppress_exit_event);
+            let pane_for_task = pane_id.clone();
+
+            handle.spawn(async move {
+                loop {
+                    if !dirty_for_task.swap(false, Ordering::AcqRel) {
+                        if !alive_for_task.load(Ordering::Acquire) {
+                            break;
+                        }
+                        notify_for_task.notified().await;
+                        continue;
+                    }
+                    let snap_opt = term_for_task.lock().ok().map(|guard| {
+                        let seq = seq_for_task.load(Ordering::SeqCst);
+                        build_snapshot(&pane_for_task, &guard, &proxy_for_task, seq)
+                    });
+                    if let Some(snapshot) = snap_opt
+                        && tx
+                            .send(UiEvent::TerminalSnapshotUpdated { snapshot })
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(16)).await;
+                }
+
+                if !suppress_for_task.load(Ordering::Acquire) {
+                    let _ = tx
+                        .send(UiEvent::TerminalExited {
+                            pane_id: pane_for_task,
+                            exit_code: 0,
+                        })
+                        .await;
+                }
+            });
+        }
 
         let term_ref = Arc::clone(&term);
         let proxy_ref = proxy.clone();
         let seq_ref = Arc::clone(&content_seq);
         let alive_ref = Arc::clone(&alive);
+        let dirty_ref = Arc::clone(&dirty);
+        let notify_ref = Arc::clone(&notify);
+        let suppress_ref = Arc::clone(&suppress_exit_event);
         let pane_for_thread = pane_id.clone();
 
         std::thread::Builder::new()
@@ -205,20 +343,30 @@ impl PtySession {
                             let snap_opt = if let Ok(mut guard) = term_ref.lock() {
                                 processor.advance(&mut *guard, &buf[..n]);
                                 let seq = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
-                                Some(build_snapshot(&pane_for_thread, &guard, &proxy_ref, seq))
+                                if reader_direct_tx.is_some() {
+                                    Some(build_snapshot(&pane_for_thread, &guard, &proxy_ref, seq))
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             };
-                            if let (Some(tx), Some(snapshot)) = (&event_tx, snap_opt) {
-                                let _ = tx.try_send(UiEvent::TerminalSnapshotUpdated { snapshot });
+                            dirty_ref.store(true, Ordering::Release);
+                            notify_ref.notify_one();
+                            if let (Some(tx), Some(snapshot)) = (&reader_direct_tx, snap_opt) {
+                                let _ =
+                                    tx.blocking_send(UiEvent::TerminalSnapshotUpdated { snapshot });
                             }
                         }
                         Err(_) => break,
                     }
                 }
-                alive_ref.store(false, Ordering::SeqCst);
-                if let Some(tx) = event_tx {
-                    let _ = tx.try_send(UiEvent::TerminalExited {
+                alive_ref.store(false, Ordering::Release);
+                notify_ref.notify_one();
+                if let Some(tx) = reader_direct_tx
+                    && !suppress_ref.load(Ordering::Acquire)
+                {
+                    let _ = tx.blocking_send(UiEvent::TerminalExited {
                         pane_id: pane_for_thread,
                         exit_code: 0,
                     });
@@ -229,25 +377,29 @@ impl PtySession {
         Ok(Self {
             pane_id,
             master: Mutex::new(pair.master),
-            writer,
+            input_tx: Mutex::new(Some(input_tx)),
             child: Mutex::new(child),
             term,
             proxy,
             tree_handle,
             content_seq,
             alive,
+            dirty,
+            notify,
+            suppress_exit_event,
         })
     }
 
-    /// Writes raw UTF-8/VT input bytes directly to the PTY child (strict pass-through).
+    /// Writes raw UTF-8/VT input bytes to the dedicated PTY writer channel (`flush()` per write).
     pub fn write_input(&self, bytes: &[u8]) -> Result<(), String> {
-        let mut guard = self
-            .writer
+        let guard = self
+            .input_tx
             .lock()
             .map_err(|_| String::from("writer lock"))?;
-        guard
-            .write_all(bytes)
-            .and_then(|_| guard.flush())
+        let Some(tx) = guard.as_ref() else {
+            return Err(String::from("pty writer closed"));
+        };
+        tx.send(bytes.to_vec())
             .map_err(|e| format!("pty write failed: {e}"))
     }
 
@@ -270,6 +422,8 @@ impl PtySession {
             });
         }
         self.content_seq.fetch_add(1, Ordering::SeqCst);
+        self.dirty.store(true, Ordering::Release);
+        self.notify.notify_one();
         Ok(())
     }
 
@@ -304,8 +458,12 @@ impl PtySession {
                 cols: 80,
                 rows: 24,
                 lines: Vec::new(),
+                styled_rows: Vec::new(),
                 cursor_col: 0,
                 cursor_row: 0,
+                app_cursor_mode: false,
+                alt_screen: false,
+                cursor_visible: true,
                 title: String::new(),
                 content_seq: seq,
                 arccode_env_active: true,
@@ -313,9 +471,14 @@ impl PtySession {
         }
     }
 
-    /// Terminates the PTY child and its entire process tree immediately (Emergency Stop).
+    /// Terminates the PTY child and its entire process tree immediately (Emergency Stop / Close).
     pub fn kill(&self) {
-        self.alive.store(false, Ordering::SeqCst);
+        self.suppress_exit_event.store(true, Ordering::Release);
+        self.alive.store(false, Ordering::Release);
+        self.notify.notify_one();
+        if let Ok(mut tx_guard) = self.input_tx.lock() {
+            tx_guard.take();
+        }
         self.tree_handle.kill_tree();
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
@@ -339,20 +502,83 @@ fn build_snapshot(
     let rows = term.screen_lines();
     let grid = term.grid();
     let mut lines = Vec::with_capacity(rows);
+    let mut styled_rows = Vec::with_capacity(rows);
 
     for row_idx in 0..rows {
         let line = Line(row_idx as i32);
         let mut row_str = String::with_capacity(cols);
+        let mut spans: Vec<TerminalCellSpan> = Vec::new();
+        let mut active_span: Option<TerminalCellSpan> = None;
+
         for col_idx in 0..cols {
             let cell = &grid[line][Column(col_idx)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
             row_str.push(cell.c);
+
+            let (fg, fg_dim) = map_vte_color(cell.fg);
+            let (bg, _) = map_vte_color(cell.bg);
+            let inverse = cell.flags.contains(Flags::INVERSE);
+            let bold = cell.flags.contains(Flags::BOLD);
+            let dim = fg_dim || cell.flags.contains(Flags::DIM);
+
+            if let Some(ref mut cur) = active_span {
+                if cur.fg == fg
+                    && cur.bg == bg
+                    && cur.inverse == inverse
+                    && cur.bold == bold
+                    && cur.dim == dim
+                {
+                    cur.text.push(cell.c);
+                    continue;
+                }
+                let finished = active_span.take().expect("active span present");
+                if !finished.text.trim_end().is_empty()
+                    || finished.bg != TerminalColor::DefaultBg
+                    || finished.inverse
+                {
+                    spans.push(finished);
+                }
+            }
+
+            active_span = Some(TerminalCellSpan {
+                start_col: u16::try_from(col_idx).unwrap_or(0),
+                text: cell.c.to_string(),
+                fg,
+                bg,
+                inverse,
+                bold,
+                dim,
+            });
         }
+
+        if let Some(mut finished) = active_span.take() {
+            if finished.bg == TerminalColor::DefaultBg && !finished.inverse {
+                let trimmed = finished.text.trim_end();
+                if !trimmed.is_empty() {
+                    finished.text = trimmed.to_string();
+                    spans.push(finished);
+                }
+            } else {
+                spans.push(finished);
+            }
+        }
+
         lines.push(row_str.trim_end().to_string());
+        styled_rows.push(TerminalStyledRow { spans });
     }
 
     let cursor_pt = term.renderable_content().cursor.point;
     let cursor_row = u16::try_from(cursor_pt.line.0.max(0)).unwrap_or(0);
     let cursor_col = u16::try_from(cursor_pt.column.0).unwrap_or(0);
+    let mode = *term.mode();
+    let app_cursor_mode = mode.contains(TermMode::APP_CURSOR);
+    let alt_screen = mode.contains(TermMode::ALT_SCREEN);
+    let cursor_visible = mode.contains(TermMode::SHOW_CURSOR);
     let title = proxy.title.lock().map(|g| g.clone()).unwrap_or_default();
 
     TerminalSnapshot {
@@ -360,8 +586,12 @@ fn build_snapshot(
         cols: u16::try_from(cols).unwrap_or(80),
         rows: u16::try_from(rows).unwrap_or(24),
         lines,
+        styled_rows,
         cursor_col,
         cursor_row,
+        app_cursor_mode,
+        alt_screen,
+        cursor_visible,
         title,
         content_seq,
         arccode_env_active: true,

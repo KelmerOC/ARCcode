@@ -96,6 +96,7 @@ impl ReqwestDiscoveryFetcher {
         let mut req = self
             .cloud_client
             .get("https://openrouter.ai/api/v1/models")
+            .header("HTTP-Referer", "https://arccode.local")
             .header("X-Title", "ARCcode");
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);
@@ -296,7 +297,9 @@ impl ReqwestDiscoveryFetcher {
             req = req.bearer_auth(key);
         }
         if provider_id == PROVIDER_OPENROUTER {
-            req = req.header("X-Title", "ARCcode");
+            req = req
+                .header("HTTP-Referer", "https://arccode.local")
+                .header("X-Title", "ARCcode");
         }
         self.execute_probe_request(with_json_body(req, &payload))
             .await
