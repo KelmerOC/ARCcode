@@ -3,11 +3,13 @@
 //! All state, configuration, caches, databases, and backups live in OS-standard
 //! application directories via [`directories`], never inside user projects.
 
+pub mod checkpoints;
 pub mod db;
 pub mod drafts;
 pub mod memory;
 pub mod model_cache;
 pub mod secrets;
+pub mod shadow_git;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -69,6 +71,21 @@ impl AppPaths {
     pub fn config_file(&self, name: &str) -> PathBuf {
         self.config_dir.join(name)
     }
+
+    /// External Git worktrees directory (`data_local_dir/worktrees`).
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.data_local_dir.join("worktrees")
+    }
+
+    /// External shadow git checkpoints root (`data_local_dir/checkpoints`).
+    pub fn checkpoints_dir(&self) -> PathBuf {
+        self.data_local_dir.join("checkpoints")
+    }
+
+    /// Per-project external shadow git repository directory (`data_local_dir/checkpoints/<project_hash>`).
+    pub fn project_checkpoint_dir(&self, project_hash: &str) -> PathBuf {
+        self.checkpoints_dir().join(project_hash)
+    }
 }
 
 /// Errors returned by storage and file migration operations.
@@ -86,6 +103,10 @@ pub enum StorageError {
     Database(rusqlite::Error),
     /// OS keyring error.
     Keyring(String),
+    /// Git / shadow git / gix error.
+    Git(String),
+    /// `tooBroad` checkpoint guard rejected a broad root/home/data directory.
+    TooBroadPath(String),
 }
 
 impl fmt::Display for StorageError {
@@ -99,6 +120,8 @@ impl fmt::Display for StorageError {
             Self::Schema(err) => write!(f, "storage schema error: {err}"),
             Self::Database(err) => write!(f, "storage SQLite error: {err}"),
             Self::Keyring(msg) => write!(f, "storage keyring error: {msg}"),
+            Self::Git(msg) => write!(f, "storage git error: {msg}"),
+            Self::TooBroadPath(msg) => write!(f, "tooBroad checkpoint guard blocked path: {msg}"),
         }
     }
 }
@@ -106,7 +129,10 @@ impl fmt::Display for StorageError {
 impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ProjectDirsUnavailable | Self::Keyring(_) => None,
+            Self::ProjectDirsUnavailable
+            | Self::Keyring(_)
+            | Self::Git(_)
+            | Self::TooBroadPath(_) => None,
             Self::Io(err) => Some(err),
             Self::Json(err) => Some(err),
             Self::Schema(err) => Some(err),
@@ -780,5 +806,204 @@ mod tests {
             .find(|m| m.model_id == "gemini-4-carbon")
             .expect("carbon on key2");
         assert_eq!(carbon2.pricing, ModelPricingTier::FreeCandidate);
+    }
+
+    #[test]
+    fn port_leases_and_checkpoints_persist_in_sqlite_wal() {
+        use crate::checkpoints::{
+            CheckpointRecord, acquire_port_lease, list_active_leases, list_checkpoints_for_thread,
+            load_checkpoint, release_all_leases, release_leases_for_owner, release_port_lease,
+            save_checkpoint,
+        };
+
+        let db = StorageDb::open_in_memory().expect("open sqlite");
+        assert!(acquire_port_lease(&db, 41001, "agent-1", 101, 1000).expect("acquire 1"));
+        assert!(!acquire_port_lease(&db, 41001, "agent-2", 102, 1001).expect("conflict"));
+        assert!(acquire_port_lease(&db, 41002, "agent-2", 102, 1002).expect("acquire 2"));
+
+        assert_eq!(list_active_leases(&db).expect("list").len(), 2);
+        assert_eq!(
+            release_leases_for_owner(&db, "agent-1").expect("rel owner"),
+            1
+        );
+        assert!(acquire_port_lease(&db, 41001, "agent-2", 102, 1003).expect("re-acquire"));
+        assert_eq!(release_port_lease(&db, 41001).expect("rel port"), 1);
+        assert_eq!(release_all_leases(&db).expect("rel all"), 1);
+        assert!(list_active_leases(&db).expect("empty").is_empty());
+
+        let cp = CheckpointRecord {
+            id: String::from("cp-001"),
+            project_hash: String::from("abc123"),
+            agent_id: String::from("agent-1"),
+            thread_id: String::from("thread-1"),
+            commit_oid: String::from("deadbeef"),
+            cir_json: String::from("{\"messages\":[]}"),
+            label: String::from("Before edit"),
+            created_at_ms: 5_000,
+        };
+        save_checkpoint(&db, &cp).expect("save cp");
+        assert_eq!(
+            load_checkpoint(&db, "cp-001").expect("load"),
+            Some(cp.clone())
+        );
+        assert_eq!(
+            list_checkpoints_for_thread(&db, "thread-1").expect("list cp"),
+            vec![cp]
+        );
+        db.checkpoint_wal().expect("wal checkpoint");
+    }
+
+    #[test]
+    fn shadow_git_too_broad_undo_redo_gix_diffs_and_selective_agent_revert() {
+        use crate::shadow_git::{
+            ShadowGitRepo, compute_numstat, ensure_not_too_broad, new_git_command,
+            revert_agent_paths,
+        };
+        use arccode_core::sandbox::DiffLineKind;
+
+        let root = TempDirGuard::new("shadow_git");
+        let app_root = root.path.join("app_data");
+        let paths = AppPaths::from_root(&app_root);
+
+        // tooBroad guard must reject /, $HOME (if set), and data_local_dir
+        assert!(matches!(
+            ensure_not_too_broad(Path::new("/"), &paths),
+            Err(StorageError::TooBroadPath(_))
+        ));
+        assert!(matches!(
+            ensure_not_too_broad(&paths.data_local_dir, &paths),
+            Err(StorageError::TooBroadPath(_))
+        ));
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+            && !home.trim().is_empty()
+        {
+            assert!(matches!(
+                ensure_not_too_broad(Path::new(&home), &paths),
+                Err(StorageError::TooBroadPath(_))
+            ));
+        }
+
+        // Non-.git user project folder: shadow git lives strictly under data_local_dir/checkpoints
+        let user_project = root.path.join("user_no_git_proj");
+        fs::create_dir_all(&user_project).expect("mkdir proj");
+        fs::write(
+            user_project.join("main.rs"),
+            "fn main() {\n    println!(\"v1\");\n}\n",
+        )
+        .expect("write v1");
+
+        let shadow = ShadowGitRepo::init_external(&user_project, &paths).expect("init shadow");
+        assert!(
+            !user_project.join(".git").exists(),
+            "must never create .git inside user project"
+        );
+        assert!(shadow.git_dir.starts_with(paths.checkpoints_dir()));
+
+        let cp1 = shadow.create_checkpoint("cp-v1").expect("cp1");
+
+        // Agent 1 edits main.rs and adds a.txt; Agent 2 adds b.txt
+        fs::write(
+            user_project.join("main.rs"),
+            "fn main() {\n    println!(\"v2\");\n}\n",
+        )
+        .expect("write v2");
+        fs::write(user_project.join("a.txt"), "agent 1 file\n").expect("write a");
+        fs::write(user_project.join("b.txt"), "agent 2 file\n").expect("write b");
+
+        // Level-1 numstat + Level-2 gix hunks before commit
+        let numstat = shadow.numstat_against_head().expect("numstat");
+        assert!(
+            numstat
+                .iter()
+                .any(|e| e.path == "main.rs" && e.added == 1 && e.deleted == 1)
+        );
+        assert!(numstat.iter().any(|e| e.path == "a.txt"));
+
+        let hunks = shadow.hunks_for_file("main.rs").expect("gix hunks");
+        assert_eq!(hunks.len(), 1);
+        assert!(
+            hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Removed && l.text.contains("v1"))
+        );
+        assert!(
+            hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text.contains("v2"))
+        );
+
+        // Selective revert of Agent 1 only leaves Agent 2's b.txt untouched!
+        revert_agent_paths(
+            &shadow.git_dir,
+            &user_project,
+            &cp1,
+            &[String::from("main.rs"), String::from("a.txt")],
+        )
+        .expect("selective revert without .git");
+        assert!(
+            fs::read_to_string(user_project.join("main.rs"))
+                .expect("read")
+                .contains("v1")
+        );
+        assert!(!user_project.join("a.txt").exists());
+        assert!(user_project.join("b.txt").exists());
+
+        // Checkpoint v2 + atomic /undo -> /redo
+        let cp2 = shadow.create_checkpoint("cp-v2-with-b").expect("cp2");
+        shadow.restore_checkpoint(&cp1).expect("undo to cp1");
+        assert!(!user_project.join("b.txt").exists());
+        shadow.restore_checkpoint(&cp2).expect("redo to cp2");
+        assert!(user_project.join("b.txt").exists());
+
+        // Also test selective 1-agent revert on a real `.git` repository
+        let real_git_proj = root.path.join("real_git_proj");
+        fs::create_dir_all(&real_git_proj).expect("mkdir real git");
+        let run_git = |args: &[&str]| {
+            let out = new_git_command()
+                .current_dir(&real_git_proj)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@local"]);
+        fs::write(real_git_proj.join("shared.txt"), "base\n").expect("base");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+        let base_oid = String::from_utf8_lossy(
+            &new_git_command()
+                .current_dir(&real_git_proj)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        fs::write(real_git_proj.join("agent1.txt"), "one\n").expect("a1");
+        fs::write(real_git_proj.join("agent2.txt"), "two\n").expect("a2");
+        let real_numstat =
+            compute_numstat(&real_git_proj.join(".git"), &real_git_proj).expect("numstat");
+        assert_eq!(real_numstat.len(), 2);
+
+        revert_agent_paths(
+            &real_git_proj.join(".git"),
+            &real_git_proj,
+            &base_oid,
+            &[String::from("agent1.txt")],
+        )
+        .expect("selective revert with .git");
+        assert!(!real_git_proj.join("agent1.txt").exists());
+        assert!(real_git_proj.join("agent2.txt").exists());
     }
 }

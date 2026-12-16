@@ -144,6 +144,24 @@ impl StorageDb {
                 checked_at_ms INTEGER NOT NULL,
                 PRIMARY KEY (provider_id, model_id, key_fingerprint)
             );
+
+            CREATE TABLE IF NOT EXISTS port_leases (
+                port INTEGER PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                pid INTEGER NOT NULL,
+                acquired_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id TEXT PRIMARY KEY,
+                project_hash TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                commit_oid TEXT NOT NULL,
+                cir_json TEXT NOT NULL,
+                label TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
             "#,
         )?;
         // Forward-compatible migrations for existing arccode.db files.
@@ -161,6 +179,13 @@ impl StorageDb {
     /// Exposes the underlying SQLite connection for storage modules.
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Flushes and truncates the SQLite WAL journal cleanly (used on shutdown/emergency stop).
+    pub fn checkpoint_wal(&self) -> Result<(), StorageError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
     }
 
     /// Creates or updates thread metadata.

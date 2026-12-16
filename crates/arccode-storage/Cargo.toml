@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 arccode-core = { workspace = true }
 directories = { workspace = true }
+gix = { workspace = true }
 keyring = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
