@@ -10,6 +10,7 @@ pub mod commands;
 pub mod context_trim;
 pub mod guard;
 pub mod keymap;
+pub mod model_discovery;
 pub mod router;
 pub mod schema;
 pub mod traits;
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::WorkMode;
 use crate::guard::ContextMeter;
+use crate::model_discovery::{ComboSubstitutionWarning, ProviderCatalogSnapshot};
 
 /// Official application display name.
 pub const APP_NAME: &str = "ARCcode";
@@ -105,6 +107,20 @@ pub enum UiEvent {
     },
     /// Emergency stop (`Mod+Shift+Backspace`) completed.
     EmergencyStopped { cancelled_approvals: usize },
+    /// Updated catalog snapshot for one provider (live, SQLite cache, or offline fallback).
+    CatalogUpdated { snapshot: ProviderCatalogSnapshot },
+    /// Combo health warnings when a combo references retired or paid-only models.
+    ComboHealthWarnings {
+        warnings: Vec<ComboSubstitutionWarning>,
+    },
+    /// Automatic self-healing marked a model `PaidOnly` after a free-tier quota-0/billing failure.
+    ModelMarkedPaidOnly {
+        provider_id: String,
+        model_id: String,
+        reason: String,
+    },
+    /// Providers that currently have credentials configured (or local availability like Ollama).
+    ProviderStatusUpdated { configured_providers: Vec<String> },
     /// Recoverable error surfaced to the UI.
     ErrorOccurred {
         thread_id: Option<String>,

@@ -146,6 +146,26 @@ pub struct ThemePackDef {
     pub syntax: BTreeMap<String, Rgb>,
 }
 
+/// Validated WCAG AA button palette tokens for a specific UI button role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonStyleTokens {
+    pub background: Rgb,
+    pub text: Rgb,
+    pub border: Rgb,
+    pub hover_background: Rgb,
+}
+
+fn nudge_for_states(fg: Rgb, bg: Rgb, hover: Rgb) -> Rgb {
+    let mut text = ink_nudge(fg, bg, WCAG_AA_TEXT_MIN);
+    if contrast_ratio(text, hover) < WCAG_AA_TEXT_MIN {
+        text = ink_nudge(text, hover, WCAG_AA_TEXT_MIN);
+    }
+    if contrast_ratio(text, bg) < WCAG_AA_TEXT_MIN {
+        text = ink_nudge(text, bg, WCAG_AA_TEXT_MIN);
+    }
+    text
+}
+
 impl ThemePackDef {
     /// Applies *Ink Nudge* WCAG AA validation across foreground, muted, and semantic tokens.
     pub fn validate_and_nudge(mut self) -> Self {
@@ -164,6 +184,102 @@ impl ThemePackDef {
             *color = ink_nudge(*color, self.ui.surface, WCAG_AA_TEXT_MIN);
         }
         self
+    }
+
+    /// Secondary neutral tonal button (`Hilo`, `+ Hilo`, `Paleta`, `Atajos`, `Voz`, `Ajustes`, `Cerrar`, etc.).
+    pub fn secondary_button_tokens(&self) -> ButtonStyleTokens {
+        let bg = if self.is_dark {
+            lerp_rgb(self.ui.surface, Rgb::WHITE, 0.06)
+        } else {
+            lerp_rgb(self.ui.surface, Rgb::BLACK, 0.05)
+        };
+        let hover = if self.is_dark {
+            lerp_rgb(self.ui.surface, Rgb::WHITE, 0.12)
+        } else {
+            lerp_rgb(self.ui.surface, Rgb::BLACK, 0.10)
+        };
+        let text = nudge_for_states(self.ui.text_primary, bg, hover);
+        ButtonStyleTokens {
+            background: bg,
+            text,
+            border: self.ui.border,
+            hover_background: hover,
+        }
+    }
+
+    /// Primary accent button reserved exclusively for the main action (`Enviar`).
+    pub fn primary_button_tokens(&self) -> ButtonStyleTokens {
+        let bg = self.ui.accent;
+        let preferred_text = if contrast_ratio(Rgb::WHITE, bg) >= contrast_ratio(Rgb::BLACK, bg) {
+            Rgb::WHITE
+        } else {
+            Rgb::BLACK
+        };
+        let hover_target = if preferred_text == Rgb::WHITE {
+            Rgb::BLACK
+        } else {
+            Rgb::WHITE
+        };
+        let hover = lerp_rgb(bg, hover_target, 0.14);
+        let text = nudge_for_states(preferred_text, bg, hover);
+        ButtonStyleTokens {
+            background: bg,
+            text,
+            border: bg,
+            hover_background: hover,
+        }
+    }
+
+    /// Subtle active-tab tonal button with accent border and WCAG AA text.
+    pub fn active_tab_tokens(&self) -> ButtonStyleTokens {
+        let bg = lerp_rgb(self.ui.surface, self.ui.accent, 0.14);
+        let hover = lerp_rgb(self.ui.surface, self.ui.accent, 0.22);
+        let text = nudge_for_states(self.ui.text_primary, bg, hover);
+        ButtonStyleTokens {
+            background: bg,
+            text,
+            border: self.ui.accent,
+            hover_background: hover,
+        }
+    }
+
+    /// Build mode pill: neutral surface tinted subtly with accent + WCAG AA text (never solid loud blue).
+    pub fn mode_build_tokens(&self) -> ButtonStyleTokens {
+        let bg = lerp_rgb(self.ui.surface, self.ui.accent, 0.10);
+        let hover = lerp_rgb(self.ui.surface, self.ui.accent, 0.18);
+        let text = nudge_for_states(self.ui.accent, bg, hover);
+        ButtonStyleTokens {
+            background: bg,
+            text,
+            border: self.ui.accent,
+            hover_background: hover,
+        }
+    }
+
+    /// Plan mode pill: neutral/warm surface tinted subtly with warning + WCAG AA text (never blue bg).
+    pub fn mode_plan_tokens(&self) -> ButtonStyleTokens {
+        let bg = lerp_rgb(self.ui.surface, self.ui.warning, 0.12);
+        let hover = lerp_rgb(self.ui.surface, self.ui.warning, 0.20);
+        let text = nudge_for_states(self.ui.warning, bg, hover);
+        ButtonStyleTokens {
+            background: bg,
+            text,
+            border: self.ui.warning,
+            hover_background: hover,
+        }
+    }
+
+    /// Danger tonal button (e.g. `Detener` / `Rechazar`).
+    pub fn danger_button_tokens(&self) -> ButtonStyleTokens {
+        let bg = lerp_rgb(self.ui.surface, self.ui.danger, 0.12);
+        let hover = lerp_rgb(self.ui.surface, self.ui.danger, 0.20);
+        let text = nudge_for_states(self.ui.danger, bg, hover);
+        ButtonStyleTokens {
+            background: bg,
+            text,
+            border: self.ui.danger,
+            hover_background: hover,
+        }
     }
 
     /// Default Zero-Chrome Dark theme.
@@ -377,6 +493,28 @@ mod tests {
             assert!(contrast_ratio(theme.ui.text_primary, theme.ui.background) >= WCAG_AA_TEXT_MIN);
             assert!(contrast_ratio(theme.ui.text_muted, theme.ui.surface) >= WCAG_AA_TEXT_MIN);
             assert!(contrast_ratio(theme.ui.accent, theme.ui.surface) >= WCAG_AA_UI_MIN);
+
+            for btn in [
+                theme.secondary_button_tokens(),
+                theme.primary_button_tokens(),
+                theme.active_tab_tokens(),
+                theme.mode_build_tokens(),
+                theme.mode_plan_tokens(),
+                theme.danger_button_tokens(),
+            ] {
+                assert!(
+                    contrast_ratio(btn.text, btn.background) >= WCAG_AA_TEXT_MIN,
+                    "WCAG AA contrast failed for theme {} button {:?}",
+                    theme.id,
+                    btn
+                );
+                assert!(
+                    contrast_ratio(btn.text, btn.hover_background) >= WCAG_AA_TEXT_MIN,
+                    "WCAG AA hover contrast failed for theme {} button {:?}",
+                    theme.id,
+                    btn
+                );
+            }
         }
     }
 

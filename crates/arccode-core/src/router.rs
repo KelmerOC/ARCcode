@@ -134,8 +134,13 @@ pub enum HttpFailureKind {
         context_overflow: bool,
         message: String,
     },
-    /// `401` / `402` / `403` / `invalid_grant` credential or billing failure.
+    /// `401` / `402` / `403` / `invalid_grant` credential or account-wide billing failure.
     AuthOrBilling { status: u16, reason: String },
+    /// Specific model requires a paid plan or has zero free-tier quota (`limit: 0`, `402`, `403 billing`).
+    /// Excludes only that model without disabling healthy free models on the same key.
+    ModelPaidOnlyOrQuotaZero { status: u16, reason: String },
+    /// Model was retired or removed upstream (`404` / `model_not_found`).
+    ModelRetiredOrNotFound { status: u16, reason: String },
 }
 
 /// Action returned by [`ComboRouter::record_failure`] or [`ComboRouter::select_next_candidate`].
@@ -143,6 +148,7 @@ pub enum HttpFailureKind {
 pub enum FailoverDecision {
     AbortClientCancelled,
     RotateToNext { reason: String, cooldown_ms: u64 },
+    SkipModelAndRotate { model_id: String, reason: String },
     CompactAndRetry,
     DisableAccountAndRotate { account_id: String },
     DisableAccountAndStop { account_id: String, reason: String },
@@ -155,6 +161,7 @@ pub enum FailoverDecision {
 pub struct ComboRouter {
     circuits: BTreeMap<CandidateKey, CircuitState>,
     disabled_accounts: BTreeMap<(String, String), String>,
+    paid_or_retired_models: BTreeMap<CandidateKey, String>,
 }
 
 impl ComboRouter {
@@ -172,6 +179,26 @@ impl ComboRouter {
     pub fn is_account_disabled(&self, provider_id: &str, account_id: &str) -> bool {
         self.disabled_accounts
             .contains_key(&(provider_id.to_string(), account_id.to_string()))
+    }
+
+    /// Returns `true` if this specific `(provider, model, account)` candidate was marked
+    /// `PaidOnly` or retired.
+    pub fn is_model_excluded(&self, key: &CandidateKey) -> bool {
+        self.paid_or_retired_models.contains_key(key)
+    }
+
+    /// Marks a specific candidate as `PaidOnly`/retired so future selections skip it.
+    pub fn mark_model_paid_only(&mut self, key: CandidateKey, reason: String) {
+        self.paid_or_retired_models.insert(key, reason);
+    }
+
+    /// Clears model-level `PaidOnly` overrides and disabled-account state for `provider_id`
+    /// (called when the user rotates API keys or forces a catalog refresh).
+    pub fn clear_provider_paid_overrides(&mut self, provider_id: &str) {
+        self.paid_or_retired_models
+            .retain(|k, _| k.provider_id != provider_id);
+        self.disabled_accounts
+            .retain(|(prov, _), _| prov != provider_id);
     }
 
     /// Resets circuit breaker state to `Closed` after a healthy turn.
@@ -223,6 +250,26 @@ impl ComboRouter {
                 } else {
                     FailoverDecision::DisableAccountAndStop {
                         account_id: key.account_id.clone(),
+                        reason: format!("HTTP {status}: {reason}"),
+                    }
+                }
+            }
+            HttpFailureKind::ModelPaidOnlyOrQuotaZero { status, reason }
+            | HttpFailureKind::ModelRetiredOrNotFound { status, reason } => {
+                self.paid_or_retired_models
+                    .insert(key.clone(), reason.clone());
+                let has_alternate = combo.candidates.iter().any(|c| {
+                    c.key != *key
+                        && !self.is_account_disabled(&c.key.provider_id, &c.key.account_id)
+                        && !self.is_model_excluded(&c.key)
+                });
+                if has_alternate {
+                    FailoverDecision::SkipModelAndRotate {
+                        model_id: key.model_id.clone(),
+                        reason: format!("HTTP {status}: {reason}"),
+                    }
+                } else {
+                    FailoverDecision::PauseAndReport {
                         reason: format!("HTTP {status}: {reason}"),
                     }
                 }
@@ -343,13 +390,14 @@ impl ComboRouter {
             .iter()
             .filter(|c| !tried.contains(&c.key))
             .filter(|c| !self.is_account_disabled(&c.key.provider_id, &c.key.account_id))
+            .filter(|c| !self.is_model_excluded(&c.key))
             .filter(|c| evaluate_candidate(&c.capabilities, req).is_ok())
             .collect();
 
         if eligible.is_empty() {
             return Err(FailoverDecision::PauseAndReport {
                 reason: String::from(
-                    "No healthy candidate meets required tools/context/TPM capabilities",
+                    "Ningún proveedor configurado tiene un modelo disponible compatible para esta petición.",
                 ),
             });
         }
@@ -384,13 +432,15 @@ impl ComboRouter {
                     Ok(cand)
                 } else {
                     Err(FailoverDecision::PauseAndReport {
-                        reason: String::from("All combo candidates exhausted"),
+                        reason: String::from("Todos los modelos del combo fallaron."),
                     })
                 }
             }
             OnAllFailed::FallbackLocalOllama => Err(FailoverDecision::FallbackToOllama),
             OnAllFailed::PauseAndNotify => Err(FailoverDecision::PauseAndReport {
-                reason: String::from("All combo candidates are in cooldown"),
+                reason: String::from(
+                    "Todos los modelos activos están en pausa temporal por límite de cuota; intenta de nuevo en unos segundos.",
+                ),
             }),
         }
     }

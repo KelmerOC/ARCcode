@@ -131,6 +131,20 @@ impl CommandRegistry {
                 false,
             ),
             spec(
+                "models.refresh",
+                "cmd.models.refresh",
+                CommandCategory::Settings,
+                vec![FocusZone::Global],
+                false,
+            ),
+            spec(
+                "combo.apply_substitutions",
+                "cmd.combo.apply_substitutions",
+                CommandCategory::Settings,
+                vec![FocusZone::Global],
+                false,
+            ),
+            spec(
                 "sidebar.toggle",
                 "cmd.sidebar.toggle",
                 CommandCategory::Navigation,
