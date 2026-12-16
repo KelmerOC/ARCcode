@@ -11,6 +11,7 @@ pub mod engine;
 pub mod executor;
 pub mod platform;
 pub mod providers;
+pub mod proxy_axum;
 pub mod safe_exec;
 pub mod secret_redactor;
 pub mod sse_parser;
@@ -1666,5 +1667,234 @@ mod tests {
                 .all(|m| m.verified_free && m.pricing == ModelPricingTier::FreeConfirmed),
             "every filtered model must be probed without leaving tail models unverified"
         );
+    }
+
+    #[test]
+    fn multi_os_sandbox_blocks_ssh_aws_scrubs_secrets_and_generates_policies() {
+        use std::path::Path;
+
+        use arccode_core::sandbox::SandboxPolicy;
+
+        let temp = TempDirGuard::new("sandbox_multi_os");
+        let wt = temp.path.join("worktree");
+        let oauth_dir = temp.path.join("claude_oauth");
+        fs::create_dir_all(&wt).expect("mkdir wt");
+        fs::create_dir_all(&oauth_dir).expect("mkdir oauth");
+
+        let mut policy = SandboxPolicy::for_worktree(wt.to_string_lossy().as_ref(), "pane-test-01");
+        policy
+            .oauth_rw_paths
+            .push(oauth_dir.to_string_lossy().to_string());
+        policy.proxy_base_url = Some(String::from("http://127.0.0.1:44444"));
+
+        // Sensitive paths and external folders must be denied; worktree & scoped OAuth allowed.
+        assert!(
+            platform::validate_sandbox_path_access(&policy, Path::new("/home/u/.ssh/id_rsa"))
+                .is_err()
+        );
+        assert!(
+            platform::validate_sandbox_path_access(
+                &policy,
+                Path::new("C:\\Users\\u\\.aws\\credentials")
+            )
+            .is_err()
+        );
+        assert!(
+            platform::validate_sandbox_path_access(&policy, &temp.path.join("outside.txt"))
+                .is_err()
+        );
+        assert!(platform::validate_sandbox_path_access(&policy, &wt.join("src/lib.rs")).is_ok());
+        assert!(
+            platform::validate_sandbox_path_access(&policy, &oauth_dir.join("session.json"))
+                .is_ok()
+        );
+
+        // macOS Seatbelt profile check
+        let sb = platform::macos::render_seatbelt_profile(&policy, Some("/Users/alice"));
+        assert!(sb.contains("(deny file-read* file-write* (subpath \"/Users/alice/.ssh\"))"));
+        assert!(sb.contains("(deny file-read* file-write* (subpath \"/Users/alice/.aws\"))"));
+        assert!(sb.contains(&oauth_dir.to_string_lossy().to_string()));
+
+        // Linux bwrap args check
+        let bwrap = platform::linux::build_bwrap_args(
+            &policy,
+            "claude",
+            &[String::from("--version")],
+            Some("/home/alice"),
+        );
+        assert!(bwrap.contains(&String::from("--tmpfs")));
+        assert!(bwrap.contains(&String::from("/home/alice")));
+
+        // Child env scrubbing + ARCCODE_ENV=1 + Windows JobObject termination
+        #[cfg(windows)]
+        {
+            let tree = platform::ProcessTreeHandle::new().expect("job object");
+            let mut cmd = platform::build_sandboxed_command(
+                &policy,
+                "cmd",
+                &[
+                    String::from("/C"),
+                    String::from(
+                        "echo ARCCODE=%ARCCODE_ENV% KEY=%OPENROUTER_API_KEY% BASE=%OPENAI_BASE_URL%",
+                    ),
+                ],
+            );
+            let child = cmd
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn");
+            tree.attach_pid(child.id()).expect("attach job");
+            let out = child.wait_with_output().expect("wait");
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("ARCCODE=1"), "got: {text}");
+            assert!(
+                text.contains("KEY=%OPENROUTER_API_KEY%"),
+                "host secret leaked: {text}"
+            );
+            assert!(text.contains("BASE=http://127.0.0.1:44444"), "got: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn axum_localhost_proxy_serves_three_protocols_without_leaking_upstream_keys() {
+        use std::sync::RwLock;
+
+        use crate::providers::with_json_body;
+
+        let real_secret = "sk-real-upstream-secret-never-sent-to-child";
+        let secrets = Arc::new(InMemorySecretStore::default());
+        secrets
+            .set_secret("provider.openrouter", real_secret)
+            .expect("set secret");
+
+        let transport_impl = Arc::new(MockTransport::new(vec![
+            MockStep::StreamOk(String::from("reply-chat")),
+            MockStep::StreamOk(String::from("reply-responses")),
+            MockStep::StreamOk(String::from("reply-anthropic")),
+            MockStep::StreamOk(String::from("reply-sse")),
+        ]));
+        let transport: Arc<dyn LlmTransport> = transport_impl.clone();
+
+        let mut combo = test_combo();
+        combo.candidates.clear();
+        combo.candidates.push(ComboCandidate {
+            key: CandidateKey {
+                provider_id: String::from("openrouter"),
+                model_id: String::from("openrouter/free"),
+                account_id: String::from("default"),
+            },
+            tier: 1,
+            weight: 100,
+            capabilities: ModelCapabilities {
+                max_context_tokens: 32_000,
+                effective_tpm_cap: None,
+                supports_tools: false,
+                supports_json_schema: false,
+                supports_vision: false,
+            },
+        });
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut proxy = crate::proxy_axum::LocalProxyServer::start(
+            transport,
+            secrets,
+            Arc::new(RwLock::new(combo)),
+            SecretRedactor::new(),
+            cancel_rx,
+        )
+        .await
+        .expect("start proxy");
+
+        assert!(proxy.base_url.starts_with("http://127.0.0.1:"));
+        assert_ne!(proxy.session_token, real_secret);
+
+        let client = reqwest::Client::new();
+
+        // Missing auth -> 401
+        let unauth = with_json_body(
+            client.post(format!("{}/v1/chat/completions", proxy.base_url)),
+            &serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] }),
+        )
+        .send()
+        .await
+        .expect("unauth req");
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // 1. /v1/chat/completions
+        let r1 = with_json_body(
+            client
+                .post(format!("{}/v1/chat/completions", proxy.base_url))
+                .bearer_auth(&proxy.session_token)
+                .header("x-arccode-session-id", "sticky-p1"),
+            &serde_json::json!({
+                "model": "ignored",
+                "messages": [{ "role": "user", "content": "hello chat" }]
+            }),
+        )
+        .send()
+        .await
+        .expect("chat completions");
+        assert_eq!(r1.status().as_u16(), 200);
+        let j1: serde_json::Value =
+            serde_json::from_str(&r1.text().await.expect("text1")).expect("json1");
+        assert_eq!(j1["choices"][0]["message"]["content"], "reply-chat");
+
+        // 2. /v1/responses
+        let r2 = with_json_body(
+            client
+                .post(format!("{}/v1/responses", proxy.base_url))
+                .bearer_auth(&proxy.session_token)
+                .header("x-arccode-session-id", "sticky-p2"),
+            &serde_json::json!({ "input": "hello responses" }),
+        )
+        .send()
+        .await
+        .expect("responses");
+        assert_eq!(r2.status().as_u16(), 200);
+        let j2: serde_json::Value =
+            serde_json::from_str(&r2.text().await.expect("text2")).expect("json2");
+        assert_eq!(j2["output"][0]["content"][0]["text"], "reply-responses");
+
+        // 3. /v1/messages (Anthropic)
+        let r3 = with_json_body(
+            client
+                .post(format!("{}/v1/messages", proxy.base_url))
+                .header("x-api-key", &proxy.session_token)
+                .header("x-arccode-session-id", "sticky-p3"),
+            &serde_json::json!({
+                "messages": [{ "role": "user", "content": [{"type": "text", "text": "hello claude"}] }]
+            }),
+        )
+        .send()
+        .await
+        .expect("anthropic messages");
+        assert_eq!(r3.status().as_u16(), 200);
+        let j3: serde_json::Value =
+            serde_json::from_str(&r3.text().await.expect("text3")).expect("json3");
+        assert_eq!(j3["content"][0]["text"], "reply-anthropic");
+
+        // 4. SSE streaming emits keepalive comment
+        let r4 = with_json_body(
+            client
+                .post(format!("{}/v1/messages", proxy.base_url))
+                .header("x-api-key", &proxy.session_token),
+            &serde_json::json!({
+                "stream": true,
+                "messages": [{ "role": "user", "content": "stream me" }]
+            }),
+        )
+        .send()
+        .await
+        .expect("sse stream");
+        let sse_body = r4.text().await.expect("sse text");
+        assert!(sse_body.starts_with(": keepalive\n\n"), "got: {sse_body}");
+        assert!(sse_body.contains("reply-sse"));
+
+        let seen = transport_impl.seen_session_ids.lock().expect("lock");
+        assert_eq!(seen[0], "sticky-p1");
+        assert_eq!(seen[1], "sticky-p2");
+        assert_eq!(seen[2], "sticky-p3");
+
+        proxy.shutdown();
     }
 }
