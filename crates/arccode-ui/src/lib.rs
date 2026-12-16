@@ -633,8 +633,12 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 lines: vec![String::from("ARCCODE_ENV=1 ready")],
+                styled_rows: Vec::new(),
                 cursor_col: 0,
                 cursor_row: 1,
+                app_cursor_mode: false,
+                alt_screen: false,
+                cursor_visible: true,
                 title: String::from("ARCcode PTY"),
                 content_seq: 2,
                 arccode_env_active: true,
@@ -671,5 +675,273 @@ mod tests {
             }],
         }));
         let _view = app.view();
+    }
+
+    #[test]
+    fn pty_keyboard_mapping_handles_ctrl_c_variants_arrows_decckm_and_passthrough() {
+        use crate::widgets::terminal::pty_key_to_bytes;
+        use iced::keyboard::{self, Modifiers, key::Named};
+
+        // Ctrl+C via Modifiers::CTRL + 'c' AND via translated Windows control char '\u{3}'
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Character("c".into()),
+                Modifiers::CTRL,
+                false
+            ),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Character("\u{3}".into()),
+                Modifiers::empty(),
+                false
+            ),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Character("\u{4}".into()),
+                Modifiers::empty(),
+                false
+            ),
+            Some(vec![0x04])
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Character("\u{c}".into()),
+                Modifiers::empty(),
+                false
+            ),
+            Some(vec![0x0c])
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Character("\u{10}".into()),
+                Modifiers::empty(),
+                false
+            ),
+            Some(vec![0x10])
+        );
+
+        // Navigation, Enter, Backspace, Tab, Shift+Tab, Escape, Delete, PageUp/PageDown
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Named(Named::Enter),
+                Modifiers::empty(),
+                false
+            ),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Named(Named::Backspace),
+                Modifiers::empty(),
+                false
+            ),
+            Some(vec![0x7f])
+        );
+        assert_eq!(
+            pty_key_to_bytes(&keyboard::Key::Named(Named::Tab), Modifiers::empty(), false),
+            Some(b"\t".to_vec())
+        );
+        assert_eq!(
+            pty_key_to_bytes(&keyboard::Key::Named(Named::Tab), Modifiers::SHIFT, false),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Named(Named::Escape),
+                Modifiers::empty(),
+                false
+            ),
+            Some(vec![0x1b])
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Named(Named::Delete),
+                Modifiers::empty(),
+                false
+            ),
+            Some(b"\x1b[3~".to_vec())
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Named(Named::PageUp),
+                Modifiers::empty(),
+                false
+            ),
+            Some(b"\x1b[5~".to_vec())
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Named(Named::PageDown),
+                Modifiers::empty(),
+                false
+            ),
+            Some(b"\x1b[6~".to_vec())
+        );
+
+        // Normal cursor mode vs DECCKM (application cursor mode)
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Named(Named::ArrowUp),
+                Modifiers::empty(),
+                false
+            ),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Named(Named::ArrowUp),
+                Modifiers::empty(),
+                true
+            ),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            pty_key_to_bytes(
+                &keyboard::Key::Named(Named::Home),
+                Modifiers::empty(),
+                false
+            ),
+            Some(b"\x1b[H".to_vec())
+        );
+        assert_eq!(
+            pty_key_to_bytes(&keyboard::Key::Named(Named::End), Modifiers::empty(), true),
+            Some(b"\x1bOF".to_vec())
+        );
+
+        // Strict PTY pass-through: Ctrl+Shift+P and Ctrl+C ('c' and '\u{3}') go to PTY;
+        // only Shift+Esc and Ctrl+Shift+Backspace are intercepted outside PTY.
+        let mut app = ArcCodeApp::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(16);
+        app.runtime_tx = Some(cmd_tx);
+        let _ = app.update(Message::FocusTerminal);
+        assert!(app.terminal_focused);
+
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Character("p".into()),
+            Modifiers::CTRL | Modifiers::SHIFT,
+            None,
+            false,
+        );
+        assert!(!app.show_palette, "Ctrl+Shift+P must pass through to PTY");
+
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Character("c".into()),
+            Modifiers::CTRL,
+            Some("\u{3}"),
+            false,
+        );
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Character("\u{3}".into()),
+            Modifiers::empty(),
+            Some("\u{3}"),
+            false,
+        );
+        let mut pty_bytes = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if cmd.id.0 == "terminal.input" {
+                pty_bytes.push(cmd.args["data"].as_str().unwrap_or("").to_string());
+            }
+        }
+        assert_eq!(pty_bytes.len(), 3);
+        assert_eq!(pty_bytes[1], "\u{3}");
+        assert_eq!(pty_bytes[2], "\u{3}");
+    }
+
+    #[test]
+    fn terminal_dynamic_grid_and_ansi_256_rgb_inverse_colors_work() {
+        use crate::widgets::terminal::{compute_terminal_grid_size, resolve_terminal_color};
+        use arccode_core::sandbox::TerminalColor;
+        use arccode_runtime::pty::snapshot_from_vt_bytes;
+        use iced::Color;
+
+        assert_eq!(compute_terminal_grid_size(100.0, 40.0), (20, 5));
+        let (cols, rows) = compute_terminal_grid_size(900.0, 380.0);
+        assert!(cols > 100);
+        assert!(rows > 20);
+
+        let pack = ThemeChoice::DarkZeroChrome.theme_pack();
+        assert_eq!(
+            resolve_terminal_color(TerminalColor::Rgb(12, 34, 56), &pack),
+            Color::from_rgb8(12, 34, 56)
+        );
+        assert_eq!(
+            resolve_terminal_color(TerminalColor::Indexed(196), &pack),
+            Color::from_rgb8(255, 0, 0)
+        );
+        assert_eq!(
+            resolve_terminal_color(TerminalColor::Indexed(232), &pack),
+            Color::from_rgb8(8, 8, 8)
+        );
+
+        let vt = b"\x1b[?1h\x1b[?1049h\x1b[31mRED \x1b[38;5;202mC256 \x1b[38;2;10;200;30mRGB \x1b[7mINV\x1b[0m";
+        let snap = snapshot_from_vt_bytes("test-pty", 80, 24, vt);
+        assert!(snap.app_cursor_mode);
+        assert!(snap.alt_screen);
+        assert!(!snap.styled_rows.is_empty());
+
+        let spans = &snap.styled_rows[0].spans;
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.fg == TerminalColor::Indexed(1) && s.text.contains("RED"))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.fg == TerminalColor::Indexed(202) && s.text.contains("C256"))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.fg == TerminalColor::Rgb(10, 200, 30) && s.text.contains("RGB"))
+        );
+        assert!(spans.iter().any(|s| s.inverse && s.text.contains("INV")));
+    }
+
+    #[test]
+    fn command_palette_shows_zero_raw_ids_and_updates_dynamic_version_and_banners() {
+        use crate::views::clean_chat::filtered_palette_entries;
+        use arccode_core::APP_VERSION;
+
+        assert_ne!(APP_VERSION, "0.1.0-mvp");
+        assert!(APP_VERSION.starts_with("0.2"));
+
+        let expected_mod = if cfg!(target_os = "macos") {
+            "Cmd+"
+        } else {
+            "Ctrl+"
+        };
+
+        for lang in [Language::Es, Language::En] {
+            let entries = filtered_palette_entries(lang, "");
+            assert!(!entries.is_empty());
+            for entry in &entries {
+                assert!(
+                    !entry.title.contains('.'),
+                    "Palette title leaked raw command id: {} ({})",
+                    entry.title,
+                    entry.command_id
+                );
+                assert_ne!(entry.title, entry.command_id);
+            }
+            let palette_entry = entries
+                .iter()
+                .find(|e| e.command_id == "command.palette")
+                .expect("palette command present");
+            let sc = palette_entry.shortcut.as_deref().expect("palette shortcut");
+            assert!(sc.contains(expected_mod), "expected {expected_mod} in {sc}");
+
+            let filtered = filtered_palette_entries(lang, "Turbo");
+            assert!(!filtered.is_empty());
+            assert!(filtered.iter().any(|e| e.command_id == "mode.toggle_turbo"));
+
+            assert!(!lang.t("banner.empty_state").contains("Engranaje"));
+            assert!(!lang.t("banner.empty_state").contains("Gear"));
+            assert!(!lang.t("banner.empty_state_ready").contains("API key"));
+        }
     }
 }

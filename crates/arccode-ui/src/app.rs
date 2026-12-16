@@ -18,21 +18,21 @@ use arccode_core::model_discovery::{
 };
 use arccode_core::sandbox::{CliAdapterInfo, DiffHunk, DiffNumstatEntry, TerminalSnapshot};
 use arccode_core::ui_utils::{ApprovalGuard, ListNav, TabState};
-use arccode_core::{CommandId, CommandInvocation, UiEvent};
+use arccode_core::{APP_VERSION, CommandId, CommandInvocation, UiEvent};
 use arccode_runtime::create_channel_pair;
 use arccode_runtime::engine::RuntimeEngine;
 use iced::futures::SinkExt;
 use iced::futures::stream::Stream;
 use iced::keyboard::key::Named;
-use iced::widget::text_editor;
+use iced::widget::{Id, operation, text_editor};
 use iced::{Element, Event, Subscription, Task, keyboard, window};
 use tokio::sync::mpsc;
 
 use crate::i18n::Language;
 use crate::themes::ThemeChoice;
-use crate::views::clean_chat;
+use crate::views::clean_chat::{self, PALETTE_SEARCH_INPUT_ID, filtered_palette_entries};
 use crate::widgets::approval_modal::PendingApproval;
-use crate::widgets::terminal::pty_key_to_bytes;
+use crate::widgets::terminal::{TerminalSessionKind, pty_key_to_bytes};
 
 /// Provider choices available in the chat bar and Settings drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +191,8 @@ pub enum Message {
     CycleTheme,
     SettingsApiKeyChanged(String),
     SaveProviderKey,
+    PaletteQueryChanged(String),
+    PaletteSubmit,
     ExecutePaletteCommand(String),
     DecideApproval {
         request_id: String,
@@ -205,11 +207,19 @@ pub enum Message {
         modifiers: keyboard::Modifiers,
         text: Option<String>,
         text_focused: bool,
+        repeat: bool,
     },
     PtyImePreedit(Option<String>),
     PtyImeCommit(String),
     ToggleTurboMode,
     ToggleTerminal,
+    CloseTerminal,
+    RestartTerminal,
+    SelectTerminalSession(TerminalSessionKind),
+    TerminalResized {
+        cols: u16,
+        rows: u16,
+    },
     FocusTerminal,
     ExitTerminalFocus,
     PtyInputBytes(Vec<u8>),
@@ -247,6 +257,7 @@ pub struct ArcCodeApp {
     pub show_palette: bool,
     pub show_help: bool,
     pub palette_nav: ListNav,
+    pub palette_query: String,
     pub settings_api_key: String,
     pub notice_banner: Option<String>,
     pub pending_approval: Option<PendingApproval>,
@@ -257,6 +268,9 @@ pub struct ArcCodeApp {
     pub execution_mode: ExecutionMode,
     pub show_terminal: bool,
     pub terminal_focused: bool,
+    pub terminal_session: TerminalSessionKind,
+    pub terminal_cols: u16,
+    pub terminal_rows: u16,
     pub terminal_snapshot: Option<TerminalSnapshot>,
     pub ime_preedit: Option<String>,
     pub show_diffs: bool,
@@ -332,6 +346,7 @@ impl ArcCodeApp {
             show_palette: false,
             show_help: false,
             palette_nav: ListNav::default(),
+            palette_query: String::new(),
             settings_api_key: String::new(),
             notice_banner: None,
             pending_approval: None,
@@ -342,6 +357,9 @@ impl ArcCodeApp {
             execution_mode: ExecutionMode::Safe,
             show_terminal: false,
             terminal_focused: false,
+            terminal_session: TerminalSessionKind::Shell,
+            terminal_cols: 96,
+            terminal_rows: 24,
             terminal_snapshot: None,
             ime_preedit: None,
             show_diffs: false,
@@ -501,6 +519,51 @@ impl ArcCodeApp {
         }
     }
 
+    fn spawn_terminal_session(&self, kind: TerminalSessionKind, force_restart: bool) {
+        match kind {
+            TerminalSessionKind::Shell => {
+                let cmd_name = if force_restart {
+                    "terminal.restart"
+                } else {
+                    "terminal.toggle"
+                };
+                self.dispatch_command(
+                    cmd_name,
+                    serde_json::json!({
+                        "pane_id": "main-pty",
+                        "cols": self.terminal_cols,
+                        "rows": self.terminal_rows,
+                        "force_restart": force_restart
+                    }),
+                );
+            }
+            TerminalSessionKind::OpenCode => {
+                self.dispatch_command(
+                    "cli.launch_pilot",
+                    serde_json::json!({
+                        "cli_id": "opencode",
+                        "pane_id": "main-pty",
+                        "cols": self.terminal_cols,
+                        "rows": self.terminal_rows,
+                        "force_restart": force_restart
+                    }),
+                );
+            }
+            TerminalSessionKind::Claude => {
+                self.dispatch_command(
+                    "cli.launch_pilot",
+                    serde_json::json!({
+                        "cli_id": "claude",
+                        "pane_id": "main-pty",
+                        "cols": self.terminal_cols,
+                        "rows": self.terminal_rows,
+                        "force_restart": force_restart
+                    }),
+                );
+            }
+        }
+    }
+
     pub fn dispatch_command(&self, id: &str, args: serde_json::Value) {
         if let Some(tx) = &self.runtime_tx {
             let _ = tx.try_send(CommandInvocation {
@@ -536,6 +599,14 @@ impl ArcCodeApp {
             }
             Message::RuntimeEvent(ev) => self.handle_runtime_event(ev),
             Message::EditorAction(action) => {
+                if matches!(
+                    action,
+                    text_editor::Action::Click(_) | text_editor::Action::Drag(_)
+                ) {
+                    self.terminal_focused = false;
+                } else if self.terminal_focused {
+                    return Task::none();
+                }
                 if matches!(action, text_editor::Action::Edit(_)) {
                     self.draft_dirty = true;
                 }
@@ -644,6 +715,10 @@ impl ArcCodeApp {
                 if self.show_palette {
                     self.show_settings = false;
                     self.show_help = false;
+                    self.terminal_focused = false;
+                    self.palette_query.clear();
+                    self.palette_nav.selected = 0;
+                    return operation::focus(Id::new(PALETTE_SEARCH_INPUT_ID));
                 }
             }
             Message::ToggleHelp => {
@@ -680,6 +755,21 @@ impl ArcCodeApp {
                     self.notice_banner = Some(format!(
                         "Clave guardada en llavero ({provider_key}); actualizando modelos..."
                     ));
+                }
+            }
+            Message::PaletteQueryChanged(query) => {
+                self.palette_query = query;
+                self.palette_nav.selected = 0;
+            }
+            Message::PaletteSubmit => {
+                let entries = filtered_palette_entries(self.lang, &self.palette_query);
+                if let Some(entry) = entries
+                    .get(self.palette_nav.selected)
+                    .or_else(|| entries.first())
+                {
+                    let cmd_id = entry.command_id.clone();
+                    self.show_palette = false;
+                    return self.apply_command_id(&CommandId::new(cmd_id), unix_now_ms());
                 }
             }
             Message::ExecutePaletteCommand(cmd_id) => {
@@ -726,7 +816,11 @@ impl ArcCodeApp {
                 modifiers,
                 text,
                 text_focused,
+                repeat,
             } => {
+                if repeat && !self.terminal_focused {
+                    return Task::none();
+                }
                 return self.handle_raw_key_press(&key, modifiers, text.as_deref(), text_focused);
             }
             Message::PtyImePreedit(preedit) => {
@@ -764,12 +858,61 @@ impl ArcCodeApp {
                 self.show_terminal = !self.show_terminal;
                 if self.show_terminal {
                     self.terminal_focused = true;
-                    self.dispatch_command(
-                        "terminal.toggle",
-                        serde_json::json!({ "pane_id": "main-pty", "cols": 96, "rows": 24 }),
-                    );
+                    self.spawn_terminal_session(self.terminal_session, false);
                 } else {
                     self.terminal_focused = false;
+                    self.ime_preedit = None;
+                    self.terminal_snapshot = None;
+                    self.dispatch_command(
+                        "terminal.kill",
+                        serde_json::json!({ "pane_id": "main-pty" }),
+                    );
+                }
+            }
+            Message::CloseTerminal => {
+                self.show_terminal = false;
+                self.terminal_focused = false;
+                self.ime_preedit = None;
+                self.terminal_snapshot = None;
+                self.dispatch_command(
+                    "terminal.kill",
+                    serde_json::json!({ "pane_id": "main-pty" }),
+                );
+            }
+            Message::RestartTerminal => {
+                self.show_terminal = true;
+                self.terminal_focused = true;
+                self.ime_preedit = None;
+                self.spawn_terminal_session(self.terminal_session, true);
+            }
+            Message::SelectTerminalSession(kind) => {
+                self.terminal_session = kind;
+                self.show_terminal = true;
+                self.terminal_focused = true;
+                self.ime_preedit = None;
+                self.spawn_terminal_session(kind, true);
+            }
+            Message::TerminalResized { cols, rows } => {
+                let cols = cols.max(20);
+                let rows = rows.max(5);
+                if self.terminal_cols != cols || self.terminal_rows != rows {
+                    self.terminal_cols = cols;
+                    self.terminal_rows = rows;
+                    if self.show_terminal {
+                        let pane_id = self
+                            .terminal_snapshot
+                            .as_ref()
+                            .map(|sn| sn.pane_id.as_str())
+                            .unwrap_or("main-pty");
+                        self.dispatch_command(
+                            "terminal.resize",
+                            serde_json::json!({
+                                "pane_id": pane_id,
+                                "cols": cols,
+                                "rows": rows
+                            }),
+                        );
+                    }
                 }
             }
             Message::FocusTerminal => {
@@ -833,15 +976,16 @@ impl ArcCodeApp {
                 self.dispatch_command("chat.redo", serde_json::json!({ "thread_id": thread_id }));
             }
             Message::LaunchPilotCli(cli_id) => {
+                let kind = match cli_id.as_str() {
+                    "opencode" => TerminalSessionKind::OpenCode,
+                    "claude" => TerminalSessionKind::Claude,
+                    _ => TerminalSessionKind::Shell,
+                };
+                self.terminal_session = kind;
                 self.show_terminal = true;
                 self.terminal_focused = true;
-                self.dispatch_command(
-                    "cli.launch_pilot",
-                    serde_json::json!({
-                        "cli_id": cli_id,
-                        "pane_id": format!("cli-{cli_id}")
-                    }),
-                );
+                self.ime_preedit = None;
+                self.spawn_terminal_session(kind, true);
             }
             Message::DismissEmergencyRecovery => {
                 self.emergency_recovery_visible = false;
@@ -873,23 +1017,82 @@ impl ArcCodeApp {
         let bindings = default_bindings(KeyProfile::StandardEditor, os);
 
         if self.terminal_focused {
-            if let Some(chord) = to_core_chord(key, modifiers)
-                && let Some(cmd_id) =
-                    resolve_key_event(&bindings, FocusZone::EmbeddedTerminal, &chord, true)
+            if modifiers.shift()
+                && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.command()
+                && matches!(key.as_ref(), keyboard::Key::Named(Named::Escape))
             {
-                return self.apply_command_id(&cmd_id, unix_now_ms());
+                return self.update(Message::ExitTerminalFocus);
             }
+            let estop_mod = if cfg!(target_os = "macos") {
+                modifiers.command()
+            } else {
+                modifiers.control() || modifiers.command()
+            };
+            if estop_mod
+                && modifiers.shift()
+                && !modifiers.alt()
+                && matches!(key.as_ref(), keyboard::Key::Named(Named::Backspace))
+            {
+                return self.update(Message::EmergencyStop);
+            }
+
+            let app_cursor_mode = self
+                .terminal_snapshot
+                .as_ref()
+                .is_some_and(|s| s.app_cursor_mode);
+
+            if let Some(txt) = composed_text
+                && let Some(first) = txt.chars().next()
+                && ('\u{1}'..='\u{1a}').contains(&first)
+            {
+                return self.update(Message::PtyInputBytes(vec![first as u8]));
+            }
+
             if !modifiers.control()
                 && !modifiers.alt()
                 && !modifiers.command()
+                && !matches!(key.as_ref(), keyboard::Key::Named(_))
                 && let Some(txt) = composed_text.filter(|t| !t.is_empty())
             {
                 return self.update(Message::PtyInputBytes(txt.as_bytes().to_vec()));
             }
-            if let Some(bytes) = pty_key_to_bytes(key, modifiers) {
+
+            if let Some(bytes) = pty_key_to_bytes(key, modifiers, app_cursor_mode) {
                 return self.update(Message::PtyInputBytes(bytes));
             }
             return Task::none();
+        }
+
+        if self.show_palette {
+            let entries = filtered_palette_entries(self.lang, &self.palette_query);
+            match key.as_ref() {
+                keyboard::Key::Named(Named::Escape) => {
+                    self.show_palette = false;
+                    return Task::none();
+                }
+                keyboard::Key::Named(Named::ArrowDown) => {
+                    if !entries.is_empty() {
+                        self.palette_nav.selected = (self.palette_nav.selected + 1) % entries.len();
+                    }
+                    return Task::none();
+                }
+                keyboard::Key::Named(Named::ArrowUp) => {
+                    if !entries.is_empty() {
+                        self.palette_nav.selected = self
+                            .palette_nav
+                            .selected
+                            .checked_sub(1)
+                            .unwrap_or(entries.len() - 1);
+                    }
+                    return Task::none();
+                }
+                keyboard::Key::Named(Named::Enter) if !text_focused => {
+                    return self.update(Message::PaletteSubmit);
+                }
+                _ => {}
+            }
         }
 
         let Some(chord) = to_core_chord(key, modifiers) else {
@@ -948,15 +1151,35 @@ impl ArcCodeApp {
                 force: true,
             }),
             "models.verify_free" => self.update(Message::VerifyFreeModels {
-                provider_id: String::from(PROVIDER_AI_STUDIO),
+                provider_id: String::from("all"),
             }),
             "combo.apply_substitutions" => self.update(Message::ApplyComboSubstitutions),
             "thread.new" => self.update(Message::NewTab),
+            "thread.next" => {
+                if !self.tabs.is_empty() {
+                    let next = (self.active_tab_idx + 1) % self.tabs.len();
+                    return self.update(Message::SelectTab(next));
+                }
+                Task::none()
+            }
+            "thread.prev" => {
+                if !self.tabs.is_empty() {
+                    let prev = self
+                        .active_tab_idx
+                        .checked_sub(1)
+                        .unwrap_or(self.tabs.len() - 1);
+                    return self.update(Message::SelectTab(prev));
+                }
+                Task::none()
+            }
             "agent.emergency_stop" => self.update(Message::EmergencyStop),
             "terminal.toggle" => self.update(Message::ToggleTerminal),
             "terminal.exit_focus" => self.update(Message::ExitTerminalFocus),
             "diffs.toggle" => self.update(Message::ToggleDiffs),
-            "mode.toggle_turbo" => self.update(Message::ToggleTurboMode),
+            "mode.toggle_turbo" | "agent.toggle_mode" => self.update(Message::ToggleTurboMode),
+            "cli.launch_pilot" => self.update(Message::SelectTerminalSession(
+                TerminalSessionKind::OpenCode,
+            )),
             "chat.undo" => self.update(Message::UndoTurn),
             "chat.redo" => self.update(Message::RedoTurn),
             "chat.send" => self.update(Message::SendPrompt),
@@ -1050,7 +1273,7 @@ impl ArcCodeApp {
                 }
             } else if !self.is_provider_configured(&provider_id) {
                 Some(format!(
-                    "{}. Agrégala en Ajustes (⚙) para enviar mensajes.",
+                    "{}. Agrégala en Ajustes para enviar mensajes.",
                     missing_key_message(&provider_id, self.lang == Language::Es)
                 ))
             } else if model_id.is_empty() {
@@ -1062,7 +1285,7 @@ impl ArcCodeApp {
             }
         } else if self.configured_providers.is_empty() {
             Some(String::from(
-                "No hay ningún proveedor configurado con modelos reales disponibles. Abre Ajustes (⚙) e ingresa una API key (Google AI Studio, OpenRouter o Cerebras) o inicia Ollama.",
+                "No hay ningún proveedor configurado con modelos reales disponibles. Abre Ajustes e ingresa una API key (Google AI Studio, OpenRouter o Cerebras) o inicia Ollama.",
             ))
         } else {
             None
@@ -1478,7 +1701,7 @@ fn runtime_bridge_stream() -> impl Stream<Item = Message> {
                 Ok(mut engine) => {
                     let _ = output
                         .send(Message::RuntimeEvent(UiEvent::Ready {
-                            app_version: String::from("0.1.0-mvp"),
+                            app_version: String::from(APP_VERSION),
                         }))
                         .await;
                     engine.emit_initial_state(&channels.event_tx).await;
@@ -1547,15 +1770,13 @@ fn handle_raw_event(
             repeat,
             ..
         }) => {
-            if repeat {
-                return None;
-            }
             let text_focused = status == iced::event::Status::Captured;
             Some(Message::RawKeyPress {
                 key,
                 modifiers,
                 text: text.map(|s| s.to_string()),
                 text_focused,
+                repeat,
             })
         }
         _ => None,

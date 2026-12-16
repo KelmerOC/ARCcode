@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arccode_core::{BINARY_NAME, UiEvent};
+use arccode_core::{APP_VERSION, BINARY_NAME, UiEvent};
 use arccode_runtime::engine::RuntimeEngine;
 use arccode_storage::AppPaths;
 use arccode_storage::db::StorageDb;
@@ -26,7 +26,7 @@ fn main() -> iced::Result {
     if let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" | "-V" => {
-                println!("{BINARY_NAME} 0.2a.0-sandbox-pty");
+                println!("{BINARY_NAME} {APP_VERSION}");
                 return Ok(());
             }
             "--smoke-test" => {
@@ -72,12 +72,13 @@ fn run_smoke_test() {
     });
     let _ = ev_rx.try_recv();
     let _ = UiEvent::Ready {
-        app_version: String::from("0.2a.0-sandbox-pty"),
+        app_version: String::from(APP_VERSION),
     };
 
     println!(
-        "{} 0.2a.0-sandbox-pty smoke-test OK | catalog_models={} | saved_tabs={} | unbuilt_tabs={}",
+        "{} {} smoke-test OK | catalog_models={} | saved_tabs={} | unbuilt_tabs={}",
         BINARY_NAME,
+        APP_VERSION,
         engine.catalog().models.len(),
         app.tabs.len(),
         app.count_unbuilt_tabs()

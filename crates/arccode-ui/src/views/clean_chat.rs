@@ -7,17 +7,55 @@ use arccode_core::commands::{CommandRegistry, ExecutionMode};
 use arccode_core::guard::{ContextAlert, ContextUsageSource};
 use arccode_core::model_discovery::PROVIDER_OLLAMA;
 use arccode_core::ui_utils::{TabState, ThemePackDef};
-use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::widget::{Id, button, column, container, pick_list, row, scrollable, text, text_input};
 use iced::{Alignment, Border, Element, Length};
 
 use crate::app::{ArcCodeApp, Message, ProviderChoice};
-use crate::i18n::{Language, mod_key_name};
+use crate::i18n::{Language, format_command_shortcut, mod_key_name};
 use crate::themes::{
     btn_mode_build, btn_mode_plan, btn_secondary, btn_tab, btn_toggle, rgb_to_color,
 };
 use crate::widgets::{
     approval_modal, chat_bar, diff_viewer, markdown_view, output_viewer, terminal,
 };
+
+/// Widget ID for the Command Palette search input so opening it focuses immediately.
+pub const PALETTE_SEARCH_INPUT_ID: &str = "arccode_palette_search";
+
+/// Localized, human-readable Command Palette item with OS-specific shortcut label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteEntry {
+    pub command_id: String,
+    pub title: String,
+    pub shortcut: Option<String>,
+}
+
+/// Builds the localized, query-filtered list of Command Palette entries without raw command IDs.
+pub fn filtered_palette_entries(lang: Language, query: &str) -> Vec<PaletteEntry> {
+    let reg = CommandRegistry::default_mvp();
+    let q = query.trim().to_ascii_lowercase();
+    reg.list()
+        .iter()
+        .filter_map(|spec| {
+            let title = lang.command_title(&spec.id.0).to_string();
+            let shortcut = format_command_shortcut(&spec.id.0);
+            if !q.is_empty() {
+                let title_match = title.to_ascii_lowercase().contains(&q);
+                let shortcut_match = shortcut
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&q));
+                if !title_match && !shortcut_match {
+                    return None;
+                }
+            }
+            Some(PaletteEntry {
+                command_id: spec.id.0.clone(),
+                title,
+                shortcut,
+            })
+        })
+        .collect()
+}
 
 /// Renders the Clean Chat MVP view.
 pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message> {
@@ -121,6 +159,8 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
         .width(Length::Fill),
     )
     .padding([8, 12])
+    .width(Length::Fill)
+    .height(Length::Shrink)
     .style({
         let surface = rgb_to_color(pack.ui.surface);
         let border = rgb_to_color(pack.ui.border);
@@ -143,9 +183,14 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
             && built.streaming_text.is_empty()
             && built.streaming_reasoning.is_empty()
         {
+            let empty_key = if app.configured_providers.is_empty() {
+                "banner.empty_state"
+            } else {
+                "banner.empty_state_ready"
+            };
             main_col = main_col.push(
                 container(
-                    text(lang.t("banner.empty_state"))
+                    text(lang.t(empty_key))
                         .size(14)
                         .color(rgb_to_color(pack.ui.text_muted)),
                 )
@@ -249,58 +294,98 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
         }
     }
 
-    let conversation = scrollable(main_col).height(Length::Fill);
+    let has_large_panel =
+        app.show_palette || app.show_settings || app.show_diffs || app.show_terminal;
+    let conversation = scrollable(main_col).height(if has_large_panel {
+        Length::FillPortion(2)
+    } else {
+        Length::Fill
+    });
 
-    // 3. Optional overlays (Settings Drawer, Command Palette, Shortcuts Guide)
-    let mut body = column![top_bar, conversation]
+    // 3. Center band distributed with FillPortion + clipping so bottom bar is ALWAYS visible
+    let mut center_col = column![conversation]
         .spacing(8)
+        .width(Length::Fill)
         .height(Length::Fill);
 
     if app.show_palette {
-        body = body.push(view_palette(app, pack));
+        center_col = center_col.push(
+            container(view_palette(app, pack))
+                .width(Length::Fill)
+                .height(Length::FillPortion(3))
+                .clip(true),
+        );
     }
     if app.show_help {
-        body = body.push(view_help(lang, pack));
+        center_col = center_col.push(view_help(lang, pack));
     }
     if app.show_settings {
-        body = body.push(view_settings(app, pack));
+        center_col = center_col.push(
+            container(scrollable(view_settings(app, pack)).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::FillPortion(3))
+                .clip(true),
+        );
     }
 
     if app.emergency_recovery_visible {
-        body = body.push(view_emergency_recovery(app, pack));
+        center_col = center_col.push(view_emergency_recovery(app, pack));
     }
 
     if app.show_diffs {
-        body = body.push(diff_viewer::view(
-            &app.diff_agent_id,
-            &app.diff_entries,
-            app.selected_diff_file.as_deref(),
-            &app.active_diff_hunks,
-            lang,
-            pack,
-        ));
+        center_col = center_col.push(
+            container(diff_viewer::view(
+                &app.diff_agent_id,
+                &app.diff_entries,
+                app.selected_diff_file.as_deref(),
+                &app.active_diff_hunks,
+                lang,
+                pack,
+            ))
+            .width(Length::Fill)
+            .height(Length::FillPortion(2))
+            .clip(true),
+        );
     }
 
     if app.show_terminal {
-        body = body.push(terminal::view(
-            app.terminal_snapshot.as_ref(),
-            app.terminal_focused,
-            app.ime_preedit.as_deref(),
-            lang,
-            pack,
-        ));
+        center_col = center_col.push(
+            container(terminal::view(
+                app.terminal_snapshot.as_ref(),
+                app.terminal_focused,
+                app.ime_preedit.as_deref(),
+                app.terminal_session,
+                lang,
+                pack,
+            ))
+            .width(Length::Fill)
+            .height(Length::FillPortion(3))
+            .clip(true),
+        );
     }
 
     if let Some(pending) = &app.pending_approval {
-        body = body.push(approval_modal::view(pending, lang, pack));
+        center_col = center_col.push(approval_modal::view(pending, lang, pack));
     }
 
-    if let TabState::Built(built) = &active_tab.state {
-        if !built.ansi_lines.is_empty() {
-            body = body.push(output_viewer::view(&built.ansi_lines, lang, pack));
-        }
+    if let TabState::Built(built) = &active_tab.state
+        && !built.ansi_lines.is_empty()
+    {
+        center_col = center_col.push(output_viewer::view(&built.ansi_lines, lang, pack));
+    }
 
-        // 4. Context meter + discreet model attribution footer
+    let center_region = container(center_col)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true);
+
+    let mut body = column![top_bar, center_region]
+        .spacing(8)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    if let TabState::Built(built) = &active_tab.state {
+        // 4. Fixed bottom dock (Shrink): Context meter + chat input & controls always 100% visible
         let ctx_line = match &built.context_meter {
             Some(meter) => {
                 let src_label = match meter.source {
@@ -348,7 +433,6 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
                 .color(rgb_to_color(pack.ui.text_muted)),
         ]
         .padding([0, 12]);
-        body = body.push(meta_row);
 
         let is_refreshing = if app.selected_provider == ProviderChoice::AutoCombo {
             !app.refreshing_providers.is_empty()
@@ -369,12 +453,19 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
             lang,
             pack,
         );
-        body = body.push(container(chat_bar_elem).padding(iced::Padding {
-            top: 0.0,
-            right: 12.0,
-            bottom: 12.0,
-            left: 12.0,
-        }));
+        let bottom_dock = column![
+            meta_row,
+            container(chat_bar_elem).padding(iced::Padding {
+                top: 0.0,
+                right: 12.0,
+                bottom: 12.0,
+                left: 12.0,
+            }),
+        ]
+        .spacing(4)
+        .width(Length::Fill)
+        .height(Length::Shrink);
+        body = body.push(bottom_dock);
     }
 
     container(body)
@@ -391,54 +482,103 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
 }
 
 fn view_palette<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message> {
-    let reg = CommandRegistry::default_mvp();
-    let mut col = column![
-        row![
-            text(app.lang.t("palette.title"))
-                .size(13)
-                .color(rgb_to_color(pack.ui.accent)),
-            button(text(app.lang.t("settings.close")).size(11))
-                .padding([2, 8])
-                .style(btn_secondary(pack))
-                .on_press(Message::TogglePalette),
-        ]
-        .spacing(12)
-    ]
-    .spacing(6);
+    let lang = app.lang;
+    let entries = filtered_palette_entries(lang, &app.palette_query);
+    let selected_idx = if entries.is_empty() {
+        0
+    } else {
+        app.palette_nav.selected.min(entries.len() - 1)
+    };
 
-    for (idx, spec) in reg.list().iter().take(8).enumerate() {
-        let marker = if idx == app.palette_nav.selected {
-            ">"
-        } else {
-            " "
-        };
-        let id_str = spec.id.0.clone();
-        col = col.push(
-            button(
-                text(format!("{marker} {}", spec.id.0))
-                    .size(12)
-                    .color(rgb_to_color(pack.ui.text_primary)),
-            )
-            .padding([4, 8])
+    let header = row![
+        text(lang.t("palette.title"))
+            .size(13)
+            .color(rgb_to_color(pack.ui.accent))
+            .width(Length::Fill),
+        button(text(lang.t("settings.close")).size(11))
+            .padding([2, 8])
             .style(btn_secondary(pack))
-            .on_press(Message::ExecutePaletteCommand(id_str)),
+            .on_press(Message::TogglePalette),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let search_box = text_input(lang.t("palette.search_placeholder"), &app.palette_query)
+        .id(Id::new(PALETTE_SEARCH_INPUT_ID))
+        .on_input(Message::PaletteQueryChanged)
+        .on_submit(Message::PaletteSubmit)
+        .size(13)
+        .padding([6, 10])
+        .width(Length::Fill);
+
+    let mut list_col = column![].spacing(4).width(Length::Fill);
+    if entries.is_empty() {
+        list_col = list_col.push(
+            text(lang.t("palette.empty"))
+                .size(12)
+                .color(rgb_to_color(pack.ui.text_muted)),
         );
+    } else {
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let is_selected = idx == selected_idx;
+            let marker = if is_selected { "▸" } else { " " };
+            let shortcut_txt = entry.shortcut.unwrap_or_default();
+            let row_content = row![
+                text(format!("{marker} {}", entry.title))
+                    .size(12)
+                    .color(rgb_to_color(pack.ui.text_primary))
+                    .width(Length::Fill),
+                text(shortcut_txt)
+                    .size(11)
+                    .color(rgb_to_color(pack.ui.text_muted))
+                    .width(Length::Shrink),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+            list_col = list_col.push(
+                button(row_content)
+                    .padding([5, 10])
+                    .width(Length::Fill)
+                    .style(btn_toggle(pack, is_selected))
+                    .on_press(Message::ExecutePaletteCommand(entry.command_id)),
+            );
+        }
     }
 
-    container(container(col).padding(10).style({
-        let surface = rgb_to_color(pack.ui.surface);
-        let border = rgb_to_color(pack.ui.accent);
-        move |_t| container::Style {
-            background: Some(surface.into()),
-            border: Border {
-                color: border,
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..Default::default()
-        }
-    }))
+    let col = column![
+        header,
+        search_box,
+        scrollable(list_col).height(Length::Fill),
+    ]
+    .spacing(8)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    container(
+        container(col)
+            .padding(10)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style({
+                let surface = rgb_to_color(pack.ui.surface);
+                let border = rgb_to_color(pack.ui.accent);
+                move |_t| container::Style {
+                    background: Some(surface.into()),
+                    border: Border {
+                        color: border,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                }
+            }),
+    )
     .padding([0, 12])
+    .width(Length::Fill)
+    .height(Length::Fill)
     .into()
 }
 

@@ -93,31 +93,40 @@ pub fn view<'a>(
     let content = row![
         scrollable(file_col)
             .width(Length::FillPortion(1))
-            .height(Length::Fixed(130.0)),
+            .height(Length::Fill),
         scrollable(hunk_col)
             .width(Length::FillPortion(2))
-            .height(Length::Fixed(130.0)),
+            .height(Length::Fill),
     ]
-    .spacing(10);
+    .spacing(10)
+    .height(Length::Fill);
 
     container(
-        container(column![header, content].spacing(6))
-            .padding(8)
-            .width(Length::Fill)
-            .style({
-                let surface = rgb_to_color(pack.ui.surface);
-                let border = rgb_to_color(pack.ui.border);
-                move |_t| container::Style {
-                    background: Some(surface.into()),
-                    border: Border {
-                        color: border,
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    ..Default::default()
-                }
-            }),
+        container(
+            column![header, content]
+                .spacing(6)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding(8)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style({
+            let surface = rgb_to_color(pack.ui.surface);
+            let border = rgb_to_color(pack.ui.border);
+            move |_t| container::Style {
+                background: Some(surface.into()),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }
+        }),
     )
     .padding([0, 12])
+    .width(Length::Fill)
+    .height(Length::Fill)
     .into()
 }
