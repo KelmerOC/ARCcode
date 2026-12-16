@@ -30,6 +30,7 @@ INTERNAL_CRATES = {
     "arccode-storage",
     "arccode-voice",
     "arccode-ui",
+    "arccode-daemon",
 }
 
 ALLOWED_EXTERNAL_CRATES: dict[str, str] = {
@@ -249,6 +250,25 @@ def check_arccode_core_source() -> None:
                 )
 
 
+def check_no_forbidden_cc_by_sa_assets() -> None:
+    """Ensure optional Herdr win98 CC-BY-SA-3.0 font assets are never staged/bundled."""
+    forbidden_rel_dirs = (
+        Path("defaults") / "mods" / "win98" / "fonts",
+        Path("mods") / "win98" / "fonts",
+    )
+    scan_roots = [ROOT]
+    vendor_root = ROOT / ".local-vendor" / "herdr"
+    if vendor_root.exists():
+        scan_roots.append(vendor_root)
+    for base in scan_roots:
+        for rel in forbidden_rel_dirs:
+            for match in base.rglob(str(rel)):
+                if match.exists():
+                    raise AssertionError(
+                        f"Forbidden CC-BY-SA-3.0 win98 font directory present: {match.relative_to(ROOT)}"
+                    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -269,6 +289,9 @@ def main() -> int:
 
     check_arccode_core_source()
     print("[OK] crates/arccode-core/src contains 0 std::fs/net/process/env references")
+
+    check_no_forbidden_cc_by_sa_assets()
+    print("[OK] 0 forbidden CC-BY-SA-3.0 win98 font assets in repo or .local-vendor/herdr")
     return 0
 
 

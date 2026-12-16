@@ -17,3 +17,6 @@ Desktop.ini
 # Logs and backups
 *.log
 *.bak
+
+# Isolated local vendor binaries & runtime state (Phase 1+ Herdr)
+/.local-vendor/
