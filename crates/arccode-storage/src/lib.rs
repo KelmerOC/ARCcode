@@ -6,6 +6,7 @@
 pub mod db;
 pub mod drafts;
 pub mod memory;
+pub mod model_cache;
 pub mod secrets;
 
 use std::ffi::OsString;
@@ -469,6 +470,163 @@ mod tests {
         assert!(
             project_entries.is_empty(),
             "ARCcode must never create files inside user project folder"
+        );
+    }
+
+    #[test]
+    fn sqlite_model_cache_ttl_and_per_key_paid_overrides() {
+        use crate::model_cache::{
+            DEFAULT_CACHE_TTL_MS, clear_paid_overrides_for_provider, is_cache_stale,
+            load_provider_catalog, mark_model_paid_only, save_provider_catalog,
+        };
+        use arccode_core::model_discovery::{
+            CatalogSource, DiscoveredModel, ModelModality, ModelPricingTier, PROVIDER_AI_STUDIO,
+            key_fingerprint,
+        };
+
+        let db = StorageDb::open_in_memory().expect("open sqlite in-memory");
+        assert!(
+            is_cache_stale(&db, PROVIDER_AI_STUDIO, 1_000, DEFAULT_CACHE_TTL_MS).expect("stale")
+        );
+
+        let models = vec![
+            DiscoveredModel {
+                provider_id: String::from(PROVIDER_AI_STUDIO),
+                model_id: String::from("gemini-flash-latest"),
+                display_name: String::from("Gemini Flash Latest"),
+                pricing: ModelPricingTier::FreeCandidate,
+                modality: ModelModality::ChatCode,
+                is_auto_alias: true,
+                is_legacy_or_snapshot: false,
+                capabilities: arccode_core::guard::ModelCapabilities {
+                    max_context_tokens: 1_000_000,
+                    effective_tpm_cap: Some(250_000),
+                    supports_tools: true,
+                    supports_json_schema: true,
+                    supports_vision: true,
+                },
+                max_output_tokens: Some(65_536),
+                input_cost_per_m: 0.0,
+                output_cost_per_m: 0.0,
+                verified_free: false,
+                paid_override_reason: None,
+            },
+            DiscoveredModel {
+                provider_id: String::from(PROVIDER_AI_STUDIO),
+                model_id: String::from("gemini-pro-latest"),
+                display_name: String::from("Gemini Pro Latest"),
+                pricing: ModelPricingTier::FreeCandidate,
+                modality: ModelModality::ChatCode,
+                is_auto_alias: true,
+                is_legacy_or_snapshot: false,
+                capabilities: arccode_core::guard::ModelCapabilities {
+                    max_context_tokens: 1_000_000,
+                    effective_tpm_cap: Some(250_000),
+                    supports_tools: true,
+                    supports_json_schema: true,
+                    supports_vision: true,
+                },
+                max_output_tokens: Some(65_536),
+                input_cost_per_m: 0.0,
+                output_cost_per_m: 0.0,
+                verified_free: false,
+                paid_override_reason: None,
+            },
+        ];
+        save_provider_catalog(
+            &db,
+            PROVIDER_AI_STUDIO,
+            &models,
+            10_000,
+            CatalogSource::Live,
+        )
+        .expect("save catalog");
+
+        let fp_free_key = key_fingerprint(Some("AIzaFreeKey1"));
+        let fp_paid_key = key_fingerprint(Some("AIzaPaidKey2"));
+
+        mark_model_paid_only(
+            &db,
+            PROVIDER_AI_STUDIO,
+            "gemini-pro-latest",
+            &fp_free_key,
+            "limit: 0 on free tier",
+            11_000,
+        )
+        .expect("mark paid only");
+
+        // Free key sees `gemini-pro-latest` downgraded to PaidOnly.
+        let snap_free = load_provider_catalog(
+            &db,
+            PROVIDER_AI_STUDIO,
+            &fp_free_key,
+            20_000,
+            DEFAULT_CACHE_TTL_MS,
+        )
+        .expect("load free")
+        .expect("snapshot present");
+        assert!(!snap_free.stale);
+        let pro_free = snap_free
+            .models
+            .iter()
+            .find(|m| m.model_id == "gemini-pro-latest")
+            .expect("pro present");
+        assert_eq!(pro_free.pricing, ModelPricingTier::PaidOnly);
+        assert_eq!(
+            pro_free.paid_override_reason.as_deref(),
+            Some("limit: 0 on free tier")
+        );
+
+        // Switching API key isolates overrides so the new key sees it as FreeCandidate again.
+        let snap_paid = load_provider_catalog(
+            &db,
+            PROVIDER_AI_STUDIO,
+            &fp_paid_key,
+            20_000,
+            DEFAULT_CACHE_TTL_MS,
+        )
+        .expect("load paid")
+        .expect("snapshot present");
+        let pro_paid = snap_paid
+            .models
+            .iter()
+            .find(|m| m.model_id == "gemini-pro-latest")
+            .expect("pro present");
+        assert_eq!(pro_paid.pricing, ModelPricingTier::FreeCandidate);
+
+        // TTL expiration marks snapshot stale.
+        let expired = load_provider_catalog(
+            &db,
+            PROVIDER_AI_STUDIO,
+            &fp_free_key,
+            10_000 + DEFAULT_CACHE_TTL_MS + 1,
+            DEFAULT_CACHE_TTL_MS,
+        )
+        .expect("load expired")
+        .expect("snapshot present");
+        assert!(expired.stale);
+
+        // Clearing overrides restores the model on the original key as well.
+        let cleared = clear_paid_overrides_for_provider(&db, PROVIDER_AI_STUDIO, None)
+            .expect("clear overrides");
+        assert_eq!(cleared, 1);
+        let restored = load_provider_catalog(
+            &db,
+            PROVIDER_AI_STUDIO,
+            &fp_free_key,
+            20_000,
+            DEFAULT_CACHE_TTL_MS,
+        )
+        .expect("load restored")
+        .expect("snapshot present");
+        assert_eq!(
+            restored
+                .models
+                .iter()
+                .find(|m| m.model_id == "gemini-pro-latest")
+                .expect("pro present")
+                .pricing,
+            ModelPricingTier::FreeCandidate
         );
     }
 }

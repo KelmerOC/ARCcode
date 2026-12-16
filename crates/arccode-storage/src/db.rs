@@ -96,8 +96,50 @@ impl StorageDb {
                 INSERT INTO memories_fts(rowid, title, summary, detail)
                 VALUES (new.id, new.title, new.summary, new.detail);
             END;
+
+            CREATE TABLE IF NOT EXISTS provider_catalog_meta (
+                provider_id TEXT PRIMARY KEY,
+                updated_at_ms INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                last_error TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS provider_models_cache (
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                pricing TEXT NOT NULL,
+                modality TEXT NOT NULL,
+                is_auto_alias INTEGER NOT NULL DEFAULT 0,
+                is_legacy_or_snapshot INTEGER NOT NULL DEFAULT 0,
+                max_context_tokens INTEGER NOT NULL,
+                effective_tpm_cap INTEGER,
+                max_output_tokens INTEGER,
+                supports_tools INTEGER NOT NULL DEFAULT 0,
+                supports_json_schema INTEGER NOT NULL DEFAULT 0,
+                supports_vision INTEGER NOT NULL DEFAULT 0,
+                input_cost_per_m REAL NOT NULL DEFAULT 0.0,
+                output_cost_per_m REAL NOT NULL DEFAULT 0.0,
+                verified_free INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (provider_id, model_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS model_paid_overrides (
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                key_fingerprint TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                marked_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (provider_id, model_id, key_fingerprint)
+            );
             "#,
         )?;
+        // Forward-compatible migration for existing arccode.db files created before `is_legacy_or_snapshot`.
+        let _ = conn.execute(
+            "ALTER TABLE provider_models_cache ADD COLUMN is_legacy_or_snapshot INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self { conn })
     }
 
