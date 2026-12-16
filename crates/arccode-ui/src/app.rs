@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arccode_core::commands::{FocusZone, WorkMode};
+use arccode_core::commands::{ExecutionMode, FocusZone, WorkMode};
 use arccode_core::guard::ContextMeter;
 use arccode_core::keymap::{
     KeyCode, KeyModifiers, KeyProfile, TargetOs, default_bindings, resolve_key_event,
@@ -16,6 +16,7 @@ use arccode_core::model_discovery::{
     filter_models, format_relative_age, missing_key_message, normalize_discovered_models,
     ollama_not_detected_message,
 };
+use arccode_core::sandbox::{CliAdapterInfo, DiffHunk, DiffNumstatEntry, TerminalSnapshot};
 use arccode_core::ui_utils::{ApprovalGuard, ListNav, TabState};
 use arccode_core::{CommandId, CommandInvocation, UiEvent};
 use arccode_runtime::create_channel_pair;
@@ -31,6 +32,7 @@ use crate::i18n::Language;
 use crate::themes::ThemeChoice;
 use crate::views::clean_chat;
 use crate::widgets::approval_modal::PendingApproval;
+use crate::widgets::terminal::pty_key_to_bytes;
 
 /// Provider choices available in the chat bar and Settings drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,8 +167,13 @@ pub enum Message {
     SelectProvider(ProviderChoice),
     SelectSettingsProvider(ProviderChoice),
     SelectModel(ModelOption),
-    RefreshModels { provider_id: String, force: bool },
-    VerifyFreeModels { provider_id: String },
+    RefreshModels {
+        provider_id: String,
+        force: bool,
+    },
+    VerifyFreeModels {
+        provider_id: String,
+    },
     ToggleFreeOnlyFilter,
     ToggleShowNonChatFilter,
     OllamaBaseUrlChanged(String),
@@ -185,11 +192,34 @@ pub enum Message {
     SettingsApiKeyChanged(String),
     SaveProviderKey,
     ExecutePaletteCommand(String),
-    DecideApproval { request_id: String, approved: bool },
+    DecideApproval {
+        request_id: String,
+        approved: bool,
+    },
     VoiceStubClicked,
     AutosaveTick,
     WindowFocused(bool),
     KeyboardShortcut(CommandId),
+    RawKeyPress {
+        key: keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        text: Option<String>,
+        text_focused: bool,
+    },
+    PtyImePreedit(Option<String>),
+    PtyImeCommit(String),
+    ToggleTurboMode,
+    ToggleTerminal,
+    FocusTerminal,
+    ExitTerminalFocus,
+    PtyInputBytes(Vec<u8>),
+    ToggleDiffs,
+    LoadDiffHunks(String),
+    RevertAgentDiffs,
+    UndoTurn,
+    RedoTurn,
+    LaunchPilotCli(String),
+    DismissEmergencyRecovery,
     CloseRequested,
     NoOp,
 }
@@ -224,6 +254,21 @@ pub struct ArcCodeApp {
     pub window_focused: bool,
     pub draft_dirty: bool,
     pub runtime_tx: Option<mpsc::Sender<CommandInvocation>>,
+    pub execution_mode: ExecutionMode,
+    pub show_terminal: bool,
+    pub terminal_focused: bool,
+    pub terminal_snapshot: Option<TerminalSnapshot>,
+    pub ime_preedit: Option<String>,
+    pub show_diffs: bool,
+    pub diff_agent_id: String,
+    pub diff_entries: Vec<DiffNumstatEntry>,
+    pub selected_diff_file: Option<String>,
+    pub active_diff_hunks: Vec<DiffHunk>,
+    pub cli_adapters: Vec<CliAdapterInfo>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub last_checkpoint_id: Option<String>,
+    pub emergency_recovery_visible: bool,
 }
 
 impl Default for ArcCodeApp {
@@ -294,6 +339,21 @@ impl ArcCodeApp {
             window_focused: true,
             draft_dirty: false,
             runtime_tx: None,
+            execution_mode: ExecutionMode::Safe,
+            show_terminal: false,
+            terminal_focused: false,
+            terminal_snapshot: None,
+            ime_preedit: None,
+            show_diffs: false,
+            diff_agent_id: String::from("main"),
+            diff_entries: Vec::new(),
+            selected_diff_file: None,
+            active_diff_hunks: Vec::new(),
+            cli_adapters: Vec::new(),
+            can_undo: false,
+            can_redo: false,
+            last_checkpoint_id: None,
+            emergency_recovery_visible: false,
         };
         app.recompute_model_options();
         app
@@ -661,11 +721,194 @@ impl ArcCodeApp {
             Message::KeyboardShortcut(cmd_id) => {
                 return self.apply_command_id(&cmd_id, unix_now_ms());
             }
+            Message::RawKeyPress {
+                key,
+                modifiers,
+                text,
+                text_focused,
+            } => {
+                return self.handle_raw_key_press(&key, modifiers, text.as_deref(), text_focused);
+            }
+            Message::PtyImePreedit(preedit) => {
+                if self.terminal_focused {
+                    self.ime_preedit = preedit.filter(|s| !s.is_empty());
+                }
+            }
+            Message::PtyImeCommit(committed) => {
+                if self.terminal_focused {
+                    self.ime_preedit = None;
+                    if !committed.is_empty() {
+                        let pane_id = self
+                            .terminal_snapshot
+                            .as_ref()
+                            .map(|sn| sn.pane_id.as_str())
+                            .unwrap_or("main-pty");
+                        self.dispatch_command(
+                            "terminal.input",
+                            serde_json::json!({
+                                "pane_id": pane_id,
+                                "data": committed
+                            }),
+                        );
+                    }
+                }
+            }
+            Message::ToggleTurboMode => {
+                self.execution_mode = match self.execution_mode {
+                    ExecutionMode::Safe => ExecutionMode::Turbo,
+                    ExecutionMode::Turbo => ExecutionMode::Safe,
+                };
+                self.dispatch_command("mode.toggle_turbo", serde_json::json!({}));
+            }
+            Message::ToggleTerminal => {
+                self.show_terminal = !self.show_terminal;
+                if self.show_terminal {
+                    self.terminal_focused = true;
+                    self.dispatch_command(
+                        "terminal.toggle",
+                        serde_json::json!({ "pane_id": "main-pty", "cols": 96, "rows": 24 }),
+                    );
+                } else {
+                    self.terminal_focused = false;
+                }
+            }
+            Message::FocusTerminal => {
+                self.show_terminal = true;
+                self.terminal_focused = true;
+            }
+            Message::ExitTerminalFocus => {
+                self.terminal_focused = false;
+                self.ime_preedit = None;
+            }
+            Message::PtyInputBytes(bytes) => {
+                let pane_id = self
+                    .terminal_snapshot
+                    .as_ref()
+                    .map(|sn| sn.pane_id.as_str())
+                    .unwrap_or("main-pty");
+                let data = String::from_utf8_lossy(&bytes).to_string();
+                self.dispatch_command(
+                    "terminal.input",
+                    serde_json::json!({
+                        "pane_id": pane_id,
+                        "data": data
+                    }),
+                );
+            }
+            Message::ToggleDiffs => {
+                self.show_diffs = !self.show_diffs;
+                if self.show_diffs {
+                    self.dispatch_command(
+                        "diffs.toggle",
+                        serde_json::json!({ "agent_id": self.diff_agent_id }),
+                    );
+                }
+            }
+            Message::LoadDiffHunks(file_path) => {
+                self.selected_diff_file = Some(file_path.clone());
+                self.dispatch_command(
+                    "diffs.load_hunks",
+                    serde_json::json!({
+                        "agent_id": self.diff_agent_id,
+                        "file_path": file_path
+                    }),
+                );
+            }
+            Message::RevertAgentDiffs => {
+                let paths: Vec<String> = self.diff_entries.iter().map(|e| e.path.clone()).collect();
+                self.dispatch_command(
+                    "diffs.revert_agent",
+                    serde_json::json!({
+                        "agent_id": self.diff_agent_id,
+                        "paths": paths
+                    }),
+                );
+            }
+            Message::UndoTurn => {
+                let thread_id = self.active_tab().id.clone();
+                self.dispatch_command("chat.undo", serde_json::json!({ "thread_id": thread_id }));
+            }
+            Message::RedoTurn => {
+                let thread_id = self.active_tab().id.clone();
+                self.dispatch_command("chat.redo", serde_json::json!({ "thread_id": thread_id }));
+            }
+            Message::LaunchPilotCli(cli_id) => {
+                self.show_terminal = true;
+                self.terminal_focused = true;
+                self.dispatch_command(
+                    "cli.launch_pilot",
+                    serde_json::json!({
+                        "cli_id": cli_id,
+                        "pane_id": format!("cli-{cli_id}")
+                    }),
+                );
+            }
+            Message::DismissEmergencyRecovery => {
+                self.emergency_recovery_visible = false;
+            }
             Message::CloseRequested => {
                 self.dispatch_command("agent.emergency_stop", serde_json::json!({}));
                 return iced::exit();
             }
             Message::NoOp => {}
+        }
+        Task::none()
+    }
+
+    /// Routes keyboard events with strict `FocusZone::EmbeddedTerminal` pass-through.
+    pub fn handle_raw_key_press(
+        &mut self,
+        key: &keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        composed_text: Option<&str>,
+        text_focused: bool,
+    ) -> Task<Message> {
+        let os = if cfg!(target_os = "macos") {
+            TargetOs::MacOs
+        } else if cfg!(target_os = "linux") {
+            TargetOs::Linux
+        } else {
+            TargetOs::Windows
+        };
+        let bindings = default_bindings(KeyProfile::StandardEditor, os);
+
+        if self.terminal_focused {
+            if let Some(chord) = to_core_chord(key, modifiers)
+                && let Some(cmd_id) =
+                    resolve_key_event(&bindings, FocusZone::EmbeddedTerminal, &chord, true)
+            {
+                return self.apply_command_id(&cmd_id, unix_now_ms());
+            }
+            if !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.command()
+                && let Some(txt) = composed_text.filter(|t| !t.is_empty())
+            {
+                return self.update(Message::PtyInputBytes(txt.as_bytes().to_vec()));
+            }
+            if let Some(bytes) = pty_key_to_bytes(key, modifiers) {
+                return self.update(Message::PtyInputBytes(bytes));
+            }
+            return Task::none();
+        }
+
+        let Some(chord) = to_core_chord(key, modifiers) else {
+            return Task::none();
+        };
+        let zone = if text_focused {
+            FocusZone::ChatInput
+        } else {
+            FocusZone::Global
+        };
+        if chord.key == KeyCode::Enter
+            && !chord.modifiers.shift
+            && !chord.modifiers.mod_key
+            && zone == FocusZone::ChatInput
+        {
+            return Task::none();
+        }
+        if let Some(cmd_id) = resolve_key_event(&bindings, zone, &chord, text_focused) {
+            return self.apply_command_id(&cmd_id, unix_now_ms());
         }
         Task::none()
     }
@@ -710,6 +953,12 @@ impl ArcCodeApp {
             "combo.apply_substitutions" => self.update(Message::ApplyComboSubstitutions),
             "thread.new" => self.update(Message::NewTab),
             "agent.emergency_stop" => self.update(Message::EmergencyStop),
+            "terminal.toggle" => self.update(Message::ToggleTerminal),
+            "terminal.exit_focus" => self.update(Message::ExitTerminalFocus),
+            "diffs.toggle" => self.update(Message::ToggleDiffs),
+            "mode.toggle_turbo" => self.update(Message::ToggleTurboMode),
+            "chat.undo" => self.update(Message::UndoTurn),
+            "chat.redo" => self.update(Message::RedoTurn),
             "chat.send" => self.update(Message::SendPrompt),
             "approval.approve" => {
                 if let Some(p) = self.pending_approval.clone() {
@@ -756,6 +1005,14 @@ impl ArcCodeApp {
             TabState::Built(built) => {
                 let text = built.editor.text().trim().to_string();
                 if text.is_empty() {
+                    return;
+                }
+                if text == "/undo" || text == "/redo" {
+                    built.editor = text_editor::Content::new();
+                    let is_undo = text == "/undo";
+                    let cmd_name = if is_undo { "chat.undo" } else { "chat.redo" };
+                    self.draft_dirty = false;
+                    self.dispatch_command(cmd_name, serde_json::json!({ "thread_id": thread_id }));
                     return;
                 }
                 built.messages.push(ChatEntry {
@@ -1044,13 +1301,15 @@ impl ArcCodeApp {
             } => {
                 self.is_streaming = false;
                 self.pending_approval = None;
+                self.terminal_focused = false;
+                self.emergency_recovery_visible = true;
                 for tab in &mut self.tabs {
                     if let TabState::Built(built) = &mut tab.state {
                         built.is_thinking = false;
                     }
                 }
                 self.notice_banner = Some(format!(
-                    "Parada de Emergencia completa ({cancelled_approvals} aprobaciones canceladas)."
+                    "Parada de Emergencia completa ({cancelled_approvals} aprobaciones canceladas; borradores conservados)."
                 ));
             }
             UiEvent::ErrorOccurred { thread_id, message } => {
@@ -1080,16 +1339,64 @@ impl ArcCodeApp {
                     self.notice_banner = Some(message);
                 }
             }
-            UiEvent::ExecutionModeChanged { .. }
-            | UiEvent::TerminalSnapshotUpdated { .. }
-            | UiEvent::TerminalExited { .. }
-            | UiEvent::DiffSummaryUpdated { .. }
-            | UiEvent::DiffHunksLoaded { .. }
-            | UiEvent::ExternalEditDetected { .. }
-            | UiEvent::CliAdaptersStatus { .. }
-            | UiEvent::UndoRedoStatus { .. }
-            | UiEvent::CheckpointCreated { .. }
-            | UiEvent::AgentStateChanged { .. } => {}
+            UiEvent::ExecutionModeChanged { mode } => {
+                self.execution_mode = mode;
+            }
+            UiEvent::TerminalSnapshotUpdated { snapshot } => {
+                self.terminal_snapshot = Some(snapshot);
+            }
+            UiEvent::TerminalExited { pane_id, exit_code } => {
+                self.terminal_focused = false;
+                self.notice_banner =
+                    Some(format!("PTY `{pane_id}` finalizada (código {exit_code})."));
+            }
+            UiEvent::DiffSummaryUpdated { agent_id, entries } => {
+                self.diff_agent_id = agent_id;
+                self.diff_entries = entries;
+            }
+            UiEvent::DiffHunksLoaded {
+                agent_id,
+                file_path,
+                hunks,
+            } => {
+                self.diff_agent_id = agent_id;
+                self.selected_diff_file = Some(file_path);
+                self.active_diff_hunks = hunks;
+            }
+            UiEvent::ExternalEditDetected {
+                path,
+                paused_agent_id,
+            } => {
+                let agent_note = paused_agent_id
+                    .as_deref()
+                    .map(|id| format!(" · agente `{id}` pausado"))
+                    .unwrap_or_default();
+                self.notice_banner = Some(format!(
+                    "Edición externa detectada en `{path}`{agent_note}; GIT_Q bloqueado."
+                ));
+            }
+            UiEvent::CliAdaptersStatus { adapters } => {
+                self.cli_adapters = adapters;
+            }
+            UiEvent::UndoRedoStatus {
+                can_undo,
+                can_redo,
+                last_checkpoint_id,
+            } => {
+                self.can_undo = can_undo;
+                self.can_redo = can_redo;
+                self.last_checkpoint_id = last_checkpoint_id;
+            }
+            UiEvent::CheckpointCreated {
+                checkpoint_id,
+                label,
+                ..
+            } => {
+                self.last_checkpoint_id = Some(checkpoint_id);
+                self.can_undo = true;
+                self.notice_banner = Some(format!("Checkpoint automático guardado ({label})."));
+            }
+            UiEvent::AgentStateChanged { .. } => {}
         }
     }
 
@@ -1217,38 +1524,39 @@ fn handle_raw_event(
         Event::Window(window::Event::Focused) => Some(Message::WindowFocused(true)),
         Event::Window(window::Event::Unfocused) => Some(Message::WindowFocused(false)),
         Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
+        Event::InputMethod(ime_ev) => {
+            let dbg = format!("{ime_ev:?}");
+            if let Some(rest) = dbg.strip_prefix("Preedit(") {
+                let text = rest
+                    .split("\",")
+                    .next()
+                    .map(|s| s.trim_start_matches('"').to_string())
+                    .filter(|s| !s.is_empty());
+                Some(Message::PtyImePreedit(text))
+            } else if let Some(rest) = dbg.strip_prefix("Commit(\"") {
+                let text = rest.trim_end_matches("\")").to_string();
+                Some(Message::PtyImeCommit(text))
+            } else {
+                Some(Message::PtyImePreedit(None))
+            }
+        }
         Event::Keyboard(keyboard::Event::KeyPressed {
             key,
             modifiers,
+            text,
             repeat,
             ..
         }) => {
             if repeat {
                 return None;
             }
-            let chord = to_core_chord(&key, modifiers)?;
-            let os = if cfg!(target_os = "macos") {
-                TargetOs::MacOs
-            } else if cfg!(target_os = "linux") {
-                TargetOs::Linux
-            } else {
-                TargetOs::Windows
-            };
-            let bindings = default_bindings(KeyProfile::StandardEditor, os);
             let text_focused = status == iced::event::Status::Captured;
-            let zone = if text_focused {
-                FocusZone::ChatInput
-            } else {
-                FocusZone::Global
-            };
-            if chord.key == arccode_core::keymap::KeyCode::Enter
-                && !chord.modifiers.shift
-                && !chord.modifiers.mod_key
-                && zone == FocusZone::ChatInput
-            {
-                return None;
-            }
-            resolve_key_event(&bindings, zone, &chord, text_focused).map(Message::KeyboardShortcut)
+            Some(Message::RawKeyPress {
+                key,
+                modifiers,
+                text: text.map(|s| s.to_string()),
+                text_focused,
+            })
         }
         _ => None,
     }
@@ -1260,12 +1568,19 @@ fn to_core_chord(
 ) -> Option<arccode_core::keymap::KeyChord> {
     let mapped_key = match key.as_ref() {
         keyboard::Key::Named(Named::F1) => KeyCode::F(1),
+        keyboard::Key::Named(Named::F2) => KeyCode::F(2),
+        keyboard::Key::Named(Named::F3) => KeyCode::F(3),
+        keyboard::Key::Named(Named::F4) => KeyCode::F(4),
         keyboard::Key::Named(Named::F11) => KeyCode::F(11),
         keyboard::Key::Named(Named::Enter) => KeyCode::Enter,
         keyboard::Key::Named(Named::Escape) => KeyCode::Escape,
         keyboard::Key::Named(Named::Backspace) => KeyCode::Backspace,
         keyboard::Key::Named(Named::Tab) => KeyCode::Tab,
         keyboard::Key::Named(Named::Space) => KeyCode::Space,
+        keyboard::Key::Named(Named::ArrowUp) => KeyCode::Up,
+        keyboard::Key::Named(Named::ArrowDown) => KeyCode::Down,
+        keyboard::Key::Named(Named::ArrowLeft) => KeyCode::Left,
+        keyboard::Key::Named(Named::ArrowRight) => KeyCode::Right,
         keyboard::Key::Character(s) => {
             let mut chars = s.chars();
             let ch = chars.next()?.to_ascii_lowercase();
@@ -1282,10 +1597,21 @@ fn to_core_chord(
         _ => return None,
     };
 
+    let (mod_key, ctrl) = if cfg!(target_os = "macos") {
+        (
+            modifiers.contains(keyboard::Modifiers::COMMAND),
+            modifiers.control(),
+        )
+    } else if matches!(mapped_key, KeyCode::Tab) {
+        (false, modifiers.control())
+    } else {
+        (modifiers.contains(keyboard::Modifiers::COMMAND), false)
+    };
+
     Some(arccode_core::keymap::KeyChord {
         modifiers: KeyModifiers {
-            mod_key: modifiers.contains(keyboard::Modifiers::COMMAND),
-            ctrl: modifiers.control(),
+            mod_key,
+            ctrl,
             alt: modifiers.alt(),
             shift: modifiers.shift(),
         },

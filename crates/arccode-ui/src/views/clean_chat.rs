@@ -3,7 +3,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arccode_core::commands::CommandRegistry;
+use arccode_core::commands::{CommandRegistry, ExecutionMode};
 use arccode_core::guard::{ContextAlert, ContextUsageSource};
 use arccode_core::model_discovery::PROVIDER_OLLAMA;
 use arccode_core::ui_utils::{TabState, ThemePackDef};
@@ -15,7 +15,9 @@ use crate::i18n::{Language, mod_key_name};
 use crate::themes::{
     btn_mode_build, btn_mode_plan, btn_secondary, btn_tab, btn_toggle, rgb_to_color,
 };
-use crate::widgets::{approval_modal, chat_bar, markdown_view, output_viewer};
+use crate::widgets::{
+    approval_modal, chat_bar, diff_viewer, markdown_view, output_viewer, terminal,
+};
 
 /// Renders the Clean Chat MVP view.
 pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message> {
@@ -76,12 +78,32 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
             )),
             row![
                 mode_pill,
-                container(
-                    text(lang.t("safety.safe"))
-                        .size(11)
-                        .color(rgb_to_color(pack.ui.success)),
+                button(
+                    text(if app.execution_mode == ExecutionMode::Turbo {
+                        lang.t("safety.turbo")
+                    } else {
+                        lang.t("safety.safe")
+                    })
+                    .size(11)
+                    .color(rgb_to_color(
+                        if app.execution_mode == ExecutionMode::Turbo {
+                            pack.ui.warning
+                        } else {
+                            pack.ui.success
+                        }
+                    ))
                 )
-                .padding([4, 8]),
+                .padding([4, 8])
+                .style(btn_toggle(pack, app.execution_mode == ExecutionMode::Turbo))
+                .on_press(Message::ToggleTurboMode),
+                button(text(lang.t("pty.btn")).size(11))
+                    .padding([4, 8])
+                    .style(btn_toggle(pack, app.show_terminal))
+                    .on_press(Message::ToggleTerminal),
+                button(text(lang.t("diffs.btn")).size(11))
+                    .padding([4, 8])
+                    .style(btn_toggle(pack, app.show_diffs))
+                    .on_press(Message::ToggleDiffs),
                 button(text(lang.t("palette.btn")).size(11))
                     .padding([4, 8])
                     .style(btn_secondary(pack))
@@ -242,6 +264,31 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
     }
     if app.show_settings {
         body = body.push(view_settings(app, pack));
+    }
+
+    if app.emergency_recovery_visible {
+        body = body.push(view_emergency_recovery(app, pack));
+    }
+
+    if app.show_diffs {
+        body = body.push(diff_viewer::view(
+            &app.diff_agent_id,
+            &app.diff_entries,
+            app.selected_diff_file.as_deref(),
+            &app.active_diff_hunks,
+            lang,
+            pack,
+        ));
+    }
+
+    if app.show_terminal {
+        body = body.push(terminal::view(
+            app.terminal_snapshot.as_ref(),
+            app.terminal_focused,
+            app.ime_preedit.as_deref(),
+            lang,
+            pack,
+        ));
     }
 
     if let Some(pending) = &app.pending_approval {
@@ -605,6 +652,7 @@ fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Me
         .align_y(Alignment::Center)
         .width(Length::Fill),
         action_row,
+        view_pilot_cli_honesty_section(app, pack),
     ]
     .spacing(8)
     .width(Length::Fill);
@@ -625,4 +673,128 @@ fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Me
     .width(Length::Fill)
     .padding([0, 12])
     .into()
+}
+
+fn view_emergency_recovery<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message> {
+    let lang = app.lang;
+    let cp_note = app
+        .last_checkpoint_id
+        .as_deref()
+        .map(|id| format!(" · Checkpoint: {id}"))
+        .unwrap_or_default();
+
+    let bar = row![
+        text(format!(
+            "Parada de Emergencia activa (borradores intactos{cp_note})"
+        ))
+        .size(12)
+        .color(rgb_to_color(pack.ui.warning))
+        .width(Length::Fill),
+        button(text(lang.t("estop.inspect")).size(11))
+            .padding([4, 10])
+            .style(btn_secondary(pack))
+            .on_press(Message::ToggleDiffs),
+        button(text(lang.t("estop.revert")).size(11))
+            .padding([4, 10])
+            .style(btn_secondary(pack))
+            .on_press(Message::UndoTurn),
+        button(text(lang.t("settings.close")).size(11))
+            .padding([4, 8])
+            .style(btn_secondary(pack))
+            .on_press(Message::DismissEmergencyRecovery),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    container(container(bar).padding(8).width(Length::Fill).style({
+        let surface = rgb_to_color(pack.ui.surface);
+        let border = rgb_to_color(pack.ui.warning);
+        move |_t| container::Style {
+            background: Some(surface.into()),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
+    }))
+    .padding([0, 12])
+    .into()
+}
+
+fn view_pilot_cli_honesty_section<'a>(
+    app: &'a ArcCodeApp,
+    pack: &ThemePackDef,
+) -> Element<'a, Message> {
+    let mut col = column![
+        text("CLIs Piloto Aislados (Matriz de Honestidad — Fase 2a)")
+            .size(12)
+            .color(rgb_to_color(pack.ui.accent)),
+    ]
+    .spacing(4);
+
+    if app.cli_adapters.is_empty() {
+        col = col.push(
+            text("claude / opencode: esperando detección en PATH (Proxy axum + Worktree listos).")
+                .size(11)
+                .color(rgb_to_color(pack.ui.text_muted)),
+        );
+    } else {
+        for adapter in &app.cli_adapters {
+            let status_txt = if adapter.available {
+                "Instalado"
+            } else {
+                "No en PATH"
+            };
+            let mid_turn = if adapter.honesty.mid_turn_failover_supported {
+                "Sí"
+            } else {
+                "No (entre turnos)"
+            };
+            let cli_id = adapter.cli_id.clone();
+            col = col.push(
+                row![
+                    column![
+                        text(format!(
+                            "{} [{status_txt}] · {} · Relevo mid-turn: {mid_turn}",
+                            adapter.honesty.managed_by_cli_label,
+                            adapter.honesty.context_metering_label
+                        ))
+                        .size(11)
+                        .color(rgb_to_color(pack.ui.text_primary)),
+                        text(&adapter.honesty.auth_isolation_note)
+                            .size(10)
+                            .color(rgb_to_color(pack.ui.text_muted)),
+                    ]
+                    .width(Length::Fill),
+                    button(text("Lanzar en PTY").size(11))
+                        .padding([3, 10])
+                        .style(btn_secondary(pack))
+                        .on_press(Message::LaunchPilotCli(cli_id)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    container(col)
+        .padding(8)
+        .width(Length::Fill)
+        .style({
+            let bg = rgb_to_color(pack.ui.background);
+            let border = rgb_to_color(pack.ui.border);
+            move |_t| container::Style {
+                background: Some(bg.into()),
+                border: Border {
+                    color: border,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
 }

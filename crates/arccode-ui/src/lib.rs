@@ -517,4 +517,159 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn pty_focus_passes_through_vim_keys_escapes_with_shift_esc_and_emergency_stops() {
+        use arccode_core::agent_detect::CliHonestyMatrix;
+        use arccode_core::commands::ExecutionMode;
+        use arccode_core::sandbox::{CliAdapterInfo, DiffNumstatEntry, TerminalSnapshot};
+        use iced::keyboard::{self, Modifiers, key::Named};
+
+        let mut app = ArcCodeApp::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(32);
+        app.runtime_tx = Some(cmd_tx);
+
+        // Focus PTY
+        let _ = app.update(Message::ToggleTerminal);
+        assert!(app.show_terminal);
+        assert!(app.terminal_focused);
+
+        // Ctrl+C, Esc, Tab, and F1..F4 pass strictly to PTY (`terminal.input`) without hijacking!
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Character("c".into()),
+            Modifiers::CTRL,
+            None,
+            true,
+        );
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Named(Named::Escape),
+            Modifiers::empty(),
+            None,
+            true,
+        );
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Named(Named::Tab),
+            Modifiers::empty(),
+            None,
+            true,
+        );
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Named(Named::F1),
+            Modifiers::empty(),
+            None,
+            true,
+        );
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Named(Named::F4),
+            Modifiers::empty(),
+            None,
+            true,
+        );
+
+        let mut pty_inputs = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if cmd.id.0 == "terminal.input" {
+                pty_inputs.push(
+                    cmd.args
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                );
+            }
+        }
+        assert_eq!(pty_inputs, vec!["\x03", "\x1b", "\t", "\x1bOP", "\x1bOS"]);
+
+        // IME Preedit & Commit inside focused PTY
+        let _ = app.update(Message::PtyImePreedit(Some(String::from("á"))));
+        assert_eq!(app.ime_preedit.as_deref(), Some("á"));
+        let _ = app.update(Message::PtyImeCommit(String::from("á")));
+        assert!(app.ime_preedit.is_none());
+        let ime_cmd = cmd_rx.try_recv().expect("ime commit sent to PTY");
+        assert_eq!(ime_cmd.id.0, "terminal.input");
+        assert_eq!(ime_cmd.args["data"], "á");
+
+        // Mod+Shift+Backspace triggers Emergency Stop EVEN WHILE PTY IS FOCUSED!
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Named(Named::Backspace),
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            None,
+            true,
+        );
+        let mut saw_estop = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if cmd.id.0 == "agent.emergency_stop" {
+                saw_estop = true;
+            }
+        }
+        assert!(
+            saw_estop,
+            "Mod+Shift+Backspace must fire Emergency Stop from PTY"
+        );
+
+        let _ = app.update(Message::RuntimeEvent(UiEvent::EmergencyStopped {
+            cancelled_approvals: 0,
+        }));
+        assert!(app.emergency_recovery_visible);
+        assert!(!app.terminal_focused);
+
+        // Shift+Esc exits PTY focus cleanly
+        let _ = app.update(Message::FocusTerminal);
+        assert!(app.terminal_focused);
+        let _ = app.handle_raw_key_press(
+            &keyboard::Key::Named(Named::Escape),
+            Modifiers::SHIFT,
+            None,
+            true,
+        );
+        assert!(!app.terminal_focused);
+
+        // Turbo toggle, TerminalSnapshot, DiffViewer, and CLI Honesty Matrix render cleanly
+        let _ = app.update(Message::ToggleTurboMode);
+        assert_eq!(app.execution_mode, ExecutionMode::Turbo);
+        let _ = app.update(Message::RuntimeEvent(UiEvent::TerminalSnapshotUpdated {
+            snapshot: TerminalSnapshot {
+                pane_id: String::from("main-pty"),
+                cols: 80,
+                rows: 24,
+                lines: vec![String::from("ARCCODE_ENV=1 ready")],
+                cursor_col: 0,
+                cursor_row: 1,
+                title: String::from("ARCcode PTY"),
+                content_seq: 2,
+                arccode_env_active: true,
+            },
+        }));
+        app.show_diffs = true;
+        let _ = app.update(Message::RuntimeEvent(UiEvent::DiffSummaryUpdated {
+            agent_id: String::from("agent-1"),
+            entries: vec![DiffNumstatEntry {
+                path: String::from("src/lib.rs"),
+                added: 4,
+                deleted: 1,
+                is_binary: false,
+            }],
+        }));
+        app.show_settings = true;
+        let _ = app.update(Message::RuntimeEvent(UiEvent::CliAdaptersStatus {
+            adapters: vec![CliAdapterInfo {
+                cli_id: String::from("claude"),
+                binary_name: String::from("claude"),
+                available: false,
+                binary_path: None,
+                auth_mode: String::from("Proxy axum"),
+                honesty: CliHonestyMatrix {
+                    cli_id: String::from("claude"),
+                    managed_by_cli_label: String::from("Gestionado por CLI (Claude Code)"),
+                    mid_turn_failover_supported: false,
+                    context_metering_label: String::from("Gestionado por CLI"),
+                    approval_support_label: String::from("PTY"),
+                    pause_behavior_label: String::from("Attach"),
+                    worktree_revert_supported: true,
+                    auth_isolation_note: String::from("Proxy axum 127.0.0.1"),
+                },
+            }],
+        }));
+        let _view = app.view();
+    }
 }

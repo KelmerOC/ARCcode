@@ -26,7 +26,7 @@ fn main() -> iced::Result {
     if let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" | "-V" => {
-                println!("{BINARY_NAME} 0.1.0-mvp");
+                println!("{BINARY_NAME} 0.2a.0-sandbox-pty");
                 return Ok(());
             }
             "--smoke-test" => {
@@ -72,11 +72,11 @@ fn run_smoke_test() {
     });
     let _ = ev_rx.try_recv();
     let _ = UiEvent::Ready {
-        app_version: String::from("0.1.0-mvp"),
+        app_version: String::from("0.2a.0-sandbox-pty"),
     };
 
     println!(
-        "{} 0.1.0-mvp smoke-test OK | catalog_models={} | saved_tabs={} | unbuilt_tabs={}",
+        "{} 0.2a.0-sandbox-pty smoke-test OK | catalog_models={} | saved_tabs={} | unbuilt_tabs={}",
         BINARY_NAME,
         engine.catalog().models.len(),
         app.tabs.len(),
