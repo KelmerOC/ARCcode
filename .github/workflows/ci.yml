@@ -71,6 +71,9 @@ jobs:
       - name: Inspect arccode-core dependency tree
         run: cargo tree -e normal -p arccode-core --locked
 
+      - name: Verify zero-collision master keymap
+        run: cargo test -p arccode-core keymap_no_collisions --locked
+
       - name: Verify MSRV, closed allowlist, and core isolation
         run: python3 scripts/check_policy.py
 

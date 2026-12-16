@@ -5,10 +5,20 @@
 //! `arccode-core` contains zero UI, network, filesystem, or OS-specific
 //! dependencies. All crates depend inward on these contracts.
 
+pub mod cir;
+pub mod commands;
+pub mod context_trim;
+pub mod guard;
+pub mod keymap;
+pub mod router;
 pub mod schema;
 pub mod traits;
+pub mod ui_utils;
 
 use serde::{Deserialize, Serialize};
+
+use crate::commands::WorkMode;
+use crate::guard::ContextMeter;
 
 /// Official application display name.
 pub const APP_NAME: &str = "ARCcode";
@@ -40,11 +50,64 @@ pub struct CommandInvocation {
 }
 
 /// Decoupled event emitted from `arccode-runtime` toward `arccode-ui`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
     /// Signals that the runtime initialized cleanly.
     Ready { app_version: String },
     /// Informational status notice for the user interface.
     Notice { message: String },
+    /// Active thread work mode (`Build` vs `Plan`) updated.
+    WorkModeChanged { thread_id: String, mode: WorkMode },
+    /// Streaming assistant text/reasoning delta.
+    StreamDelta {
+        thread_id: String,
+        text_delta: String,
+        reasoning_delta: String,
+    },
+    /// Assistant turn finished cleanly with provider/model attribution.
+    TurnCompleted {
+        thread_id: String,
+        provider_id: String,
+        model_id: String,
+        final_text: String,
+    },
+    /// Automatic combo failover notice displayed inline in chat bar.
+    FailoverNotice {
+        thread_id: String,
+        from_candidate: String,
+        to_candidate: String,
+        reason: String,
+    },
+    /// Safe Mode execution requests explicit user approval.
+    ApprovalRequested {
+        request_id: String,
+        thread_id: String,
+        command_preview: String,
+        is_write_action: bool,
+    },
+    /// Safe Mode approval request settled or cancelled.
+    ApprovalResolved {
+        request_id: String,
+        approved: bool,
+        reason: Option<String>,
+    },
+    /// Sanitized ANSI/plain command output streamed to the lightweight viewer.
+    AnsiOutputLine {
+        thread_id: String,
+        line: String,
+        truncated_log_path: Option<String>,
+    },
+    /// Updated context consumption bar (`Exact` vs `Estimated`).
+    ContextMeterUpdated {
+        thread_id: String,
+        meter: ContextMeter,
+    },
+    /// Emergency stop (`Mod+Shift+Backspace`) completed.
+    EmergencyStopped { cancelled_approvals: usize },
+    /// Recoverable error surfaced to the UI.
+    ErrorOccurred {
+        thread_id: Option<String>,
+        message: String,
+    },
 }
