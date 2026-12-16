@@ -1,16 +1,21 @@
-//! Zero-Chrome Clean Chat view with lazy tabs (`TabState::Unbuilt`), Build/Plan pill,
-//! Exact vs Estimated context meter, command palette, shortcuts guide, and settings drawer.
+//! Zero-Chrome Clean Chat view with lazy tabs (`TabState::Unbuilt`), WCAG AA Build/Plan pills,
+//! Thinking & Error cards, native Markdown rendering, real OS shortcuts, and clean Settings drawer.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arccode_core::commands::CommandRegistry;
 use arccode_core::guard::{ContextAlert, ContextUsageSource};
+use arccode_core::model_discovery::PROVIDER_OLLAMA;
 use arccode_core::ui_utils::{TabState, ThemePackDef};
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
 use iced::{Alignment, Border, Element, Length};
 
-use crate::app::{ArcCodeApp, Message};
-use crate::i18n::Language;
-use crate::themes::rgb_to_color;
-use crate::widgets::{approval_modal, chat_bar, output_viewer};
+use crate::app::{ArcCodeApp, Message, ProviderChoice};
+use crate::i18n::{Language, mod_key_name};
+use crate::themes::{
+    btn_mode_build, btn_mode_plan, btn_secondary, btn_tab, btn_toggle, rgb_to_color,
+};
+use crate::widgets::{approval_modal, chat_bar, markdown_view, output_viewer};
 
 /// Renders the Clean Chat MVP view.
 pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message> {
@@ -20,7 +25,8 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
     // 1. Minimal Zero-Chrome top strip: lazy tabs + Build/Plan pill + Safe mode + Palette + Help
     let mut tab_strip = row![].spacing(6).align_y(Alignment::Center);
     for (idx, tab) in app.tabs.iter().enumerate() {
-        let label = if idx == app.active_tab_idx {
+        let is_active = idx == app.active_tab_idx;
+        let label = if is_active {
             format!("• {}", tab.title)
         } else if tab.state.is_built() {
             tab.title.clone()
@@ -30,28 +36,38 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
         tab_strip = tab_strip.push(
             button(text(label).size(12))
                 .padding([4, 10])
+                .style(btn_tab(pack, is_active))
                 .on_press(Message::SelectTab(idx)),
         );
     }
     tab_strip = tab_strip.push(
         button(text(lang.t("new_tab")).size(12))
             .padding([4, 10])
+            .style(btn_secondary(pack))
             .on_press(Message::NewTab),
     );
 
-    let mode_label = if active_tab.work_mode.allows_write_tools() {
-        lang.t("mode.build")
-    } else {
-        lang.t("mode.plan")
-    };
-    let mode_color = if active_tab.work_mode.allows_write_tools() {
-        pack.ui.accent
-    } else {
-        pack.ui.warning
-    };
-    let mode_pill = button(text(mode_label).size(12).color(rgb_to_color(mode_color)))
+    let mode_pill = if active_tab.work_mode.allows_write_tools() {
+        let tokens = pack.mode_build_tokens();
+        button(
+            text(lang.t("mode.build"))
+                .size(12)
+                .color(rgb_to_color(tokens.text)),
+        )
         .padding([4, 10])
-        .on_press(Message::ToggleBuildPlan);
+        .style(btn_mode_build(pack))
+        .on_press(Message::ToggleBuildPlan)
+    } else {
+        let tokens = pack.mode_plan_tokens();
+        button(
+            text(lang.t("mode.plan"))
+                .size(12)
+                .color(rgb_to_color(tokens.text)),
+        )
+        .padding([4, 10])
+        .style(btn_mode_plan(pack))
+        .on_press(Message::ToggleBuildPlan)
+    };
 
     let top_bar = container(
         row![
@@ -68,9 +84,11 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
                 .padding([4, 8]),
                 button(text(lang.t("palette.btn")).size(11))
                     .padding([4, 8])
+                    .style(btn_secondary(pack))
                     .on_press(Message::TogglePalette),
                 button(text(lang.t("help.btn")).size(11))
                     .padding([4, 8])
+                    .style(btn_secondary(pack))
                     .on_press(Message::ToggleHelp),
             ]
             .spacing(6)
@@ -98,7 +116,11 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
     // 2. Main conversation area
     let mut main_col = column![].spacing(10).padding(16).width(Length::Fill);
     if let TabState::Built(built) = &active_tab.state {
-        if built.messages.is_empty() && built.streaming_text.is_empty() {
+        if built.messages.is_empty()
+            && !built.is_thinking
+            && built.streaming_text.is_empty()
+            && built.streaming_reasoning.is_empty()
+        {
             main_col = main_col.push(
                 container(
                     text(lang.t("banner.empty_state"))
@@ -109,20 +131,65 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
             );
         } else {
             for entry in &built.messages {
-                let role_color = if entry.is_user {
-                    pack.ui.accent
+                let (author_color, border_color) = if entry.is_error {
+                    (pack.ui.danger, pack.ui.danger)
+                } else if entry.is_user {
+                    (pack.ui.accent, pack.ui.border)
                 } else {
-                    pack.ui.success
+                    (pack.ui.success, pack.ui.border)
                 };
+
+                let body_elem: Element<'_, Message> = if entry.is_user {
+                    text(&entry.body)
+                        .size(14)
+                        .color(rgb_to_color(pack.ui.text_primary))
+                        .into()
+                } else if entry.is_error {
+                    text(&entry.body)
+                        .size(14)
+                        .color(rgb_to_color(pack.ui.danger))
+                        .into()
+                } else {
+                    markdown_view::view_markdown(&entry.body, pack)
+                };
+
                 main_col = main_col.push(
                     container(
                         column![
-                            text(&entry.author).size(11).color(rgb_to_color(role_color)),
-                            text(&entry.body)
-                                .size(14)
-                                .color(rgb_to_color(pack.ui.text_primary)),
+                            text(&entry.author)
+                                .size(11)
+                                .color(rgb_to_color(author_color)),
+                            body_elem,
                         ]
-                        .spacing(4),
+                        .spacing(6),
+                    )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style({
+                        let surface = rgb_to_color(pack.ui.surface);
+                        let border = rgb_to_color(border_color);
+                        move |_t| container::Style {
+                            background: Some(surface.into()),
+                            border: Border {
+                                color: border,
+                                width: 1.0,
+                                radius: 6.0.into(),
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                );
+            }
+
+            if built.is_thinking
+                && built.streaming_reasoning.is_empty()
+                && built.streaming_text.is_empty()
+            {
+                main_col = main_col.push(
+                    container(
+                        text(lang.t("chat.thinking"))
+                            .size(13)
+                            .color(rgb_to_color(pack.ui.text_muted)),
                     )
                     .padding(10)
                     .width(Length::Fill)
@@ -152,11 +219,8 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
                     );
                 }
                 if !built.streaming_text.is_empty() {
-                    stream_col = stream_col.push(
-                        text(&built.streaming_text)
-                            .size(14)
-                            .color(rgb_to_color(pack.ui.text_primary)),
-                    );
+                    stream_col =
+                        stream_col.push(markdown_view::view_markdown(&built.streaming_text, pack));
                 }
                 main_col = main_col.push(container(stream_col).padding(10));
             }
@@ -224,20 +288,34 @@ pub fn view<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message
         let footer_model = built
             .last_model_footer
             .as_deref()
-            .unwrap_or("Tier 1 · Offline Ready");
+            .unwrap_or("Tier 1 · Descubrimiento real");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let catalog_status = app.catalog_status_text(app.selected_provider.provider_id(), now_ms);
         let meta_row = row![
             ctx_line,
-            text(format!("  |  {footer_model}"))
+            text(format!("  |  {footer_model}  |  {catalog_status}"))
                 .size(11)
                 .color(rgb_to_color(pack.ui.text_muted)),
         ]
         .padding([0, 12]);
         body = body.push(meta_row);
 
+        let is_refreshing = if app.selected_provider == ProviderChoice::AutoCombo {
+            !app.refreshing_providers.is_empty()
+        } else {
+            app.refreshing_providers
+                .contains(app.selected_provider.provider_id())
+        };
         let chat_bar_elem = chat_bar::view(
             &built.editor,
-            &app.combo_options,
-            Some(&app.selected_combo),
+            app.selected_provider,
+            &app.model_options,
+            app.selected_model_option(),
+            is_refreshing,
+            &app.combo_warnings,
             app.is_streaming,
             built.failover_banner.as_deref(),
             app.notice_banner.as_deref(),
@@ -274,6 +352,7 @@ fn view_palette<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Mes
                 .color(rgb_to_color(pack.ui.accent)),
             button(text(app.lang.t("settings.close")).size(11))
                 .padding([2, 8])
+                .style(btn_secondary(pack))
                 .on_press(Message::TogglePalette),
         ]
         .spacing(12)
@@ -294,6 +373,7 @@ fn view_palette<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Mes
                     .color(rgb_to_color(pack.ui.text_primary)),
             )
             .padding([4, 8])
+            .style(btn_secondary(pack))
             .on_press(Message::ExecutePaletteCommand(id_str)),
         );
     }
@@ -315,7 +395,21 @@ fn view_palette<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Mes
     .into()
 }
 
+/// Formats localized shortcut help lines using the host OS modifier (`Ctrl` or `Cmd`).
+pub fn help_shortcut_lines() -> (String, String) {
+    let m = mod_key_name();
+    (
+        format!(
+            "{m}+Shift+B : Build <-> Plan  |  {m}+Shift+P : Paleta  |  {m}+Shift+Backspace : Parada de Emergencia"
+        ),
+        format!(
+            "{m}+N : Nuevo hilo  |  {m}+Shift+M : Voz  |  F1 : Ayuda  |  Esc : Cerrar modal  |  Enter : Enviar"
+        ),
+    )
+}
+
 fn view_help<'a>(lang: Language, pack: &ThemePackDef) -> Element<'a, Message> {
+    let (line1, line2) = help_shortcut_lines();
     let col = column![
         row![
             text(lang.t("help.title"))
@@ -323,15 +417,14 @@ fn view_help<'a>(lang: Language, pack: &ThemePackDef) -> Element<'a, Message> {
                 .color(rgb_to_color(pack.ui.accent)),
             button(text(lang.t("settings.close")).size(11))
                 .padding([2, 8])
+                .style(btn_secondary(pack))
                 .on_press(Message::ToggleHelp),
         ]
         .spacing(12),
-        text("Mod+Shift+B : Build <-> Plan  |  Mod+Shift+P : Paleta  |  Mod+Shift+Backspace : Parada de Emergencia")
+        text(line1)
             .size(12)
             .color(rgb_to_color(pack.ui.text_primary)),
-        text("Mod+N : Nuevo hilo  |  F1 : Ayuda  |  Esc : Cerrar modal  |  Enter : Enviar (en editor)")
-            .size(12)
-            .color(rgb_to_color(pack.ui.text_muted)),
+        text(line2).size(12).color(rgb_to_color(pack.ui.text_muted)),
     ]
     .spacing(6);
 
@@ -354,28 +447,45 @@ fn view_help<'a>(lang: Language, pack: &ThemePackDef) -> Element<'a, Message> {
 
 fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Message> {
     let lang = app.lang;
-    let col = column![
+    let settings_pid = app.settings_provider.provider_id();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let catalog_status = app.catalog_status_text(settings_pid, now_ms);
+    let is_configured = app.is_provider_configured(settings_pid);
+    let config_badge = if is_configured { "✓" } else { "○" };
+
+    let free_label = format!(
+        "[{}] {}",
+        if app.filter_free_only { "✓" } else { " " },
+        lang.t("settings.filter_free_only")
+    );
+    let non_chat_label = format!(
+        "[{}] {}",
+        if app.filter_show_non_chat { "✓" } else { " " },
+        lang.t("settings.filter_show_all")
+    );
+    let refresh_label = if app.refreshing_providers.contains(settings_pid) {
+        lang.t("settings.refreshing")
+    } else {
+        lang.t("settings.refresh_models")
+    };
+
+    let credential_row = if settings_pid == PROVIDER_OLLAMA {
         row![
-            text(lang.t("settings.title"))
-                .size(13)
-                .color(rgb_to_color(pack.ui.accent)),
-            button(text(lang.t("settings.close")).size(11))
-                .padding([2, 8])
-                .on_press(Message::ToggleSettings),
+            text(lang.t("settings.ollama_url")).size(12),
+            text_input("http://127.0.0.1:11434", &app.ollama_base_url)
+                .on_input(Message::OllamaBaseUrlChanged)
+                .width(Length::Fill),
+            button(text(lang.t("settings.save_ollama")).size(12))
+                .padding([6, 12])
+                .style(btn_secondary(pack))
+                .on_press(Message::SaveOllamaBaseUrl),
         ]
-        .spacing(12),
-        row![
-            text(lang.t("settings.language")).size(12),
-            button(text(lang.code()).size(12))
-                .padding([4, 10])
-                .on_press(Message::ToggleLanguage),
-            text(lang.t("settings.theme")).size(12),
-            button(text(app.theme_choice.label()).size(12))
-                .padding([4, 10])
-                .on_press(Message::CycleTheme),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+        .spacing(8)
+        .align_y(Alignment::Center)
+    } else {
         row![
             text_input(lang.t("settings.key_placeholder"), &app.settings_api_key)
                 .secure(true)
@@ -383,7 +493,73 @@ fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Me
                 .width(Length::Fill),
             button(text(lang.t("settings.save_key")).size(12))
                 .padding([6, 12])
+                .style(btn_secondary(pack))
                 .on_press(Message::SaveProviderKey),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+    };
+
+    let col = column![
+        row![
+            text(lang.t("settings.title"))
+                .size(13)
+                .color(rgb_to_color(pack.ui.accent)),
+            button(text(lang.t("settings.close")).size(11))
+                .padding([2, 8])
+                .style(btn_secondary(pack))
+                .on_press(Message::ToggleSettings),
+        ]
+        .spacing(12),
+        row![
+            text(lang.t("settings.language")).size(12),
+            button(text(lang.code()).size(12))
+                .padding([4, 10])
+                .style(btn_secondary(pack))
+                .on_press(Message::ToggleLanguage),
+            text(lang.t("settings.theme")).size(12),
+            button(text(app.theme_choice.label()).size(12))
+                .padding([4, 10])
+                .style(btn_secondary(pack))
+                .on_press(Message::CycleTheme),
+            text(lang.t("settings.provider")).size(12),
+            pick_list(
+                &ProviderChoice::ALL_SETTINGS[..],
+                Some(app.settings_provider),
+                Message::SelectSettingsProvider,
+            )
+            .text_size(12)
+            .padding([4, 10]),
+            text(config_badge)
+                .size(12)
+                .color(rgb_to_color(if is_configured {
+                    pack.ui.success
+                } else {
+                    pack.ui.text_muted
+                })),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        credential_row,
+        row![
+            button(text(free_label).size(11))
+                .padding([4, 10])
+                .style(btn_toggle(pack, app.filter_free_only))
+                .on_press(Message::ToggleFreeOnlyFilter),
+            button(text(non_chat_label).size(11))
+                .padding([4, 10])
+                .style(btn_toggle(pack, app.filter_show_non_chat))
+                .on_press(Message::ToggleShowNonChatFilter),
+            button(text(refresh_label).size(11))
+                .padding([4, 10])
+                .style(btn_secondary(pack))
+                .on_press(Message::RefreshModels {
+                    provider_id: settings_pid.to_string(),
+                    force: true,
+                }),
+            text(catalog_status)
+                .size(11)
+                .color(rgb_to_color(pack.ui.text_muted)),
         ]
         .spacing(8)
         .align_y(Alignment::Center),

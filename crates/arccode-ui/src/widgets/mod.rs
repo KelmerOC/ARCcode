@@ -2,4 +2,5 @@
 
 pub mod approval_modal;
 pub mod chat_bar;
+pub mod markdown_view;
 pub mod output_viewer;

@@ -91,6 +91,20 @@ mod tests {
             assert!(contrast_ratio(pack.ui.text_primary, pack.ui.background) >= WCAG_AA_TEXT_MIN);
             assert!(contrast_ratio(pack.ui.text_muted, pack.ui.surface) >= WCAG_AA_TEXT_MIN);
             assert!(contrast_ratio(pack.ui.accent, pack.ui.surface) >= WCAG_AA_UI_MIN);
+
+            let plan_tokens = pack.mode_plan_tokens();
+            let build_tokens = pack.mode_build_tokens();
+            assert!(
+                contrast_ratio(plan_tokens.text, plan_tokens.background) >= WCAG_AA_TEXT_MIN,
+                "Modo Plan contrast must meet WCAG AA for {:?}",
+                choice
+            );
+            assert!(
+                contrast_ratio(build_tokens.text, build_tokens.background) >= WCAG_AA_TEXT_MIN,
+                "Modo Build contrast must meet WCAG AA for {:?}",
+                choice
+            );
+
             let _iced_theme = choice.to_iced_theme();
         }
         let oled = ThemeChoice::OledBlack.theme_pack();
@@ -161,5 +175,224 @@ mod tests {
 
         let _ = app.try_decide_approval("req-1", true, shown_at + 300);
         assert!(app.pending_approval.is_none());
+    }
+
+    #[test]
+    fn ui_provider_selector_filters_paid_and_non_chat_and_reacts_to_paid_override_and_combo_warnings()
+     {
+        use crate::app::ProviderChoice;
+        use arccode_core::guard::ModelCapabilities;
+        use arccode_core::model_discovery::{
+            CatalogSource, ComboSubstitutionWarning, DiscoveredModel, ModelModality,
+            ModelPricingTier, PROVIDER_AI_STUDIO, ProviderCatalogSnapshot,
+        };
+
+        let mut app = ArcCodeApp::default();
+        assert!(app.filter_free_only);
+        assert!(!app.filter_show_non_chat);
+
+        let _ = app.update(Message::SelectProvider(ProviderChoice::AiStudio));
+        let snapshot = ProviderCatalogSnapshot {
+            provider_id: String::from(PROVIDER_AI_STUDIO),
+            models: vec![
+                DiscoveredModel {
+                    provider_id: String::from(PROVIDER_AI_STUDIO),
+                    model_id: String::from("gemini-flash-latest"),
+                    display_name: String::from("Gemini Flash Latest"),
+                    pricing: ModelPricingTier::FreeCandidate,
+                    modality: ModelModality::ChatCode,
+                    is_auto_alias: true,
+                    is_legacy_or_snapshot: false,
+                    capabilities: ModelCapabilities {
+                        max_context_tokens: 1_000_000,
+                        effective_tpm_cap: None,
+                        supports_tools: true,
+                        supports_json_schema: true,
+                        supports_vision: true,
+                    },
+                    max_output_tokens: None,
+                    input_cost_per_m: 0.0,
+                    output_cost_per_m: 0.0,
+                    verified_free: false,
+                    paid_override_reason: None,
+                },
+                DiscoveredModel {
+                    provider_id: String::from(PROVIDER_AI_STUDIO),
+                    model_id: String::from("gemini-4-carbon"),
+                    display_name: String::from("Gemini 4 Carbon"),
+                    pricing: ModelPricingTier::FreeCandidate,
+                    modality: ModelModality::ChatCode,
+                    is_auto_alias: false,
+                    is_legacy_or_snapshot: false,
+                    capabilities: ModelCapabilities {
+                        max_context_tokens: 2_000_000,
+                        effective_tpm_cap: None,
+                        supports_tools: true,
+                        supports_json_schema: true,
+                        supports_vision: true,
+                    },
+                    max_output_tokens: None,
+                    input_cost_per_m: 0.0,
+                    output_cost_per_m: 0.0,
+                    verified_free: false,
+                    paid_override_reason: None,
+                },
+                DiscoveredModel {
+                    provider_id: String::from(PROVIDER_AI_STUDIO),
+                    model_id: String::from("nano-banana-pro"),
+                    display_name: String::from("Nano Banana Pro"),
+                    pricing: ModelPricingTier::FreeCandidate,
+                    modality: ModelModality::ImageGeneration,
+                    is_auto_alias: false,
+                    is_legacy_or_snapshot: false,
+                    capabilities: ModelCapabilities {
+                        max_context_tokens: 32_768,
+                        effective_tpm_cap: None,
+                        supports_tools: false,
+                        supports_json_schema: false,
+                        supports_vision: false,
+                    },
+                    max_output_tokens: None,
+                    input_cost_per_m: 0.0,
+                    output_cost_per_m: 0.0,
+                    verified_free: false,
+                    paid_override_reason: None,
+                },
+            ],
+            updated_at_ms: 10_000,
+            source: CatalogSource::Live,
+            stale: false,
+            last_error: None,
+        };
+        let _ = app.update(Message::RuntimeEvent(UiEvent::CatalogUpdated { snapshot }));
+
+        // `nano-banana-pro` hidden by default.
+        assert_eq!(app.model_options.len(), 2);
+        assert!(app.model_options[0].label.contains("★ gemini-flash-latest"));
+
+        // Selecting `gemini-4-carbon` and receiving ModelMarkedPaidOnly drops it from free options.
+        app.selected_model = String::from("gemini-4-carbon");
+        let _ = app.update(Message::RuntimeEvent(UiEvent::ModelMarkedPaidOnly {
+            provider_id: String::from(PROVIDER_AI_STUDIO),
+            model_id: String::from("gemini-4-carbon"),
+            reason: String::from("limit: 0"),
+        }));
+        assert_eq!(app.model_options.len(), 1);
+        assert_eq!(app.selected_model, "gemini-flash-latest");
+
+        // Toggling `free_only` off brings back `gemini-4-carbon`.
+        let _ = app.update(Message::ToggleFreeOnlyFilter);
+        assert_eq!(app.model_options.len(), 2);
+
+        // Toggling advanced non-chat filter reveals `nano-banana-pro`.
+        let _ = app.update(Message::ToggleShowNonChatFilter);
+        assert_eq!(app.model_options.len(), 3);
+
+        // Combo health warning is stored cleanly.
+        let _ = app.update(Message::RuntimeEvent(UiEvent::ComboHealthWarnings {
+            warnings: vec![ComboSubstitutionWarning {
+                combo_id: String::from("tier1-free"),
+                provider_id: String::from(PROVIDER_AI_STUDIO),
+                old_model_id: String::from("gemini-2.5-flash"),
+                suggested_model_id: String::from("gemini-flash-latest"),
+                reason: String::from("Modelo retirado"),
+            }],
+        }));
+        assert_eq!(app.combo_warnings.len(), 1);
+    }
+
+    #[test]
+    fn ui_starts_with_zero_phantom_models_never_hangs_on_send_and_uses_real_shortcuts() {
+        use arccode_core::model_discovery::ALL_TIER1_PROVIDERS;
+        use arccode_core::ui_utils::TabState;
+        use iced::widget::text_editor;
+
+        let mut app = ArcCodeApp::default();
+        for pid in ALL_TIER1_PROVIDERS {
+            assert!(
+                app.visible_models_for(pid).is_empty(),
+                "provider {pid} must start with 0 phantom models"
+            );
+        }
+
+        // Sending without configured providers must NOT leave is_streaming/is_thinking hanging.
+        let _ = app.update(Message::EditorAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert('h'),
+        )));
+        let _ = app.update(Message::EditorAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert('i'),
+        )));
+        let _ = app.update(Message::SendPrompt);
+        assert!(!app.is_streaming);
+        if let TabState::Built(built) = &app.active_tab().state {
+            assert!(!built.is_thinking);
+            assert_eq!(built.messages.len(), 2);
+            assert!(built.messages[1].is_error);
+            assert!(!built.messages[1].body.contains("Failed("));
+        } else {
+            panic!("active tab must be built");
+        }
+
+        // Runtime ErrorOccurred always clears thinking/streaming and appends visible error card.
+        if let TabState::Built(built) = &mut app.active_tab_mut().state {
+            built.is_thinking = true;
+        }
+        app.is_streaming = true;
+        let _ = app.update(Message::RuntimeEvent(UiEvent::ErrorOccurred {
+            thread_id: Some(app.active_tab().id.clone()),
+            message: String::from("Cuota temporal 429 agotada"),
+        }));
+        assert!(!app.is_streaming);
+        if let TabState::Built(built) = &app.active_tab().state {
+            assert!(!built.is_thinking);
+            assert!(built.messages.last().expect("error card").is_error);
+        }
+
+        // Zero literal `Mod+` or `Voz (F3)` across UI labels and help text.
+        for lang in [Language::Es, Language::En] {
+            for key in [
+                "palette.btn",
+                "chat.placeholder",
+                "chat.mic_lazy",
+                "help.btn",
+            ] {
+                let txt = lang.t(key);
+                assert!(!txt.contains("Mod+"), "literal Mod+ in {key}: {txt}");
+                assert!(!txt.contains("F3"), "obsolete F3 label in {key}: {txt}");
+            }
+        }
+        let (h1, h2) = crate::views::clean_chat::help_shortcut_lines();
+        assert!(!h1.contains("Mod+"));
+        assert!(!h2.contains("Mod+"));
+    }
+
+    #[test]
+    fn markdown_parser_handles_headings_bold_lists_and_code_blocks() {
+        use crate::widgets::markdown_view::{InlineSpan, MarkdownBlock, parse_markdown_blocks};
+
+        let sample = "# Título\n\nTexto con **negrita** y `codigo`.\n\n- Primer *punto*\n\n```rust\nfn main() {}\n```";
+        let blocks = parse_markdown_blocks(sample);
+        assert_eq!(blocks.len(), 4);
+        assert!(matches!(blocks[0], MarkdownBlock::Heading { level: 1, .. }));
+        assert_eq!(
+            blocks[1],
+            MarkdownBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Plain(String::from("Texto con ")),
+                    InlineSpan::Bold(String::from("negrita")),
+                    InlineSpan::Plain(String::from(" y ")),
+                    InlineSpan::Code(String::from("codigo")),
+                    InlineSpan::Plain(String::from(".")),
+                ]
+            }
+        );
+        assert!(matches!(blocks[2], MarkdownBlock::BulletItem { .. }));
+        assert_eq!(
+            blocks[3],
+            MarkdownBlock::CodeBlock {
+                language: Some(String::from("rust")),
+                code: String::from("fn main() {}"),
+            }
+        );
     }
 }

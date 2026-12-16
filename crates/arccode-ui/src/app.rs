@@ -1,11 +1,19 @@
 //! Main `iced 0.14.0` application loop wired to `arccode-runtime` over `mpsc`.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arccode_core::commands::{FocusZone, WorkMode};
 use arccode_core::guard::ContextMeter;
 use arccode_core::keymap::{
     KeyCode, KeyModifiers, KeyProfile, TargetOs, default_bindings, resolve_key_event,
+};
+use arccode_core::model_discovery::{
+    ALL_TIER1_PROVIDERS, CatalogSource, ComboSubstitutionWarning, DEFAULT_OLLAMA_BASE_URL,
+    DiscoveredModel, ModelFilterOptions, ModelPricingTier, PROVIDER_AI_STUDIO, PROVIDER_CEREBRAS,
+    PROVIDER_OLLAMA, PROVIDER_OPENROUTER, ProviderCatalogSnapshot, empty_provider_snapshot,
+    filter_models, format_relative_age, missing_key_message, ollama_not_detected_message,
 };
 use arccode_core::ui_utils::{ApprovalGuard, ListNav, TabState};
 use arccode_core::{CommandId, CommandInvocation, UiEvent};
@@ -23,12 +31,89 @@ use crate::themes::ThemeChoice;
 use crate::views::clean_chat;
 use crate::widgets::approval_modal::PendingApproval;
 
+/// Provider choices available in the chat bar and Settings drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderChoice {
+    AutoCombo,
+    AiStudio,
+    OpenRouter,
+    Cerebras,
+    Ollama,
+}
+
+impl ProviderChoice {
+    pub const ALL_BAR: [Self; 5] = [
+        Self::AutoCombo,
+        Self::AiStudio,
+        Self::OpenRouter,
+        Self::Cerebras,
+        Self::Ollama,
+    ];
+
+    pub const ALL_SETTINGS: [Self; 4] = [
+        Self::AiStudio,
+        Self::OpenRouter,
+        Self::Cerebras,
+        Self::Ollama,
+    ];
+
+    pub fn provider_id(self) -> &'static str {
+        match self {
+            Self::AutoCombo => "tier1-free",
+            Self::AiStudio => PROVIDER_AI_STUDIO,
+            Self::OpenRouter => PROVIDER_OPENROUTER,
+            Self::Cerebras => PROVIDER_CEREBRAS,
+            Self::Ollama => PROVIDER_OLLAMA,
+        }
+    }
+
+    pub fn from_provider_id(id: &str) -> Self {
+        match id {
+            PROVIDER_AI_STUDIO => Self::AiStudio,
+            PROVIDER_OPENROUTER => Self::OpenRouter,
+            PROVIDER_CEREBRAS => Self::Cerebras,
+            PROVIDER_OLLAMA => Self::Ollama,
+            _ => Self::AutoCombo,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoCombo => "Combo Auto (Tier 1)",
+            Self::AiStudio => "Google AI Studio",
+            Self::OpenRouter => "OpenRouter",
+            Self::Cerebras => "Cerebras",
+            Self::Ollama => "Ollama Local",
+        }
+    }
+}
+
+impl fmt::Display for ProviderChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Pick-list option preserving the exact upstream `model_id` alongside its formatted label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelOption {
+    pub model_id: String,
+    pub label: String,
+}
+
+impl fmt::Display for ModelOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 /// Single chat message bubble in the Clean View.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatEntry {
     pub author: String,
     pub body: String,
     pub is_user: bool,
+    pub is_error: bool,
 }
 
 /// Heavy per-tab UI state instantiated lazily only when a tab is activated.
@@ -36,6 +121,7 @@ pub struct ChatEntry {
 pub struct BuiltTabData {
     pub editor: text_editor::Content,
     pub messages: Vec<ChatEntry>,
+    pub is_thinking: bool,
     pub streaming_text: String,
     pub streaming_reasoning: String,
     pub ansi_lines: Vec<String>,
@@ -49,6 +135,7 @@ impl Default for BuiltTabData {
         Self {
             editor: text_editor::Content::new(),
             messages: Vec::new(),
+            is_thinking: false,
             streaming_text: String::new(),
             streaming_reasoning: String::new(),
             ansi_lines: Vec::new(),
@@ -74,7 +161,15 @@ pub enum Message {
     RuntimeConnected(mpsc::Sender<CommandInvocation>),
     RuntimeEvent(UiEvent),
     EditorAction(text_editor::Action),
-    SelectCombo(String),
+    SelectProvider(ProviderChoice),
+    SelectSettingsProvider(ProviderChoice),
+    SelectModel(ModelOption),
+    RefreshModels { provider_id: String, force: bool },
+    ToggleFreeOnlyFilter,
+    ToggleShowNonChatFilter,
+    OllamaBaseUrlChanged(String),
+    SaveOllamaBaseUrl,
+    ApplyComboSubstitutions,
     SelectTab(usize),
     NewTab,
     SendPrompt,
@@ -103,8 +198,17 @@ pub struct ArcCodeApp {
     pub theme_choice: ThemeChoice,
     pub tabs: Vec<SavedTab>,
     pub active_tab_idx: usize,
-    pub combo_options: Vec<String>,
-    pub selected_combo: String,
+    pub selected_provider: ProviderChoice,
+    pub settings_provider: ProviderChoice,
+    pub model_options: Vec<ModelOption>,
+    pub selected_model: String,
+    pub provider_catalogs: BTreeMap<String, ProviderCatalogSnapshot>,
+    pub configured_providers: Vec<String>,
+    pub refreshing_providers: BTreeSet<String>,
+    pub filter_free_only: bool,
+    pub filter_show_non_chat: bool,
+    pub ollama_base_url: String,
+    pub combo_warnings: Vec<ComboSubstitutionWarning>,
     pub is_streaming: bool,
     pub show_settings: bool,
     pub show_palette: bool,
@@ -145,19 +249,35 @@ impl ArcCodeApp {
             });
         }
 
-        Self {
+        let mut provider_catalogs = BTreeMap::new();
+        for provider_id in ALL_TIER1_PROVIDERS {
+            let init_msg = if provider_id == PROVIDER_OLLAMA {
+                Some(ollama_not_detected_message(true))
+            } else {
+                Some(missing_key_message(provider_id, true))
+            };
+            provider_catalogs.insert(
+                provider_id.to_string(),
+                empty_provider_snapshot(provider_id, init_msg),
+            );
+        }
+
+        let mut app = Self {
             lang: Language::Es,
             theme_choice: ThemeChoice::DarkZeroChrome,
             tabs,
             active_tab_idx: 0,
-            combo_options: vec![
-                String::from("tier1-free"),
-                String::from("ai_studio/gemini-2.5-flash"),
-                String::from("cerebras/qwen-3-32b"),
-                String::from("openrouter/free"),
-                String::from("ollama/qwen2.5-coder:7b"),
-            ],
-            selected_combo: String::from("tier1-free"),
+            selected_provider: ProviderChoice::AutoCombo,
+            settings_provider: ProviderChoice::AiStudio,
+            model_options: Vec::new(),
+            selected_model: String::new(),
+            provider_catalogs,
+            configured_providers: Vec::new(),
+            refreshing_providers: BTreeSet::new(),
+            filter_free_only: true,
+            filter_show_non_chat: false,
+            ollama_base_url: String::from(DEFAULT_OLLAMA_BASE_URL),
+            combo_warnings: Vec::new(),
             is_streaming: false,
             show_settings: false,
             show_palette: false,
@@ -170,7 +290,9 @@ impl ArcCodeApp {
             window_focused: true,
             draft_dirty: false,
             runtime_tx: None,
-        }
+        };
+        app.recompute_model_options();
+        app
     }
 
     pub fn boot() -> (Self, Task<Message>) {
@@ -203,6 +325,118 @@ impl ArcCodeApp {
         self.tabs.iter().filter(|t| !t.state.is_built()).count()
     }
 
+    pub fn filter_options(&self) -> ModelFilterOptions {
+        ModelFilterOptions {
+            free_only: self.filter_free_only,
+            chat_code_only: !self.filter_show_non_chat,
+        }
+    }
+
+    /// Returns filtered [`DiscoveredModel`] entries for `provider_id`.
+    pub fn visible_models_for(&self, provider_id: &str) -> Vec<&DiscoveredModel> {
+        let Some(snap) = self.provider_catalogs.get(provider_id) else {
+            return Vec::new();
+        };
+        filter_models(&snap.models, &self.filter_options())
+    }
+
+    /// Returns the currently selected [`ModelOption`] for the chat bar pick_list.
+    pub fn selected_model_option(&self) -> Option<ModelOption> {
+        self.model_options
+            .iter()
+            .find(|o| o.model_id == self.selected_model)
+            .cloned()
+            .or_else(|| self.model_options.first().cloned())
+    }
+
+    /// Formats catalog source and freshness label for `provider_id`.
+    pub fn catalog_status_text(&self, provider_id: &str, now_ms: i64) -> String {
+        if self.refreshing_providers.contains(provider_id) {
+            return String::from(self.lang.t("settings.refreshing"));
+        }
+        let is_es = self.lang == Language::Es;
+        if provider_id == "tier1-free" {
+            let active_count = self.configured_providers.len();
+            if active_count == 0 {
+                return String::from(if is_es {
+                    "Sin proveedores configurados · Abre Ajustes"
+                } else {
+                    "No providers configured · Open Settings"
+                });
+            }
+            let latest_ts = self
+                .provider_catalogs
+                .values()
+                .map(|s| s.updated_at_ms)
+                .max()
+                .unwrap_or(0);
+            let age = format_relative_age(latest_ts, now_ms, is_es);
+            return if is_es {
+                format!("{active_count} proveedor(es) listos · {age}")
+            } else {
+                format!("{active_count} provider(s) ready · {age}")
+            };
+        }
+        let Some(snap) = self.provider_catalogs.get(provider_id) else {
+            return String::from(self.lang.t("catalog.empty"));
+        };
+        if snap.models.is_empty() {
+            if let Some(err) = &snap.last_error {
+                return err.clone();
+            }
+            return if provider_id == PROVIDER_OLLAMA {
+                ollama_not_detected_message(is_es)
+            } else {
+                missing_key_message(provider_id, is_es)
+            };
+        }
+
+        let count = self.visible_models_for(provider_id).len();
+        if provider_id == PROVIDER_OPENROUTER && !self.is_provider_configured(PROVIDER_OPENROUTER) {
+            let missing = missing_key_message(PROVIDER_OPENROUTER, is_es);
+            return format!("{missing} · {count} gratis");
+        }
+        let src = match snap.source {
+            CatalogSource::Live => self.lang.t("catalog.live"),
+            CatalogSource::SqliteCache => self.lang.t("catalog.cache"),
+            CatalogSource::Empty => self.lang.t("catalog.empty"),
+        };
+        let age = format_relative_age(snap.updated_at_ms, now_ms, is_es);
+        format!("{src} · {age} · {count} mod.")
+    }
+
+    pub fn is_provider_configured(&self, provider_id: &str) -> bool {
+        self.configured_providers.iter().any(|p| p == provider_id)
+    }
+
+    fn recompute_model_options(&mut self) {
+        if self.selected_provider == ProviderChoice::AutoCombo {
+            self.model_options.clear();
+            return;
+        }
+        let provider_id = self.selected_provider.provider_id();
+        let visible = self.visible_models_for(provider_id);
+        self.model_options = visible
+            .into_iter()
+            .map(|m| ModelOption {
+                model_id: m.model_id.clone(),
+                label: format_model_option(m),
+            })
+            .collect();
+
+        if !self
+            .model_options
+            .iter()
+            .any(|o| o.model_id == self.selected_model)
+        {
+            self.selected_model = self
+                .model_options
+                .first()
+                .map(|o| o.model_id.clone())
+                .unwrap_or_default();
+        }
+    }
+
     pub fn dispatch_command(&self, id: &str, args: serde_json::Value) {
         if let Some(tx) = &self.runtime_tx {
             let _ = tx.try_send(CommandInvocation {
@@ -210,6 +444,24 @@ impl ArcCodeApp {
                 args,
             });
         }
+    }
+
+    fn trigger_refresh(&mut self, provider_id: &str, force: bool) {
+        if provider_id == "all" {
+            for pid in ALL_TIER1_PROVIDERS {
+                self.refreshing_providers.insert(pid.to_string());
+            }
+        } else {
+            self.refreshing_providers.insert(provider_id.to_string());
+        }
+        self.dispatch_command(
+            "models.refresh",
+            serde_json::json!({
+                "provider_id": provider_id,
+                "force": force,
+                "ollama_base_url": self.ollama_base_url
+            }),
+        );
     }
 
     /// Processes a UI message; returns `Task<Message>` cleanly without panicking.
@@ -227,8 +479,53 @@ impl ArcCodeApp {
                     built.editor.perform(action);
                 }
             }
-            Message::SelectCombo(combo) => {
-                self.selected_combo = combo;
+            Message::SelectProvider(choice) => {
+                self.selected_provider = choice;
+                if choice != ProviderChoice::AutoCombo {
+                    self.settings_provider = choice;
+                    let pid = choice.provider_id().to_string();
+                    self.recompute_model_options();
+                    self.trigger_refresh(&pid, false);
+                } else {
+                    self.recompute_model_options();
+                }
+            }
+            Message::SelectSettingsProvider(choice) => {
+                self.settings_provider = choice;
+                let pid = choice.provider_id().to_string();
+                self.trigger_refresh(&pid, false);
+            }
+            Message::SelectModel(opt) => {
+                self.selected_model = opt.model_id;
+            }
+            Message::RefreshModels { provider_id, force } => {
+                self.trigger_refresh(&provider_id, force);
+            }
+            Message::ToggleFreeOnlyFilter => {
+                self.filter_free_only = !self.filter_free_only;
+                self.recompute_model_options();
+            }
+            Message::ToggleShowNonChatFilter => {
+                self.filter_show_non_chat = !self.filter_show_non_chat;
+                self.recompute_model_options();
+            }
+            Message::OllamaBaseUrlChanged(val) => {
+                self.ollama_base_url = val;
+            }
+            Message::SaveOllamaBaseUrl => {
+                let url = self.ollama_base_url.trim().to_string();
+                if !url.is_empty() {
+                    self.ollama_base_url = url.clone();
+                    self.refreshing_providers
+                        .insert(PROVIDER_OLLAMA.to_string());
+                    self.dispatch_command(
+                        "ollama.set_base_url",
+                        serde_json::json!({ "base_url": url }),
+                    );
+                }
+            }
+            Message::ApplyComboSubstitutions => {
+                self.dispatch_command("combo.apply_substitutions", serde_json::json!({}));
             }
             Message::SelectTab(idx) => {
                 if idx < self.tabs.len() {
@@ -297,20 +594,20 @@ impl ArcCodeApp {
             Message::SaveProviderKey => {
                 let key_val = self.settings_api_key.trim().to_string();
                 if !key_val.is_empty() {
-                    let provider_key = if key_val.starts_with("sk-or-") {
-                        "provider.openrouter"
-                    } else if key_val.starts_with("csk-") {
-                        "provider.cerebras"
-                    } else {
-                        "provider.ai_studio"
-                    };
+                    let provider_id = self.settings_provider.provider_id().to_string();
+                    let provider_key = format!("provider.{provider_id}");
+                    self.refreshing_providers.insert(provider_id.clone());
                     self.dispatch_command(
                         "secret.set",
-                        serde_json::json!({ "key": provider_key, "value": key_val }),
+                        serde_json::json!({
+                            "provider_id": provider_id,
+                            "key": provider_key,
+                            "value": key_val
+                        }),
                     );
                     self.settings_api_key.clear();
                     self.notice_banner = Some(format!(
-                        "Clave enviada al llavero nativo del SO ({provider_key})."
+                        "Clave guardada en llavero ({provider_key}); actualizando modelos..."
                     ));
                 }
             }
@@ -392,6 +689,11 @@ impl ArcCodeApp {
             "command.palette" => self.update(Message::TogglePalette),
             "help.shortcuts" => self.update(Message::ToggleHelp),
             "settings.open" => self.update(Message::ToggleSettings),
+            "models.refresh" => self.update(Message::RefreshModels {
+                provider_id: String::from("all"),
+                force: true,
+            }),
+            "combo.apply_substitutions" => self.update(Message::ApplyComboSubstitutions),
             "thread.new" => self.update(Message::NewTab),
             "agent.emergency_stop" => self.update(Message::EmergencyStop),
             "chat.send" => self.update(Message::SendPrompt),
@@ -419,7 +721,18 @@ impl ArcCodeApp {
 
     fn send_active_prompt(&mut self) {
         let thread_id = self.active_tab().id.clone();
-        let combo = self.selected_combo.clone();
+        let provider_id = self.selected_provider.provider_id().to_string();
+        let model_id = if self.selected_provider == ProviderChoice::AutoCombo {
+            String::new()
+        } else {
+            self.selected_model.clone()
+        };
+        let combo_id = if self.selected_provider == ProviderChoice::AutoCombo {
+            String::from("tier1-free")
+        } else {
+            format!("{provider_id}/{model_id}")
+        };
+
         let prompt = match &mut self.active_tab_mut().state {
             TabState::Built(built) => {
                 let text = built.editor.text().trim().to_string();
@@ -430,6 +743,7 @@ impl ArcCodeApp {
                     author: String::from("Tú"),
                     body: text.clone(),
                     is_user: true,
+                    is_error: false,
                 });
                 built.editor = text_editor::Content::new();
                 built.streaming_text.clear();
@@ -441,24 +755,142 @@ impl ArcCodeApp {
         };
 
         self.draft_dirty = false;
+
+        let preflight_error: Option<String> = if self.selected_provider != ProviderChoice::AutoCombo
+        {
+            if provider_id == PROVIDER_OLLAMA {
+                if self.visible_models_for(PROVIDER_OLLAMA).is_empty() {
+                    Some(format!(
+                        "{}. Instálalo o descarga un modelo en este equipo.",
+                        ollama_not_detected_message(self.lang == Language::Es)
+                    ))
+                } else if model_id.is_empty() {
+                    Some(String::from(
+                        "Selecciona un modelo local de Ollama antes de enviar.",
+                    ))
+                } else {
+                    None
+                }
+            } else if !self.is_provider_configured(&provider_id) {
+                Some(format!(
+                    "{}. Agrégala en Ajustes (⚙) para enviar mensajes.",
+                    missing_key_message(&provider_id, self.lang == Language::Es)
+                ))
+            } else if model_id.is_empty() {
+                Some(String::from(
+                    "No hay modelos visibles para este proveedor. Pulsa Actualizar (↻) o revisa los filtros en Ajustes.",
+                ))
+            } else {
+                None
+            }
+        } else if self.configured_providers.is_empty() {
+            Some(String::from(
+                "No hay ningún proveedor configurado con modelos reales disponibles. Abre Ajustes (⚙) e ingresa una API key (Google AI Studio, OpenRouter o Cerebras) o inicia Ollama.",
+            ))
+        } else {
+            None
+        };
+
+        if let Some(err_msg) = preflight_error {
+            if let TabState::Built(built) = &mut self.active_tab_mut().state {
+                built.is_thinking = false;
+                built.messages.push(ChatEntry {
+                    author: String::from("Error"),
+                    body: err_msg.clone(),
+                    is_user: false,
+                    is_error: true,
+                });
+            }
+            self.is_streaming = false;
+            self.notice_banner = Some(err_msg);
+            return;
+        }
+
+        let send_ok = self.runtime_tx.as_ref().is_some_and(|tx| {
+            tx.try_send(CommandInvocation {
+                id: CommandId::new("chat.send"),
+                args: serde_json::json!({
+                    "thread_id": thread_id,
+                    "prompt": prompt,
+                    "combo_id": combo_id,
+                    "provider_id": provider_id,
+                    "model_id": model_id
+                }),
+            })
+            .is_ok()
+        });
+
+        if !send_ok {
+            let msg = String::from(
+                "El motor interno no está listo o la cola está ocupada; intenta enviar de nuevo.",
+            );
+            if let TabState::Built(built) = &mut self.active_tab_mut().state {
+                built.is_thinking = false;
+                built.messages.push(ChatEntry {
+                    author: String::from("Error"),
+                    body: msg.clone(),
+                    is_user: false,
+                    is_error: true,
+                });
+            }
+            self.is_streaming = false;
+            self.notice_banner = Some(msg);
+            return;
+        }
+
+        if let TabState::Built(built) = &mut self.active_tab_mut().state {
+            built.is_thinking = true;
+        }
         self.is_streaming = true;
-        self.dispatch_command(
-            "chat.send",
-            serde_json::json!({
-                "thread_id": thread_id,
-                "prompt": prompt,
-                "combo_id": combo
-            }),
-        );
     }
 
     fn handle_runtime_event(&mut self, ev: UiEvent) {
         match ev {
             UiEvent::Ready { app_version } => {
-                self.notice_banner = Some(format!("ARCcode {app_version} listo (offline-first)."));
+                self.notice_banner = Some(format!(
+                    "ARCcode {app_version} listo (descubrimiento dinámico + caché SQLite)."
+                ));
             }
             UiEvent::Notice { message } => {
                 self.notice_banner = Some(message);
+            }
+            UiEvent::CatalogUpdated { snapshot } => {
+                let pid = snapshot.provider_id.clone();
+                self.refreshing_providers.remove(&pid);
+                if let Some(err) = &snapshot.last_error
+                    && pid == self.settings_provider.provider_id()
+                {
+                    self.notice_banner = Some(format!("Aviso catálogo ({pid}): {err}"));
+                }
+                self.provider_catalogs.insert(pid, snapshot);
+                self.recompute_model_options();
+            }
+            UiEvent::ComboHealthWarnings { warnings } => {
+                self.combo_warnings = warnings;
+            }
+            UiEvent::ModelMarkedPaidOnly {
+                provider_id,
+                model_id,
+                reason,
+            } => {
+                if let Some(snap) = self.provider_catalogs.get_mut(&provider_id) {
+                    for m in &mut snap.models {
+                        if m.model_id == model_id {
+                            m.pricing = ModelPricingTier::PaidOnly;
+                            m.verified_free = false;
+                            m.paid_override_reason = Some(reason.clone());
+                        }
+                    }
+                }
+                self.recompute_model_options();
+                self.notice_banner = Some(format!(
+                    "'{model_id}' ({provider_id}) marcó cuota 0 / Solo pago y fue omitido de los combos gratuitos."
+                ));
+            }
+            UiEvent::ProviderStatusUpdated {
+                configured_providers,
+            } => {
+                self.configured_providers = configured_providers;
             }
             UiEvent::WorkModeChanged { thread_id, mode } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == thread_id) {
@@ -487,14 +919,27 @@ impl ArcCodeApp {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == thread_id)
                     && let TabState::Built(built) = &mut tab.state
                 {
+                    built.is_thinking = false;
                     built.streaming_text.clear();
                     built.streaming_reasoning.clear();
-                    built.messages.push(ChatEntry {
-                        author: format!("{provider_id}/{model_id}"),
-                        body: final_text,
-                        is_user: false,
-                    });
-                    built.last_model_footer = Some(format!("{provider_id} · {model_id}"));
+                    if final_text.trim().is_empty() {
+                        built.messages.push(ChatEntry {
+                            author: String::from("Error"),
+                            body: String::from(
+                                "El proveedor terminó el turno sin texto de respuesta.",
+                            ),
+                            is_user: false,
+                            is_error: true,
+                        });
+                    } else {
+                        built.messages.push(ChatEntry {
+                            author: format!("{provider_id}/{model_id}"),
+                            body: final_text,
+                            is_user: false,
+                            is_error: false,
+                        });
+                        built.last_model_footer = Some(format!("{provider_id} · {model_id}"));
+                    }
                 }
             }
             UiEvent::FailoverNotice {
@@ -549,12 +994,34 @@ impl ArcCodeApp {
             } => {
                 self.is_streaming = false;
                 self.pending_approval = None;
+                for tab in &mut self.tabs {
+                    if let TabState::Built(built) = &mut tab.state {
+                        built.is_thinking = false;
+                    }
+                }
                 self.notice_banner = Some(format!(
                     "Parada de Emergencia completa ({cancelled_approvals} aprobaciones canceladas)."
                 ));
             }
-            UiEvent::ErrorOccurred { message, .. } => {
+            UiEvent::ErrorOccurred { thread_id, message } => {
                 self.is_streaming = false;
+                let target_idx = thread_id
+                    .as_deref()
+                    .and_then(|tid| self.tabs.iter().position(|t| t.id == tid))
+                    .unwrap_or(self.active_tab_idx);
+                if let Some(tab) = self.tabs.get_mut(target_idx)
+                    && let TabState::Built(built) = &mut tab.state
+                {
+                    built.is_thinking = false;
+                    built.streaming_text.clear();
+                    built.streaming_reasoning.clear();
+                    built.messages.push(ChatEntry {
+                        author: String::from("Error"),
+                        body: message.clone(),
+                        is_user: false,
+                        is_error: true,
+                    });
+                }
                 self.notice_banner = Some(message);
             }
         }
@@ -578,37 +1045,63 @@ impl ArcCodeApp {
     }
 }
 
+/// Formats a [`DiscoveredModel`] for display in selectors, highlighting auto-updating aliases.
+pub fn format_model_option(m: &DiscoveredModel) -> String {
+    let ctx = if m.capabilities.max_context_tokens >= 1_000_000 {
+        format!("{}M", m.capabilities.max_context_tokens / 1_000_000)
+    } else if m.capabilities.max_context_tokens >= 1_000 {
+        format!("{}K", m.capabilities.max_context_tokens / 1_000)
+    } else {
+        format!("{}", m.capabilities.max_context_tokens)
+    };
+    let alias_prefix = if m.is_auto_alias { "★ " } else { "" };
+    let tier_tag = match m.pricing {
+        ModelPricingTier::FreeConfirmed => "gratis",
+        ModelPricingTier::FreeCandidate => {
+            if m.is_auto_alias {
+                "auto"
+            } else {
+                "cand."
+            }
+        }
+        ModelPricingTier::PaidOnly => "pago",
+    };
+    format!("{alias_prefix}{} · {ctx} · {tier_tag}", m.model_id)
+}
+
 fn runtime_bridge_stream() -> impl Stream<Item = Message> {
     iced::stream::channel(
         64,
         |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
             let mut channels = create_channel_pair(64);
-            let _ = output
-                .send(Message::RuntimeConnected(channels.command_tx))
-                .await;
+            let cmd_tx = channels.command_tx.clone();
+            let _ = output.send(Message::RuntimeConnected(cmd_tx.clone())).await;
 
-            let engine_res = RuntimeEngine::initialize_default();
-            match engine_res {
+            match RuntimeEngine::initialize_default() {
                 Ok(mut engine) => {
                     let _ = output
                         .send(Message::RuntimeEvent(UiEvent::Ready {
                             app_version: String::from("0.1.0-mvp"),
                         }))
                         .await;
+                    engine.emit_initial_state(&channels.event_tx).await;
 
-                    loop {
-                        tokio::select! {
-                            maybe_cmd = channels.command_rx.recv() => {
-                                let Some(cmd) = maybe_cmd else {
-                                    break;
-                                };
-                                engine.handle_command(cmd, &channels.event_tx).await;
-                            }
-                            maybe_ev = channels.event_rx.recv() => {
-                                if let Some(ev) = maybe_ev {
-                                    let _ = output.send(Message::RuntimeEvent(ev)).await;
-                                }
-                            }
+                    // Trigger non-blocking background refresh for stale caches (>6h).
+                    let _ = cmd_tx.try_send(CommandInvocation {
+                        id: CommandId::new("models.refresh_stale"),
+                        args: serde_json::json!({}),
+                    });
+
+                    let event_tx = channels.event_tx.clone();
+                    tokio::spawn(async move {
+                        while let Some(cmd) = channels.command_rx.recv().await {
+                            engine.handle_command(cmd, &event_tx).await;
+                        }
+                    });
+
+                    while let Some(ev) = channels.event_rx.recv().await {
+                        if output.send(Message::RuntimeEvent(ev)).await.is_err() {
+                            break;
                         }
                     }
                 }
@@ -653,13 +1146,11 @@ fn handle_raw_event(
             };
             let bindings = default_bindings(KeyProfile::StandardEditor, os);
             let text_focused = status == iced::event::Status::Captured;
-            // Allow Mod/Ctrl/Function global shortcuts even while text editor has focus.
             let zone = if text_focused {
                 FocusZone::ChatInput
             } else {
                 FocusZone::Global
             };
-            // Don't double-fire plain Enter inside text_editor unless Shift isn't pressed.
             if chord.key == arccode_core::keymap::KeyCode::Enter
                 && !chord.modifiers.shift
                 && !chord.modifiers.mod_key

@@ -1,4 +1,14 @@
-//! Live Spanish / English localization for ARCcode MVP (`ES`/`EN`).
+//! Live Spanish / English localization for ARCcode MVP (`ES`/`EN`)
+//! using real OS modifier names (`Ctrl` on Win/Linux, `Cmd` on macOS).
+
+/// Primary OS shortcut modifier name rendered in UI labels and help screens.
+pub const fn mod_key_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    }
+}
 
 /// Supported UI display languages switchable at runtime without restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,8 +45,20 @@ impl Language {
             (Self::En, "safety.safe") => "Safe Mode",
             (Self::Es, "new_tab") => "+ Hilo",
             (Self::En, "new_tab") => "+ Thread",
-            (Self::Es, "palette.btn") => "Paleta (Ctrl+Shift+P)",
-            (Self::En, "palette.btn") => "Palette (Mod+Shift+P)",
+            (Self::Es, "palette.btn") => {
+                if cfg!(target_os = "macos") {
+                    "Paleta (Cmd+Shift+P)"
+                } else {
+                    "Paleta (Ctrl+Shift+P)"
+                }
+            }
+            (Self::En, "palette.btn") => {
+                if cfg!(target_os = "macos") {
+                    "Palette (Cmd+Shift+P)"
+                } else {
+                    "Palette (Ctrl+Shift+P)"
+                }
+            }
             (Self::Es, "help.btn") => "Atajos (F1)",
             (Self::En, "help.btn") => "Shortcuts (F1)",
 
@@ -48,30 +70,52 @@ impl Language {
             (Self::Es, "ctx.cli") => "Gestionado por CLI",
             (Self::En, "ctx.cli") => "CLI Managed",
 
-            // Chat bar (strictly <= 4 always-visible controls)
+            // Chat bar
             (Self::Es, "chat.placeholder") => {
-                "Escribe una instrucción o pregunta... (Mod+Shift+B alterna Build/Plan)"
+                if cfg!(target_os = "macos") {
+                    "Escribe una instrucción o pregunta... (Cmd+Shift+B alterna Build/Plan)"
+                } else {
+                    "Escribe una instrucción o pregunta... (Ctrl+Shift+B alterna Build/Plan)"
+                }
             }
             (Self::En, "chat.placeholder") => {
-                "Write an instruction or question... (Mod+Shift+B toggles Build/Plan)"
+                if cfg!(target_os = "macos") {
+                    "Write an instruction or question... (Cmd+Shift+B toggles Build/Plan)"
+                } else {
+                    "Write an instruction or question... (Ctrl+Shift+B toggles Build/Plan)"
+                }
             }
-            (Self::Es, "chat.mic_lazy") => "Voz (F3)",
-            (Self::En, "chat.mic_lazy") => "Voice (F3)",
+            (Self::Es, "chat.mic_lazy") => {
+                if cfg!(target_os = "macos") {
+                    "Voz (Cmd+Shift+M)"
+                } else {
+                    "Voz (Ctrl+Shift+M)"
+                }
+            }
+            (Self::En, "chat.mic_lazy") => {
+                if cfg!(target_os = "macos") {
+                    "Voice (Cmd+Shift+M)"
+                } else {
+                    "Voice (Ctrl+Shift+M)"
+                }
+            }
             (Self::Es, "chat.send") => "Enviar",
             (Self::En, "chat.send") => "Send",
             (Self::Es, "chat.stop") => "Detener",
             (Self::En, "chat.stop") => "Stop",
             (Self::Es, "chat.gear") => "Ajustes",
             (Self::En, "chat.gear") => "Settings",
+            (Self::Es, "chat.thinking") => "Pensando...",
+            (Self::En, "chat.thinking") => "Thinking...",
 
             // Contextual banners
             (Self::Es, "banner.failover") => "Relevo automático",
             (Self::En, "banner.failover") => "Automatic failover",
             (Self::Es, "banner.empty_state") => {
-                "Vista Limpia Zero-Chrome lista. Conecta una API key en Ajustes (Engranaje) o usa Ollama local offline."
+                "Vista Limpia Zero-Chrome lista. Ingresa tu API key en Ajustes (Engranaje) para descubrir tus modelos reales o usa Ollama local."
             }
             (Self::En, "banner.empty_state") => {
-                "Zero-Chrome Clean View ready. Add an API key in Settings (Gear) or use offline local Ollama."
+                "Zero-Chrome Clean View ready. Add an API key in Settings (Gear) to discover your real models or use local Ollama."
             }
 
             // Approval modal (250ms dwell guard)
@@ -93,14 +137,40 @@ impl Language {
             (Self::En, "settings.language") => "Language:",
             (Self::Es, "settings.theme") => "Tema:",
             (Self::En, "settings.theme") => "Theme:",
+            (Self::Es, "settings.provider") => "Proveedor:",
+            (Self::En, "settings.provider") => "Provider:",
             (Self::Es, "settings.key_placeholder") => {
                 "Pega API Key (se guarda solo en el llavero del SO)"
             }
             (Self::En, "settings.key_placeholder") => "Paste API Key (stored only in OS keyring)",
             (Self::Es, "settings.save_key") => "Guardar en Llavero",
             (Self::En, "settings.save_key") => "Save to Keyring",
+            (Self::Es, "settings.ollama_url") => "URL de Ollama:",
+            (Self::En, "settings.ollama_url") => "Ollama URL:",
+            (Self::Es, "settings.save_ollama") => "Conectar y listar",
+            (Self::En, "settings.save_ollama") => "Connect & list",
+            (Self::Es, "settings.refresh_models") => "Actualizar modelos",
+            (Self::En, "settings.refresh_models") => "Refresh models",
+            (Self::Es, "settings.refreshing") => "Actualizando...",
+            (Self::En, "settings.refreshing") => "Refreshing...",
+            (Self::Es, "settings.filter_free_only") => "Solo gratuitos disponibles",
+            (Self::En, "settings.filter_free_only") => "Free available only",
+            (Self::Es, "settings.filter_show_all") => "Mostrar todos / versiones anteriores",
+            (Self::En, "settings.filter_show_all") => "Show all / older versions",
             (Self::Es, "settings.close") => "Cerrar",
             (Self::En, "settings.close") => "Close",
+
+            // Provider & model discovery
+            (Self::Es, "provider.auto") => "Combo Auto (Tier 1)",
+            (Self::En, "provider.auto") => "Auto Combo (Tier 1)",
+            (Self::Es, "catalog.live") => "En vivo",
+            (Self::En, "catalog.live") => "Live",
+            (Self::Es, "catalog.cache") => "Caché SQLite",
+            (Self::En, "catalog.cache") => "SQLite cache",
+            (Self::Es, "catalog.empty") => "Sin modelos",
+            (Self::En, "catalog.empty") => "No models",
+            (Self::Es, "combo.apply_sub") => "Sustituir automáticamente",
+            (Self::En, "combo.apply_sub") => "Auto-replace",
 
             // Palette & help
             (Self::Es, "palette.title") => "Paleta de Comandos",

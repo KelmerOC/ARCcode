@@ -5,7 +5,7 @@ use iced::{Border, Element, Length};
 
 use crate::app::Message;
 use crate::i18n::Language;
-use crate::themes::rgb_to_color;
+use crate::themes::{btn_danger, btn_primary, rgb_to_color};
 use arccode_core::ui_utils::ThemePackDef;
 
 /// Pending Safe Mode approval prompt displayed inline above the chat bar.
@@ -31,12 +31,14 @@ pub fn view<'a>(
 
     let approve_btn = button(text(lang.t("approval.approve")).size(12))
         .padding([6, 12])
+        .style(btn_primary(pack))
         .on_press(Message::DecideApproval {
             request_id: pending.request_id.clone(),
             approved: true,
         });
     let reject_btn = button(text(lang.t("approval.reject")).size(12))
         .padding([6, 12])
+        .style(btn_danger(pack))
         .on_press(Message::DecideApproval {
             request_id: pending.request_id.clone(),
             approved: false,
