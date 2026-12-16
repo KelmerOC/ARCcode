@@ -6,6 +6,7 @@
 
 pub mod approval;
 pub mod catalog;
+pub mod cli_adapters;
 pub mod discovery;
 pub mod engine;
 pub mod executor;
@@ -13,6 +14,7 @@ pub mod mediator;
 pub mod platform;
 pub mod providers;
 pub mod proxy_axum;
+pub mod pty;
 pub mod safe_exec;
 pub mod secret_redactor;
 pub mod sse_parser;
@@ -2102,5 +2104,365 @@ mod tests {
             .cleanup_worktree(&proj_dir, &ws1)
             .await
             .expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn pty_arccode_env_passthrough_and_full_emergency_stop_preserves_drafts() {
+        use arccode_storage::db::StorageDb;
+        use arccode_storage::drafts::load_draft;
+
+        use crate::engine::RuntimeEngine;
+
+        let app_root = TempDirGuard::new("pty_estop");
+        let proj_dir = TempDirGuard::new("pty_proj");
+        let paths = AppPaths::from_root(&app_root.path);
+        let db = StorageDb::open_external(&paths).expect("external db");
+        let secrets = Arc::new(InMemorySecretStore::default());
+        let transport: Arc<dyn LlmTransport> = Arc::new(MockTransport::new(vec![]));
+        let mut engine = RuntimeEngine::with_components(paths.clone(), db, secrets, transport);
+        engine.set_active_project_dir(proj_dir.path.clone());
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+
+        // Save an unsent draft first
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("draft.save"),
+                    args: serde_json::json!({
+                        "thread_id": "t-pty",
+                        "content": "keep my unsent work",
+                        "now_ms": 1234
+                    }),
+                },
+                &ev_tx,
+            )
+            .await;
+
+        // Spawn interactive shell PTY
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("terminal.spawn"),
+                    args: serde_json::json!({
+                        "pane_id": "pty-1",
+                        "cols": 80,
+                        "rows": 24
+                    }),
+                },
+                &ev_tx,
+            )
+            .await;
+        assert_eq!(engine.active_pty_count(), 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Send a command checking ARCCODE_ENV=1 and pass-through input
+        #[cfg(windows)]
+        let echo_cmd = "echo ARCCODE_FLAG=%ARCCODE_ENV%\r\n";
+        #[cfg(not(windows))]
+        let echo_cmd = "echo ARCCODE_FLAG=$ARCCODE_ENV\n";
+
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("terminal.input"),
+                    args: serde_json::json!({
+                        "pane_id": "pty-1",
+                        "data": echo_cmd
+                    }),
+                },
+                &ev_tx,
+            )
+            .await;
+
+        let mut saw_arccode_env = false;
+        let mut last_lines: Vec<String> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(250), ev_rx.recv()).await
+                && let UiEvent::TerminalSnapshotUpdated { snapshot } = ev
+            {
+                assert!(snapshot.arccode_env_active);
+                assert!(snapshot.content_seq >= 1);
+                last_lines = snapshot.lines.clone();
+                if snapshot.lines.iter().any(|l| l.contains("ARCCODE_FLAG=1")) {
+                    saw_arccode_env = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_arccode_env,
+            "PTY must export ARCCODE_ENV=1 to prevent nested tmux; lines={last_lines:?}"
+        );
+
+        // Lease a port and ensure full Emergency Stop releases it, kills PTY, and preserves draft
+        let port = engine
+            .mediator()
+            .ports
+            .acquire_ephemeral_port("pty-1", 777)
+            .expect("lease port");
+        assert!(
+            !engine
+                .mediator()
+                .ports
+                .list_active()
+                .expect("list")
+                .is_empty()
+        );
+
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("agent.emergency_stop"),
+                    args: serde_json::json!({}),
+                },
+                &ev_tx,
+            )
+            .await;
+
+        assert_eq!(engine.active_pty_count(), 0);
+        assert!(
+            engine
+                .mediator()
+                .ports
+                .list_active()
+                .expect("list")
+                .is_empty()
+        );
+        let _ = port;
+
+        // Draft remains intact in SQLite after Emergency Stop
+        let verify_db = StorageDb::open_external(&paths).expect("reopen db");
+        assert_eq!(
+            load_draft(&verify_db, "t-pty")
+                .expect("load draft")
+                .as_deref(),
+            Some("keep my unsent work")
+        );
+    }
+
+    #[test]
+    fn pilot_cli_adapters_honesty_hooks_idle_confirmation_and_ctrl_z_work() {
+        use std::path::Path;
+
+        use arccode_core::agent_detect::{AgentState, OscSignal, TrackedProcessStatus};
+        use arccode_core::traits::ExternalCliAdapter;
+
+        use crate::cli_adapters::claude::ClaudeCliAdapter;
+        use crate::cli_adapters::opencode::OpenCodeCliAdapter;
+        use crate::cli_adapters::{
+            CliSessionMonitor, discover_pilot_adapters, pilot_manifest_and_honesty,
+            policy_for_pilot_cli,
+        };
+
+        let claude = ClaudeCliAdapter;
+        let opencode = OpenCodeCliAdapter;
+        assert_eq!(claude.cli_id(), "claude");
+        assert_eq!(opencode.cli_id(), "opencode");
+        assert_eq!(claude.allowed_hook_events(), &["SessionStart"]);
+        assert_eq!(opencode.allowed_hook_events(), &["SessionStart"]);
+
+        let discovered = discover_pilot_adapters();
+        assert_eq!(discovered.len(), 2);
+        assert!(!discovered[0].honesty.mid_turn_failover_supported);
+        assert!(discovered[0].honesty.worktree_revert_supported);
+
+        let policy = policy_for_pilot_cli(
+            "claude",
+            "D:/wt/claude-1",
+            "pane-claude",
+            Some(String::from("http://127.0.0.1:45555")),
+            Some("C:/Users/alice"),
+        );
+        assert!(
+            platform::validate_sandbox_path_access(
+                &policy,
+                Path::new("C:/Users/alice/.ssh/id_rsa")
+            )
+            .is_err()
+        );
+        assert!(
+            platform::validate_sandbox_path_access(
+                &policy,
+                Path::new("C:/Users/alice/.aws/config")
+            )
+            .is_err()
+        );
+        assert!(
+            platform::validate_sandbox_path_access(
+                &policy,
+                Path::new("C:/Users/alice/.claude/oauth.json")
+            )
+            .is_ok()
+        );
+
+        let (manifest, _honesty) = pilot_manifest_and_honesty("claude").expect("claude manifest");
+        assert!(manifest.validate().is_ok());
+        let mut monitor = CliSessionMonitor::new(manifest, 5555, 88_001);
+
+        // Braille spinner -> Working
+        let (st1, exp1, _) = monitor.poll(
+            &[
+                String::from("──────────"),
+                String::from("⠋ Running cargo test"),
+            ],
+            None,
+            10,
+            5555,
+            88_001,
+            false,
+            true,
+            1_000,
+        );
+        assert_eq!(st1, AgentState::Working);
+        assert_eq!(
+            exp1.as_ref().map(|e| e.rule_name.as_str()),
+            Some("claude_braille_spinner")
+        );
+
+        // OSC Done without explicit visible idle -> PendingIdleConfirmation keeps Working on 1st sample
+        let (st2, _, _) = monitor.poll(
+            &[String::from("output")],
+            Some(&OscSignal::Title {
+                title: String::from("Claude - Done"),
+            }),
+            11,
+            5555,
+            88_001,
+            false,
+            true,
+            1_050,
+        );
+        assert_eq!(st2, AgentState::Working);
+
+        // 3 consecutive checks >=100ms apart confirm Done
+        let (st3, _, _) = monitor.poll(
+            &[String::from("output")],
+            Some(&OscSignal::Title {
+                title: String::from("Claude - Done"),
+            }),
+            12,
+            5555,
+            88_001,
+            false,
+            true,
+            1_160,
+        );
+        assert_eq!(st3, AgentState::Working);
+        let (st4, _, _) = monitor.poll(
+            &[String::from("output")],
+            Some(&OscSignal::Title {
+                title: String::from("Claude - Done"),
+            }),
+            13,
+            5555,
+            88_001,
+            false,
+            true,
+            1_270,
+        );
+        assert_eq!(st4, AgentState::Done);
+
+        // Same content_seq while Done -> IdleScreenScanSkipInput skips screen scan (0% CPU)
+        assert!(!monitor.should_scan_screen(13));
+        assert!(monitor.should_scan_screen(14));
+
+        // Ctrl+Z suspends process cleanly without breaking session
+        let (st5, _, proc_st) = monitor.poll(&[], None, 14, 5555, 88_001, true, true, 1_400);
+        assert_eq!(proc_st, TrackedProcessStatus::StoppedCtrlZ);
+        assert_eq!(st5, AgentState::Idle);
+    }
+
+    #[tokio::test]
+    async fn engine_undo_redo_and_turbo_guardrails_work_atomically() {
+        use arccode_core::commands::ExecutionMode;
+        use arccode_storage::db::StorageDb;
+
+        use crate::engine::RuntimeEngine;
+
+        let root = TempDirGuard::new("undo_turbo");
+        let app_root = root.path.join("app_data");
+        let proj = root.path.join("proj");
+        fs::create_dir_all(&app_root).expect("mkdir app");
+        fs::create_dir_all(&proj).expect("mkdir proj");
+        fs::write(proj.join("notes.txt"), "v1\n").expect("write v1");
+
+        let paths = AppPaths::from_root(&app_root);
+        let db = StorageDb::open_in_memory().expect("db");
+        let secrets = Arc::new(InMemorySecretStore::default());
+        let transport: Arc<dyn LlmTransport> =
+            Arc::new(MockTransport::new(vec![MockStep::StreamOk(String::from(
+                "Turn 1 answer",
+            ))]));
+        let mut engine = RuntimeEngine::with_components(paths, db, secrets, transport);
+        engine.set_active_project_dir(proj.clone());
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        // Toggle Turbo mode -> creates initial auto-checkpoint cp1
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("mode.toggle_turbo"),
+                    args: serde_json::json!({}),
+                },
+                &ev_tx,
+            )
+            .await;
+        assert_eq!(engine.execution_mode(), ExecutionMode::Turbo);
+
+        // Turbo guardrail blocks ~/.ssh access
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("turbo.check_action"),
+                    args: serde_json::json!({
+                        "command": "cat ~/.ssh/id_rsa"
+                    }),
+                },
+                &ev_tx,
+            )
+            .await;
+        let mut saw_guardrail_err = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let UiEvent::ErrorOccurred { message, .. } = ev
+                && message.contains("Turbo guardrail")
+            {
+                saw_guardrail_err = true;
+            }
+        }
+        assert!(saw_guardrail_err);
+
+        // Modify file and trigger another checkpoint via /undo stack test
+        fs::write(proj.join("notes.txt"), "v2\n").expect("write v2");
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("chat.undo"),
+                    args: serde_json::json!({ "thread_id": "default" }),
+                },
+                &ev_tx,
+            )
+            .await;
+        assert_eq!(
+            fs::read_to_string(proj.join("notes.txt")).expect("read"),
+            "v1\n"
+        );
+
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("chat.redo"),
+                    args: serde_json::json!({ "thread_id": "default" }),
+                },
+                &ev_tx,
+            )
+            .await;
+        assert_eq!(
+            fs::read_to_string(proj.join("notes.txt")).expect("read"),
+            "v1\n"
+        );
     }
 }

@@ -2,11 +2,12 @@
 //! dynamic model discovery, SQLite cache fallback, and `PaidOnly` self-healing (`ADR-012`).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arccode_core::cir::{CirSession, ContentBlock, Role, SessionProfile};
-use arccode_core::commands::WorkMode;
+use arccode_core::commands::{ExecutionMode, WorkMode};
 use arccode_core::guard::{ModelCapabilities, TurnRequirements};
 use arccode_core::model_discovery::{
     ALL_TIER1_PROVIDERS, ComboSubstitutionWarning, DEFAULT_OLLAMA_BASE_URL, ModelModality,
@@ -15,8 +16,10 @@ use arccode_core::model_discovery::{
     key_fingerprint, missing_key_message, normalize_discovered_models, ollama_not_detected_message,
 };
 use arccode_core::router::{CandidateKey, ComboConfig, ComboRouter};
+use arccode_core::sandbox::{SandboxPolicy, TurboGuardrails, UndoRedoEntry, UndoRedoStack};
 use arccode_core::{CommandInvocation, UiEvent};
 use arccode_storage::AppPaths;
+use arccode_storage::checkpoints::{CheckpointRecord, save_checkpoint};
 use arccode_storage::db::StorageDb;
 use arccode_storage::drafts::save_draft;
 use arccode_storage::model_cache::{
@@ -25,6 +28,7 @@ use arccode_storage::model_cache::{
     load_paid_overrides_map, load_provider_catalog, mark_model_paid_only, save_model_probe_outcome,
 };
 use arccode_storage::secrets::{OsKeyringStore, SecretStore};
+use arccode_storage::shadow_git::{ShadowGitRepo, compute_hunks_with_gix, revert_agent_paths};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
@@ -32,19 +36,23 @@ use crate::approval::{ApprovalCoordinator, ApprovalDecision};
 use crate::catalog::{
     CatalogDocument, build_single_model_combo, load_catalog, sync_catalog_with_snapshots,
 };
+use crate::cli_adapters::{discover_pilot_adapters, find_binary_in_path, policy_for_pilot_cli};
 use crate::discovery::{
     ModelDiscoveryFetcher, PROBE_TIMEOUT_SECS, ReqwestDiscoveryFetcher, commit_discovered_catalog,
     load_initial_provider_snapshot, lookup_fresh_or_stale_cache,
 };
 use crate::executor::{DegradedModelRecord, ExecutionContext, PaidModelRecord, execute_combo_turn};
+use crate::mediator::ResourceMediator;
 use crate::providers::{LlmTransport, ReqwestLlmTransport};
+use crate::proxy_axum::LocalProxyServer;
+use crate::pty::{PtySession, default_interactive_shell};
 use crate::secret_redactor::{RedactedFileLogger, SecretRedactor};
 use crate::tokens::TokenEstimator;
 
-/// Core runtime state driving MVP chat turns, dynamic discovery, secrets, approvals, and drafts.
+/// Core runtime state driving MVP chat turns, Phase 2a PTY/sandbox/mediator, discovery, and approvals.
 pub struct RuntimeEngine {
     paths: AppPaths,
-    db: StorageDb,
+    db: Arc<StdMutex<StorageDb>>,
     catalog: CatalogDocument,
     router: ComboRouter,
     sessions: HashMap<String, CirSession>,
@@ -60,6 +68,12 @@ pub struct RuntimeEngine {
     probe_delay_ms: u64,
     approvals: ApprovalCoordinator,
     cancel_tx: watch::Sender<bool>,
+    execution_mode: ExecutionMode,
+    mediator: ResourceMediator,
+    active_ptys: HashMap<String, PtySession>,
+    undo_stacks: HashMap<String, UndoRedoStack>,
+    active_project_dir: Option<PathBuf>,
+    proxy_server: Option<LocalProxyServer>,
 }
 
 impl RuntimeEngine {
@@ -134,9 +148,12 @@ impl RuntimeEngine {
         let configured = compute_configured_providers(secrets.as_ref(), &provider_snapshots);
         sync_catalog_with_snapshots(&mut catalog, &ordered_snaps, &configured);
 
+        let shared_db = Arc::new(StdMutex::new(db));
+        let mediator = ResourceMediator::new(paths.clone(), Arc::clone(&shared_db), 3);
+
         Self {
             paths,
-            db,
+            db: shared_db,
             catalog,
             router,
             sessions: HashMap::new(),
@@ -152,7 +169,29 @@ impl RuntimeEngine {
             probe_delay_ms: 350,
             approvals: ApprovalCoordinator::new(),
             cancel_tx,
+            execution_mode: ExecutionMode::Safe,
+            mediator,
+            active_ptys: HashMap::new(),
+            undo_stacks: HashMap::new(),
+            active_project_dir: None,
+            proxy_server: None,
         }
+    }
+
+    pub fn execution_mode(&self) -> ExecutionMode {
+        self.execution_mode
+    }
+
+    pub fn active_pty_count(&self) -> usize {
+        self.active_ptys.len()
+    }
+
+    pub fn mediator(&self) -> &ResourceMediator {
+        &self.mediator
+    }
+
+    pub fn set_active_project_dir(&mut self, dir: PathBuf) {
+        self.active_project_dir = Some(dir);
     }
 
     pub fn catalog(&self) -> &CatalogDocument {
@@ -194,6 +233,16 @@ impl RuntimeEngine {
         let warnings = self.collect_combo_warnings();
         let _ = event_tx
             .send(UiEvent::ComboHealthWarnings { warnings })
+            .await;
+        let _ = event_tx
+            .send(UiEvent::ExecutionModeChanged {
+                mode: self.execution_mode,
+            })
+            .await;
+        let _ = event_tx
+            .send(UiEvent::CliAdaptersStatus {
+                adapters: discover_pilot_adapters(),
+            })
             .await;
     }
 
@@ -238,22 +287,27 @@ impl RuntimeEngine {
         let base_url = (provider_id == PROVIDER_OLLAMA).then(|| self.ollama_base_url.clone());
         let now_ms = unix_now_ms_i64();
 
-        let mut snapshot = match lookup_fresh_or_stale_cache(
-            &self.db,
-            provider_id,
-            api_key.as_deref(),
-            now_ms,
-            self.cache_ttl_ms,
-            force_refresh,
-        ) {
+        let cache_lookup = {
+            let db_guard = self.db.lock().expect("db lock poisoned");
+            lookup_fresh_or_stale_cache(
+                &db_guard,
+                provider_id,
+                api_key.as_deref(),
+                now_ms,
+                self.cache_ttl_ms,
+                force_refresh,
+            )
+        };
+        let mut snapshot = match cache_lookup {
             Ok(fresh) => fresh,
             Err(stale_fallback) => {
                 let fetch_res = self
                     .fetcher
                     .fetch_models(provider_id, api_key.as_deref(), base_url.as_deref())
                     .await;
+                let db_guard = self.db.lock().expect("db lock poisoned");
                 commit_discovered_catalog(
-                    &self.db,
+                    &db_guard,
                     provider_id,
                     api_key.as_deref(),
                     now_ms,
@@ -283,6 +337,16 @@ impl RuntimeEngine {
         let warnings = self.collect_combo_warnings();
         let _ = event_tx
             .send(UiEvent::ComboHealthWarnings { warnings })
+            .await;
+        let _ = event_tx
+            .send(UiEvent::ExecutionModeChanged {
+                mode: self.execution_mode,
+            })
+            .await;
+        let _ = event_tx
+            .send(UiEvent::CliAdaptersStatus {
+                adapters: discover_pilot_adapters(),
+            })
             .await;
     }
 
@@ -321,15 +385,19 @@ impl RuntimeEngine {
 
         let fp = key_fingerprint(api_key.as_deref());
         if force_reprobe {
-            let _ = clear_key_verifications_for_provider(&self.db, provider_id, Some(&fp));
-            let _ = clear_paid_overrides_for_provider(&self.db, provider_id, Some(&fp));
+            {
+                let db_guard = self.db.lock().expect("db lock poisoned");
+                let _ = clear_key_verifications_for_provider(&db_guard, provider_id, Some(&fp));
+                let _ = clear_paid_overrides_for_provider(&db_guard, provider_id, Some(&fp));
+            }
             self.router.clear_provider_paid_overrides(provider_id);
         }
 
         let existing_verifs = if force_reprobe {
             HashMap::new()
         } else {
-            load_key_verifications_map(&self.db, provider_id, &fp).unwrap_or_default()
+            let db_guard = self.db.lock().expect("db lock poisoned");
+            load_key_verifications_map(&db_guard, provider_id, &fp).unwrap_or_default()
         };
 
         let mut queue: VecDeque<String> = self
@@ -421,8 +489,9 @@ impl RuntimeEngine {
                 let now_ms = unix_now_ms_i64();
                 match &mut probe {
                     ModelProbeStatus::VerifiedFree => {
+                        let db_guard = self.db.lock().expect("db lock poisoned");
                         let _ = save_model_probe_outcome(
-                            &self.db,
+                            &db_guard,
                             provider_id,
                             &model_id,
                             &fp,
@@ -434,14 +503,17 @@ impl RuntimeEngine {
                     ModelProbeStatus::PaidOnly { reason } => {
                         let clean_reason = self.redactor.redact(reason);
                         *reason = clean_reason.clone();
-                        let _ = save_model_probe_outcome(
-                            &self.db,
-                            provider_id,
-                            &model_id,
-                            &fp,
-                            &probe,
-                            now_ms,
-                        );
+                        {
+                            let db_guard = self.db.lock().expect("db lock poisoned");
+                            let _ = save_model_probe_outcome(
+                                &db_guard,
+                                provider_id,
+                                &model_id,
+                                &fp,
+                                &probe,
+                                now_ms,
+                            );
+                        }
                         self.router.mark_model_paid_only(
                             CandidateKey {
                                 provider_id: provider_id.to_string(),
@@ -455,8 +527,9 @@ impl RuntimeEngine {
                     ModelProbeStatus::Degraded { reason, .. } => {
                         let clean_reason = self.redactor.redact(reason);
                         *reason = clean_reason;
+                        let db_guard = self.db.lock().expect("db lock poisoned");
                         let _ = save_model_probe_outcome(
-                            &self.db,
+                            &db_guard,
                             provider_id,
                             &model_id,
                             &fp,
@@ -512,13 +585,19 @@ impl RuntimeEngine {
             }
         }
 
-        if let Ok(Some(mut refreshed)) = load_provider_catalog(
-            &self.db,
-            provider_id,
-            &fp,
-            unix_now_ms_i64(),
-            self.cache_ttl_ms,
-        ) {
+        let loaded_refreshed = {
+            let db_guard = self.db.lock().expect("db lock poisoned");
+            load_provider_catalog(
+                &db_guard,
+                provider_id,
+                &fp,
+                unix_now_ms_i64(),
+                self.cache_ttl_ms,
+            )
+            .ok()
+            .flatten()
+        };
+        if let Some(mut refreshed) = loaded_refreshed {
             if let Some(prev) = self.provider_snapshots.get(provider_id) {
                 refreshed.source = prev.source;
                 refreshed.stale = prev.stale;
@@ -587,10 +666,390 @@ impl RuntimeEngine {
                     .send(UiEvent::WorkModeChanged { thread_id, mode })
                     .await;
             }
+            "mode.toggle_turbo" => {
+                self.execution_mode = match self.execution_mode {
+                    ExecutionMode::Safe => ExecutionMode::Turbo,
+                    ExecutionMode::Turbo => ExecutionMode::Safe,
+                };
+                if self.execution_mode == ExecutionMode::Turbo
+                    && let Some(proj) = self.active_project_dir.clone()
+                {
+                    let _ = self
+                        .create_shadow_checkpoint_for(
+                            "default",
+                            "main",
+                            &proj,
+                            "auto-turbo",
+                            event_tx,
+                        )
+                        .await;
+                }
+                let _ = event_tx
+                    .send(UiEvent::ExecutionModeChanged {
+                        mode: self.execution_mode,
+                    })
+                    .await;
+            }
+            "project.set_active" => {
+                if let Some(raw_path) = cmd
+                    .args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.active_project_dir = Some(PathBuf::from(raw_path));
+                }
+            }
+            "terminal.toggle" | "terminal.spawn" => {
+                let pane_id = cmd
+                    .args
+                    .get("pane_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main-pty")
+                    .to_string();
+                if let Some(existing) = self.active_ptys.get(&pane_id) {
+                    let snapshot = existing.snapshot();
+                    let _ = event_tx
+                        .send(UiEvent::TerminalSnapshotUpdated { snapshot })
+                        .await;
+                    return;
+                }
+                let cols = cmd.args.get("cols").and_then(|v| v.as_u64()).unwrap_or(96) as u16;
+                let rows = cmd.args.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
+                let custom_prog = cmd
+                    .args
+                    .get("program")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (default_prog, default_args) = default_interactive_shell();
+                let program = custom_prog.unwrap_or(&default_prog).to_string();
+                let args: Vec<String> = cmd
+                    .args
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or(default_args);
+                let wt_dir = self
+                    .active_project_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let policy = SandboxPolicy::for_worktree(wt_dir, &pane_id);
+                match PtySession::spawn(
+                    pane_id.clone(),
+                    &policy,
+                    &program,
+                    &args,
+                    cols,
+                    rows,
+                    Some(event_tx.clone()),
+                ) {
+                    Ok(pty) => {
+                        let snapshot = pty.snapshot();
+                        self.active_ptys.insert(pane_id, pty);
+                        let _ = event_tx
+                            .send(UiEvent::TerminalSnapshotUpdated { snapshot })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = event_tx
+                            .send(UiEvent::ErrorOccurred {
+                                thread_id: None,
+                                message: err,
+                            })
+                            .await;
+                    }
+                }
+            }
+            "terminal.input" => {
+                let pane_id = cmd
+                    .args
+                    .get("pane_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main-pty");
+                let text_data = cmd.args.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(pty) = self.active_ptys.get(pane_id) {
+                    let _ = pty.write_input(text_data.as_bytes());
+                }
+            }
+            "terminal.resize" => {
+                let pane_id = cmd
+                    .args
+                    .get("pane_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main-pty");
+                let cols = cmd.args.get("cols").and_then(|v| v.as_u64()).unwrap_or(96) as u16;
+                let rows = cmd.args.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
+                if let Some(pty) = self.active_ptys.get(pane_id) {
+                    let _ = pty.resize(cols, rows);
+                    let snapshot = pty.snapshot();
+                    let _ = event_tx
+                        .send(UiEvent::TerminalSnapshotUpdated { snapshot })
+                        .await;
+                }
+            }
+            "terminal.kill" => {
+                let pane_id = cmd
+                    .args
+                    .get("pane_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main-pty");
+                if let Some(pty) = self.active_ptys.remove(pane_id) {
+                    pty.kill();
+                    let _ = event_tx
+                        .send(UiEvent::TerminalExited {
+                            pane_id: pane_id.to_string(),
+                            exit_code: 0,
+                        })
+                        .await;
+                }
+            }
+            "cli.launch_pilot" => {
+                let cli_id = cmd
+                    .args
+                    .get("cli_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("claude");
+                let pane_id = cmd
+                    .args
+                    .get("pane_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(cli_id)
+                    .to_string();
+                let bin_name = match cli_id {
+                    "opencode" => "opencode",
+                    _ => "claude",
+                };
+                if find_binary_in_path(bin_name).is_none() {
+                    let _ = event_tx
+                        .send(UiEvent::Notice {
+                            message: format!(
+                                "CLI `{bin_name}` no está instalado en PATH (el adaptador y su matriz de honestidad están listos)."
+                            ),
+                        })
+                        .await;
+                    return;
+                }
+                if let Err(err) = self.ensure_proxy_started().await {
+                    let _ = event_tx
+                        .send(UiEvent::ErrorOccurred {
+                            thread_id: None,
+                            message: err,
+                        })
+                        .await;
+                    return;
+                }
+                let proxy_url = self.proxy_server.as_ref().map(|p| p.base_url.clone());
+                let wt_dir = self
+                    .active_project_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let home = std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .ok();
+                let policy =
+                    policy_for_pilot_cli(cli_id, &wt_dir, &pane_id, proxy_url, home.as_deref());
+                match PtySession::spawn(
+                    pane_id.clone(),
+                    &policy,
+                    bin_name,
+                    &[],
+                    96,
+                    24,
+                    Some(event_tx.clone()),
+                ) {
+                    Ok(pty) => {
+                        let snapshot = pty.snapshot();
+                        self.active_ptys.insert(pane_id, pty);
+                        let _ = event_tx
+                            .send(UiEvent::TerminalSnapshotUpdated { snapshot })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = event_tx
+                            .send(UiEvent::ErrorOccurred {
+                                thread_id: None,
+                                message: err,
+                            })
+                            .await;
+                    }
+                }
+            }
+            "chat.undo" | "chat.redo" => {
+                let is_undo = cmd.id.0 == "chat.undo";
+                let thread_id = cmd
+                    .args
+                    .get("thread_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("default")
+                    .to_string();
+                self.handle_undo_redo(&thread_id, is_undo, event_tx).await;
+            }
+            "diffs.toggle" => {
+                let agent_id = cmd
+                    .args
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main")
+                    .to_string();
+                if let Some(proj) = self.active_project_dir.clone() {
+                    if let Ok(shadow) = ShadowGitRepo::init_external(&proj, &self.paths)
+                        && let Ok(entries) = shadow.numstat_against_head()
+                    {
+                        let _ = event_tx
+                            .send(UiEvent::DiffSummaryUpdated { agent_id, entries })
+                            .await;
+                    }
+                } else {
+                    let _ = event_tx
+                        .send(UiEvent::DiffSummaryUpdated {
+                            agent_id,
+                            entries: Vec::new(),
+                        })
+                        .await;
+                }
+            }
+            "diffs.load_hunks" => {
+                let agent_id = cmd
+                    .args
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main")
+                    .to_string();
+                let file_path = cmd
+                    .args
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(proj) = self.active_project_dir.clone()
+                    && !file_path.is_empty()
+                {
+                    let git_dir = if proj.join(".git").exists() {
+                        proj.join(".git")
+                    } else if let Ok(shadow) = ShadowGitRepo::init_external(&proj, &self.paths) {
+                        shadow.git_dir
+                    } else {
+                        return;
+                    };
+                    if let Ok(hunks) = compute_hunks_with_gix(&git_dir, &proj, &file_path) {
+                        let _ = event_tx
+                            .send(UiEvent::DiffHunksLoaded {
+                                agent_id,
+                                file_path,
+                                hunks,
+                            })
+                            .await;
+                    }
+                }
+            }
+            "diffs.revert_agent" => {
+                let agent_id = cmd
+                    .args
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("main")
+                    .to_string();
+                let paths: Vec<String> = cmd
+                    .args
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(proj) = self.active_project_dir.clone()
+                    && !paths.is_empty()
+                    && let Ok(shadow) = ShadowGitRepo::init_external(&proj, &self.paths)
+                    && let Some(base_oid) = cmd.args.get("base_oid").and_then(|v| v.as_str())
+                    && revert_agent_paths(&shadow.git_dir, &proj, base_oid, &paths).is_ok()
+                {
+                    let entries = shadow.numstat_against_head().unwrap_or_default();
+                    let _ = event_tx
+                        .send(UiEvent::DiffSummaryUpdated {
+                            agent_id: agent_id.clone(),
+                            entries,
+                        })
+                        .await;
+                    let _ = event_tx
+                        .send(UiEvent::Notice {
+                            message: format!("Cambios del agente `{agent_id}` revertidos."),
+                        })
+                        .await;
+                }
+            }
+            "turbo.check_action" => {
+                let preview = cmd
+                    .args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let target = cmd.args.get("target_path").and_then(|v| v.as_str());
+                let wt = self
+                    .active_project_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let policy = SandboxPolicy::for_worktree(wt, "turbo");
+                if let Err(err) = (TurboGuardrails).validate_action(preview, target, &policy) {
+                    let _ = event_tx
+                        .send(UiEvent::ErrorOccurred {
+                            thread_id: None,
+                            message: err,
+                        })
+                        .await;
+                }
+            }
             "agent.emergency_stop" => {
                 let _ = self.cancel_tx.send(true);
                 let cancelled_approvals = self.approvals.cancel_all();
-                self.log("WARN", "Emergency stop triggered by user");
+
+                let pty_ids: Vec<String> = self.active_ptys.keys().cloned().collect();
+                for pid in pty_ids {
+                    if let Some(pty) = self.active_ptys.remove(&pid) {
+                        pty.kill();
+                        let _ = event_tx
+                            .send(UiEvent::TerminalExited {
+                                pane_id: pid,
+                                exit_code: -1,
+                            })
+                            .await;
+                    }
+                }
+                if let Some(mut proxy) = self.proxy_server.take() {
+                    proxy.shutdown();
+                }
+                let released_ports = self.mediator.emergency_release_all();
+                {
+                    let db_guard = self.db.lock().expect("db lock poisoned");
+                    let _ = db_guard.checkpoint_wal();
+                }
+
+                self.log(
+                    "WARN",
+                    &format!(
+                        "Emergency stop triggered by user (cancelled_approvals={cancelled_approvals}, released_ports={released_ports})"
+                    ),
+                );
+                let stack = self.undo_stacks.get("default");
+                let _ = event_tx
+                    .send(UiEvent::UndoRedoStatus {
+                        can_undo: stack.is_some_and(UndoRedoStack::can_undo),
+                        can_redo: stack.is_some_and(UndoRedoStack::can_redo),
+                        last_checkpoint_id: stack
+                            .and_then(UndoRedoStack::latest_checkpoint_id)
+                            .map(str::to_string),
+                    })
+                    .await;
                 let _ = event_tx
                     .send(UiEvent::EmergencyStopped {
                         cancelled_approvals,
@@ -609,7 +1068,8 @@ impl RuntimeEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let now_ms = cmd.args.get("now_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-                let _ = save_draft(&self.db, thread_id, content, now_ms);
+                let db_guard = self.db.lock().expect("db lock poisoned");
+                let _ = save_draft(&db_guard, thread_id, content, now_ms);
             }
             "models.refresh" => {
                 if let Some(url) = cmd
@@ -797,9 +1257,14 @@ impl RuntimeEngine {
                             if let Some(pid) = provider_id
                                 && ALL_TIER1_PROVIDERS.contains(&pid.as_str())
                             {
-                                let _ = clear_provider_cache(&self.db, &pid);
-                                let _ = clear_paid_overrides_for_provider(&self.db, &pid, None);
-                                let _ = clear_key_verifications_for_provider(&self.db, &pid, None);
+                                {
+                                    let db_guard = self.db.lock().expect("db lock poisoned");
+                                    let _ = clear_provider_cache(&db_guard, &pid);
+                                    let _ =
+                                        clear_paid_overrides_for_provider(&db_guard, &pid, None);
+                                    let _ =
+                                        clear_key_verifications_for_provider(&db_guard, &pid, None);
+                                }
                                 self.refresh_provider_and_emit(&pid, true, event_tx).await;
                                 self.verify_provider_free_models(&pid, true, event_tx).await;
                             }
@@ -939,8 +1404,9 @@ impl RuntimeEngine {
                 }
 
                 for rec in paid_records {
+                    let db_guard = self.db.lock().expect("db lock poisoned");
                     let _ = mark_model_paid_only(
-                        &self.db,
+                        &db_guard,
                         &rec.provider_id,
                         &rec.model_id,
                         &rec.key_fingerprint,
@@ -954,8 +1420,9 @@ impl RuntimeEngine {
                         short_tag: rec.short_tag,
                         reason: rec.reason,
                     };
+                    let db_guard = self.db.lock().expect("db lock poisoned");
                     let _ = save_model_probe_outcome(
-                        &self.db,
+                        &db_guard,
                         &rec.provider_id,
                         &rec.model_id,
                         &rec.key_fingerprint,
@@ -966,6 +1433,21 @@ impl RuntimeEngine {
 
                 // Re-sync snapshots from SQLite in case execution marked any model PaidOnly or Degraded.
                 self.sync_paid_overrides_from_db(event_tx).await;
+
+                if result.is_ok()
+                    && self.execution_mode == ExecutionMode::Turbo
+                    && let Some(proj) = self.active_project_dir.clone()
+                {
+                    let _ = self
+                        .create_shadow_checkpoint_for(
+                            &thread_id,
+                            "turbo",
+                            &proj,
+                            "turbo-turn",
+                            event_tx,
+                        )
+                        .await;
+                }
 
                 match result {
                     Ok(outcome) => {
@@ -1101,8 +1583,13 @@ impl RuntimeEngine {
                 .ok()
                 .flatten();
             let fp = key_fingerprint(api_key.as_deref());
-            let overrides = load_paid_overrides_map(&self.db, provider_id, &fp).unwrap_or_default();
-            let verifs = load_key_verifications_map(&self.db, provider_id, &fp).unwrap_or_default();
+            let (overrides, verifs) = {
+                let db_guard = self.db.lock().expect("db lock poisoned");
+                (
+                    load_paid_overrides_map(&db_guard, provider_id, &fp).unwrap_or_default(),
+                    load_key_verifications_map(&db_guard, provider_id, &fp).unwrap_or_default(),
+                )
+            };
             if overrides.is_empty() && verifs.is_empty() {
                 continue;
             }
@@ -1149,6 +1636,167 @@ impl RuntimeEngine {
             let _ = event_tx
                 .send(UiEvent::ComboHealthWarnings { warnings })
                 .await;
+        }
+    }
+
+    async fn ensure_proxy_started(&mut self) -> Result<(), String> {
+        if self.proxy_server.is_some() {
+            return Ok(());
+        }
+        let combo = self
+            .catalog
+            .default_combos
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let cancel_rx = self.cancel_tx.subscribe();
+        let server = LocalProxyServer::start(
+            Arc::clone(&self.transport),
+            Arc::clone(&self.secrets),
+            Arc::new(std::sync::RwLock::new(combo)),
+            self.redactor.clone(),
+            cancel_rx,
+        )
+        .await?;
+        self.proxy_server = Some(server);
+        Ok(())
+    }
+
+    async fn create_shadow_checkpoint_for(
+        &mut self,
+        thread_id: &str,
+        agent_id: &str,
+        project_dir: &std::path::Path,
+        label: &str,
+        event_tx: &mpsc::Sender<UiEvent>,
+    ) -> Result<String, String> {
+        let shadow =
+            ShadowGitRepo::init_external(project_dir, &self.paths).map_err(|e| e.to_string())?;
+        let oid = shadow.create_checkpoint(label).map_err(|e| e.to_string())?;
+        let cir_json = {
+            let session = ensure_session_in(&mut self.sessions, &self.db, thread_id);
+            serde_json::to_string(session).map_err(|e| e.to_string())?
+        };
+        let now_ms = unix_now_ms_i64();
+        let cp_id = format!("cp-{thread_id}-{now_ms}");
+        {
+            let db_guard = self.db.lock().expect("db lock poisoned");
+            let _ = save_checkpoint(
+                &db_guard,
+                &CheckpointRecord {
+                    id: cp_id.clone(),
+                    project_hash: shadow.project_hash.clone(),
+                    agent_id: agent_id.to_string(),
+                    thread_id: thread_id.to_string(),
+                    commit_oid: oid.clone(),
+                    cir_json: cir_json.clone(),
+                    label: label.to_string(),
+                    created_at_ms: now_ms,
+                },
+            );
+        }
+        let stack = self.undo_stacks.entry(thread_id.to_string()).or_default();
+        stack.push(UndoRedoEntry {
+            checkpoint_id: cp_id.clone(),
+            commit_oid: oid,
+            cir_snapshot_json: cir_json,
+            label: label.to_string(),
+        });
+        let _ = event_tx
+            .send(UiEvent::CheckpointCreated {
+                checkpoint_id: cp_id.clone(),
+                agent_id: agent_id.to_string(),
+                label: label.to_string(),
+            })
+            .await;
+        let _ = event_tx
+            .send(UiEvent::UndoRedoStatus {
+                can_undo: stack.can_undo(),
+                can_redo: stack.can_redo(),
+                last_checkpoint_id: stack.latest_checkpoint_id().map(str::to_string),
+            })
+            .await;
+        Ok(cp_id)
+    }
+
+    async fn handle_undo_redo(
+        &mut self,
+        thread_id: &str,
+        is_undo: bool,
+        event_tx: &mpsc::Sender<UiEvent>,
+    ) {
+        let Some(proj) = self.active_project_dir.clone() else {
+            let _ = event_tx
+                .send(UiEvent::Notice {
+                    message: String::from("Sin proyecto activo para ejecutar /undo o /redo."),
+                })
+                .await;
+            return;
+        };
+
+        let entry_opt = {
+            let stack = self.undo_stacks.entry(thread_id.to_string()).or_default();
+            if is_undo { stack.undo() } else { stack.redo() }
+        };
+
+        let Some(entry) = entry_opt else {
+            let msg = if is_undo {
+                "No hay checkpoints previos para deshacer (/undo)."
+            } else {
+                "No hay checkpoints para rehacer (/redo)."
+            };
+            let _ = event_tx
+                .send(UiEvent::Notice {
+                    message: String::from(msg),
+                })
+                .await;
+            return;
+        };
+
+        match ShadowGitRepo::init_external(&proj, &self.paths) {
+            Ok(shadow) => {
+                if let Err(err) = shadow.restore_checkpoint(&entry.commit_oid) {
+                    let _ = event_tx
+                        .send(UiEvent::ErrorOccurred {
+                            thread_id: Some(thread_id.to_string()),
+                            message: err.to_string(),
+                        })
+                        .await;
+                    return;
+                }
+                if let Ok(restored_cir) =
+                    serde_json::from_str::<CirSession>(&entry.cir_snapshot_json)
+                {
+                    self.sessions.insert(thread_id.to_string(), restored_cir);
+                }
+                let stack = self.undo_stacks.get(thread_id);
+                let _ = event_tx
+                    .send(UiEvent::UndoRedoStatus {
+                        can_undo: stack.is_some_and(UndoRedoStack::can_undo),
+                        can_redo: stack.is_some_and(UndoRedoStack::can_redo),
+                        last_checkpoint_id: stack
+                            .and_then(UndoRedoStack::latest_checkpoint_id)
+                            .map(str::to_string),
+                    })
+                    .await;
+                let action = if is_undo { "/undo" } else { "/redo" };
+                let _ = event_tx
+                    .send(UiEvent::Notice {
+                        message: format!(
+                            "{action} aplicado atómicamente (CIR + Shadow Git `{}`)",
+                            entry.checkpoint_id
+                        ),
+                    })
+                    .await;
+            }
+            Err(err) => {
+                let _ = event_tx
+                    .send(UiEvent::ErrorOccurred {
+                        thread_id: Some(thread_id.to_string()),
+                        message: err.to_string(),
+                    })
+                    .await;
+            }
         }
     }
 }
@@ -1215,11 +1863,13 @@ fn apply_snapshot_paid_overrides_to_router(
 
 fn ensure_session_in<'a>(
     sessions: &'a mut HashMap<String, CirSession>,
-    db: &StorageDb,
+    db: &StdMutex<StorageDb>,
     thread_id: &str,
 ) -> &'a mut CirSession {
     sessions.entry(thread_id.to_string()).or_insert_with(|| {
-        let _ = db.upsert_thread(thread_id, "default", thread_id, "build", 0);
+        if let Ok(guard) = db.lock() {
+            let _ = guard.upsert_thread(thread_id, "default", thread_id, "build", 0);
+        }
         CirSession::new(
             format!("sess-{thread_id}"),
             SessionProfile {
