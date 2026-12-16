@@ -34,9 +34,9 @@
 
 | Categoría | Crate / Componente | Versión exacta | Features / Target y Justificación |
 | :--- | :--- | :--- | :--- |
-| **Interfaz GPU** | `iced` | **`0.14.0`** | `features = ["canvas", "wgpu", "tiny-skia"]`; GUI 100% Rust (`wgpu` + fallback `tiny-skia`), `pane_grid` nativo, GenUI en `iced::widget::canvas` (sin `svg`/`resvg`), temas dinámicos e IME. |
+| **Interfaz GPU** | `iced` | **`0.14.0`** | `features = ["canvas", "wgpu", "tiny-skia", "tokio"]`; GUI 100% Rust (`wgpu` + fallback `tiny-skia`), `pane_grid` nativo, GenUI en `iced::widget::canvas` (sin `svg`/`resvg`), temas dinámicos, runtime Tokio único e IME. |
 | **Runtime Async** | `tokio` | **`1.54.2`** | Concurrencia multi-agente, canales `mpsc` en memoria, timers TTFT/idle y subprocesos. |
-| **Cliente HTTP/SSE** | `reqwest` | **`0.13.5`** | `features = ["stream", "rustls-tls"]` (sin OpenSSL) + parser SSE puro en `arccode-runtime`. |
+| **Cliente HTTP/SSE** | `reqwest` | **`0.13.5`** | `features = ["stream", "rustls"]` *(sin OpenSSL; en `reqwest 0.13.5` la antigua feature `rustls-tls` se denomina `rustls`)* + parser SSE puro en `arccode-runtime`. |
 | **Proxy HTTP Local** | `axum` | **`0.8.9`** | Proxy multi-protocolo en `127.0.0.1`; comparte pila Tokio/Hyper con `rmcp`. |
 | **Serialización** | `serde` | **`1.0.230`** | Derivación de modelos de dominio, CIR y configuraciones. |
 | **JSON Versionado** | `serde_json` | **`1.0.157`** | Única sintaxis de serialización (`schema_version`), sin crates extra de TOML/YAML. |

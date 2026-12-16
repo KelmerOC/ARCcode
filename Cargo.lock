@@ -105,7 +105,7 @@ checksum = "fb5dfbc6d8d2675589ccbe4d0fd61df2419075625f8c1a62325e718e2b0049f9"
 
 [[package]]
 name = "arccode-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "arccode-runtime"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "arccode-core",
  "arccode-storage",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "arccode-storage"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "arccode-core",
  "directories",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "arccode-ui"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "arccode-core",
  "iced",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "arccode-voice"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "arccode-core",
  "cpal",
@@ -1367,6 +1367,7 @@ dependencies = [
  "iced_core",
  "log",
  "rustc-hash 2.1.5",
+ "tokio",
  "wasm-bindgen-futures",
  "wasmtimer",
 ]
@@ -1811,6 +1812,17 @@ dependencies = [
  "log",
  "objc",
  "paste",
+]
+
+[[package]]
+name = "mio"
+version = "1.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
+dependencies = [
+ "libc",
+ "wasi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3018,6 +3030,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "softbuffer"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3252,8 +3274,14 @@ version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
+ "bytes",
+ "libc",
+ "mio",
  "pin-project-lite",
+ "signal-hook-registry",
+ "socket2",
  "tokio-macros",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3408,6 +3436,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "wasi"
+version = "0.11.1+wasi-snapshot-preview1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
