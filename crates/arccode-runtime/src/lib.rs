@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod discovery;
 pub mod engine;
 pub mod executor;
+pub mod mediator;
 pub mod platform;
 pub mod providers;
 pub mod proxy_axum;
@@ -1896,5 +1897,210 @@ mod tests {
         assert_eq!(seen[2], "sticky-p3");
 
         proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mediator_parallel_worktrees_ports_lockfiles_and_external_edit_detection() {
+        use std::sync::Mutex as StdMutex;
+
+        use arccode_storage::db::StorageDb;
+
+        use crate::mediator::ResourceMediator;
+        use crate::mediator::lockfiles::LockfileKind;
+        use crate::mediator::watcher::ExternalEditWatcher;
+
+        let root = TempDirGuard::new("mediator_dod");
+        let app_root = root.path.join("app_data");
+        let proj_dir = root.path.join("repo");
+        fs::create_dir_all(&app_root).expect("mkdir app");
+        fs::create_dir_all(&proj_dir).expect("mkdir repo");
+
+        let run_git = |args: &[&str]| {
+            let mut cmd = arccode_storage::shadow_git::new_git_command();
+            cmd.current_dir(&proj_dir).args(args);
+            let out = cmd.output().expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "ARCcode"]);
+        run_git(&["config", "user.email", "arccode@local"]);
+        fs::write(proj_dir.join("README.md"), "base\n").expect("write base");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let paths = AppPaths::from_root(&app_root);
+        let db = Arc::new(StdMutex::new(StorageDb::open_in_memory().expect("db")));
+        let mediator = ResourceMediator::new(paths.clone(), Arc::clone(&db), 4);
+
+        // 1. 3 parallel agents editing different files in external worktrees + unique port leases
+        let mut handles = Vec::new();
+        for idx in 1..=3 {
+            let med = mediator.clone();
+            let repo = proj_dir.clone();
+            let paths_ref = paths.clone();
+            handles.push(tokio::spawn(async move {
+                let agent_id = format!("agent-{idx}");
+                let _slot = med.acquire_command_slot().await.expect("slot");
+                let port = med
+                    .ports
+                    .acquire_ephemeral_port(&agent_id, 1000 + idx)
+                    .expect("lease port");
+                let ws = med
+                    .worktrees
+                    .prepare_agent_workspace(&repo, &agent_id)
+                    .await
+                    .expect("prepare ws");
+                assert!(ws.work_dir.starts_with(paths_ref.worktrees_dir()));
+
+                let fname = format!("file_{idx}.txt");
+                fs::write(ws.work_dir.join(&fname), format!("content {idx}\n")).expect("write");
+
+                let oid = med
+                    .worktrees
+                    .commit_and_integrate_serialized(
+                        &repo,
+                        &ws,
+                        &format!("feat: {agent_id}"),
+                        std::slice::from_ref(&fname),
+                    )
+                    .await
+                    .expect("integrate without index.lock");
+                assert!(!oid.is_empty());
+
+                med.worktrees
+                    .cleanup_worktree(&repo, &ws)
+                    .await
+                    .expect("cleanup wt");
+                med.ports.release_owner(&agent_id).expect("release port");
+                port
+            }));
+        }
+
+        let mut leased_ports = std::collections::BTreeSet::new();
+        for h in handles {
+            let port = h.await.expect("join agent");
+            assert!(leased_ports.insert(port), "duplicate port leased!");
+        }
+        assert_eq!(leased_ports.len(), 3);
+        assert!(mediator.ports.list_active().expect("list").is_empty());
+        assert!(proj_dir.join("file_1.txt").exists());
+        assert!(proj_dir.join("file_2.txt").exists());
+        assert!(proj_dir.join("file_3.txt").exists());
+
+        // 2. Explicit parallel lockfile mutex test on Cargo.lock and package-lock.json
+        let active_in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let mut lock_tasks = Vec::new();
+        for _ in 0..4 {
+            let lockfiles = mediator.lockfiles.clone();
+            let active = Arc::clone(&active_in_flight);
+            let max_c = Arc::clone(&max_concurrent);
+            let scope = proj_dir.to_string_lossy().to_string();
+            lock_tasks.push(tokio::spawn(async move {
+                let _g1 = lockfiles
+                    .acquire_kind(&scope, LockfileKind::CargoLock)
+                    .await;
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for t in lock_tasks {
+            t.await.expect("lockfile task");
+        }
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "Cargo.lock mutex must strictly serialize concurrent builds"
+        );
+
+        let pkg_active = Arc::new(AtomicUsize::new(0));
+        let pkg_max = Arc::new(AtomicUsize::new(0));
+        let mut pkg_tasks = Vec::new();
+        for _ in 0..3 {
+            let lockfiles = mediator.lockfiles.clone();
+            let active = Arc::clone(&pkg_active);
+            let max_c = Arc::clone(&pkg_max);
+            let pkg_path = proj_dir.join("package-lock.json");
+            pkg_tasks.push(tokio::spawn(async move {
+                let _g = lockfiles.acquire_path(&pkg_path).await;
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for t in pkg_tasks {
+            t.await.expect("pkg lockfile task");
+        }
+        assert_eq!(pkg_max.load(Ordering::SeqCst), 1);
+
+        // 3. Real notify 9.0.0 external user edit detected in < 1.5s, pausing agent & blocking GIT_Q
+        let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
+        let watcher = ExternalEditWatcher::start(&proj_dir, 150, notice_tx).expect("start watcher");
+
+        // Self-write recorded by agent must be suppressed
+        let agent_owned = proj_dir.join("agent_self.txt");
+        fs::write(&agent_owned, "written by agent\n").expect("write agent_self");
+        watcher.record_agent_write(&agent_owned);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(ev) = notice_rx.try_recv() {
+            assert_ne!(
+                ev.path.file_name().and_then(|n| n.to_str()),
+                Some("agent_self.txt"),
+                "agent self-write should be suppressed by FNV-1a signature"
+            );
+        }
+
+        // External user edit must arrive within < 1.5 s
+        let user_edited = proj_dir.join("file_1.txt");
+        fs::write(&user_edited, "user manual override\n").expect("external user write");
+
+        let detected = tokio::time::timeout(Duration::from_millis(1400), async {
+            loop {
+                if let Some(ev) = notice_rx.recv().await
+                    && ev.path.file_name().and_then(|n| n.to_str()) == Some("file_1.txt")
+                {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("external edit must be detected in < 1.5 s");
+
+        mediator.pause_on_external_edit(Some("agent-1"), &detected.path);
+        assert!(mediator.is_agent_paused("agent-1"));
+        assert!(mediator.worktrees.is_path_blocked(&user_edited));
+
+        // GIT_Q must refuse automated commit on the externally edited file
+        let ws1 = mediator
+            .worktrees
+            .prepare_agent_workspace(&proj_dir, "agent-check")
+            .await
+            .expect("ws check");
+        let blocked_res = mediator
+            .worktrees
+            .commit_and_integrate_serialized(
+                &proj_dir,
+                &ws1,
+                "should fail",
+                &[String::from("file_1.txt")],
+            )
+            .await;
+        assert!(
+            blocked_res.is_err(),
+            "GIT_Q must block externally edited path"
+        );
+        mediator
+            .worktrees
+            .cleanup_worktree(&proj_dir, &ws1)
+            .await
+            .expect("cleanup");
     }
 }
