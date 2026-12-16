@@ -269,6 +269,55 @@ impl CommandRegistry {
                 vec![FocusZone::EmbeddedTerminal],
                 false,
             ),
+            spec(
+                "terminal.toggle",
+                "cmd.terminal.toggle",
+                CommandCategory::Navigation,
+                vec![FocusZone::Global, FocusZone::EmbeddedTerminal],
+                false,
+            ),
+            spec(
+                "diffs.toggle",
+                "cmd.diffs.toggle",
+                CommandCategory::Navigation,
+                vec![FocusZone::Global],
+                false,
+            ),
+            spec(
+                "diffs.revert_agent",
+                "cmd.diffs.revert_agent",
+                CommandCategory::Safety,
+                vec![FocusZone::Global],
+                true,
+            ),
+            spec(
+                "chat.undo",
+                "cmd.chat.undo",
+                CommandCategory::Chat,
+                vec![FocusZone::ChatInput, FocusZone::Global],
+                false,
+            ),
+            spec(
+                "chat.redo",
+                "cmd.chat.redo",
+                CommandCategory::Chat,
+                vec![FocusZone::ChatInput, FocusZone::Global],
+                false,
+            ),
+            spec(
+                "mode.toggle_turbo",
+                "cmd.mode.toggle_turbo",
+                CommandCategory::Safety,
+                vec![FocusZone::Global],
+                false,
+            ),
+            spec(
+                "cli.launch_pilot",
+                "cmd.cli.launch_pilot",
+                CommandCategory::Navigation,
+                vec![FocusZone::Global],
+                false,
+            ),
         ];
 
         Self { specs }

@@ -5,6 +5,7 @@
 //! `arccode-core` contains zero UI, network, filesystem, or OS-specific
 //! dependencies. All crates depend inward on these contracts.
 
+pub mod agent_detect;
 pub mod cir;
 pub mod commands;
 pub mod context_trim;
@@ -12,15 +13,18 @@ pub mod guard;
 pub mod keymap;
 pub mod model_discovery;
 pub mod router;
+pub mod sandbox;
 pub mod schema;
 pub mod traits;
 pub mod ui_utils;
 
 use serde::{Deserialize, Serialize};
 
-use crate::commands::WorkMode;
+use crate::agent_detect::{AgentState, DetectionExplain};
+use crate::commands::{ExecutionMode, WorkMode};
 use crate::guard::ContextMeter;
 use crate::model_discovery::{ComboSubstitutionWarning, ProviderCatalogSnapshot};
+use crate::sandbox::{CliAdapterInfo, DiffHunk, DiffNumstatEntry, TerminalSnapshot};
 
 /// Official application display name.
 pub const APP_NAME: &str = "ARCcode";
@@ -138,6 +142,49 @@ pub enum UiEvent {
     },
     /// Providers that currently have credentials configured (or local availability like Ollama).
     ProviderStatusUpdated { configured_providers: Vec<String> },
+    /// Execution safety mode (`Safe` vs `Turbo`) updated.
+    ExecutionModeChanged { mode: ExecutionMode },
+    /// Embedded PTY VT100 grid snapshot updated.
+    TerminalSnapshotUpdated { snapshot: TerminalSnapshot },
+    /// Embedded PTY child process exited cleanly or via emergency stop.
+    TerminalExited { pane_id: String, exit_code: i32 },
+    /// Level-1 lightweight diff summary (`numstat`) updated for an agent.
+    DiffSummaryUpdated {
+        agent_id: String,
+        entries: Vec<DiffNumstatEntry>,
+    },
+    /// Level-2 hunk-by-hunk diff loaded lazily for one file.
+    DiffHunksLoaded {
+        agent_id: String,
+        file_path: String,
+        hunks: Vec<DiffHunk>,
+    },
+    /// External file edit detected by `notify` watcher; agent paused and `GIT_Q` locked.
+    ExternalEditDetected {
+        path: String,
+        paused_agent_id: Option<String>,
+    },
+    /// Status and honesty matrix for discovered external CLI adapters.
+    CliAdaptersStatus { adapters: Vec<CliAdapterInfo> },
+    /// Synchronized `/undo` + `/redo` timeline status.
+    UndoRedoStatus {
+        can_undo: bool,
+        can_redo: bool,
+        last_checkpoint_id: Option<String>,
+    },
+    /// Shadow/worktree checkpoint created.
+    CheckpointCreated {
+        checkpoint_id: String,
+        agent_id: String,
+        label: String,
+    },
+    /// External CLI agent state updated with `agent explain` evidence.
+    AgentStateChanged {
+        agent_id: String,
+        cli_id: String,
+        state: AgentState,
+        explain: Option<DetectionExplain>,
+    },
     /// Recoverable error surfaced to the UI.
     ErrorOccurred {
         thread_id: Option<String>,

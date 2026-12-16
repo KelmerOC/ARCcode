@@ -1080,6 +1080,16 @@ impl ArcCodeApp {
                     self.notice_banner = Some(message);
                 }
             }
+            UiEvent::ExecutionModeChanged { .. }
+            | UiEvent::TerminalSnapshotUpdated { .. }
+            | UiEvent::TerminalExited { .. }
+            | UiEvent::DiffSummaryUpdated { .. }
+            | UiEvent::DiffHunksLoaded { .. }
+            | UiEvent::ExternalEditDetected { .. }
+            | UiEvent::CliAdaptersStatus { .. }
+            | UiEvent::UndoRedoStatus { .. }
+            | UiEvent::CheckpointCreated { .. }
+            | UiEvent::AgentStateChanged { .. } => {}
         }
     }
 
