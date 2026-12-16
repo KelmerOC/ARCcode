@@ -3,16 +3,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arccode_core::cir::{CirSession, ContentBlock, Role, SessionProfile};
 use arccode_core::commands::WorkMode;
 use arccode_core::guard::{ModelCapabilities, TurnRequirements};
 use arccode_core::model_discovery::{
-    ALL_TIER1_PROVIDERS, ComboSubstitutionWarning, DEFAULT_OLLAMA_BASE_URL, ModelPricingTier,
-    PROVIDER_AI_STUDIO, PROVIDER_CEREBRAS, PROVIDER_OLLAMA, PROVIDER_OPENROUTER,
-    ProviderCatalogSnapshot, apply_combo_substitutions, check_combo_health, key_fingerprint,
-    missing_key_message, ollama_not_detected_message,
+    ALL_TIER1_PROVIDERS, ComboSubstitutionWarning, DEFAULT_OLLAMA_BASE_URL, ModelModality,
+    ModelPricingTier, ModelProbeStatus, PROVIDER_AI_STUDIO, PROVIDER_CEREBRAS, PROVIDER_OLLAMA,
+    PROVIDER_OPENROUTER, ProviderCatalogSnapshot, apply_combo_substitutions, check_combo_health,
+    key_fingerprint, missing_key_message, ollama_not_detected_message,
 };
 use arccode_core::router::{CandidateKey, ComboConfig, ComboRouter};
 use arccode_core::{CommandInvocation, UiEvent};
@@ -20,8 +20,9 @@ use arccode_storage::AppPaths;
 use arccode_storage::db::StorageDb;
 use arccode_storage::drafts::save_draft;
 use arccode_storage::model_cache::{
-    DEFAULT_CACHE_TTL_MS, clear_paid_overrides_for_provider, clear_provider_cache,
-    load_paid_overrides_map, mark_model_paid_only,
+    DEFAULT_CACHE_TTL_MS, clear_key_verifications_for_provider, clear_paid_overrides_for_provider,
+    clear_provider_cache, load_key_verifications_map, load_paid_overrides_map,
+    load_provider_catalog, mark_model_paid_only, save_model_verification,
 };
 use arccode_storage::secrets::{OsKeyringStore, SecretStore};
 use tokio::sync::{mpsc, watch};
@@ -55,6 +56,7 @@ pub struct RuntimeEngine {
     provider_snapshots: HashMap<String, ProviderCatalogSnapshot>,
     ollama_base_url: String,
     cache_ttl_ms: i64,
+    probe_delay_ms: u64,
     approvals: ApprovalCoordinator,
     cancel_tx: watch::Sender<bool>,
 }
@@ -146,6 +148,7 @@ impl RuntimeEngine {
             provider_snapshots,
             ollama_base_url: String::from(DEFAULT_OLLAMA_BASE_URL),
             cache_ttl_ms,
+            probe_delay_ms: 350,
             approvals: ApprovalCoordinator::new(),
             cancel_tx,
         }
@@ -165,6 +168,10 @@ impl RuntimeEngine {
 
     pub fn set_cache_ttl_ms(&mut self, ttl_ms: i64) {
         self.cache_ttl_ms = ttl_ms.max(0);
+    }
+
+    pub fn set_probe_delay_ms(&mut self, delay_ms: u64) {
+        self.probe_delay_ms = delay_ms;
     }
 
     /// Emits initial cached/offline provider snapshots, key status, and combo health warnings to UI.
@@ -278,6 +285,211 @@ impl RuntimeEngine {
             .await;
     }
 
+    /// Runs a spaced lightweight probe (`maxOutputTokens: 1`) on filtered Chat/Code models for
+    /// `ai_studio`, storing `VerifiedFree` vs `PaidOnly` per key fingerprint in SQLite.
+    async fn verify_provider_free_models(
+        &mut self,
+        provider_id: &str,
+        force_reprobe: bool,
+        event_tx: &mpsc::Sender<UiEvent>,
+    ) {
+        if provider_id != PROVIDER_AI_STUDIO {
+            let _ = event_tx
+                .send(UiEvent::FreeVerificationStatus {
+                    provider_id: provider_id.to_string(),
+                    in_progress: false,
+                    checked: 0,
+                    total: 0,
+                    verified_free: 0,
+                    marked_paid: 0,
+                })
+                .await;
+            return;
+        }
+
+        let api_key = self
+            .secrets
+            .get_secret(&format!("provider.{provider_id}"))
+            .ok()
+            .flatten()
+            .filter(|k| !k.trim().is_empty());
+        let Some(api_key) = api_key else {
+            let _ = event_tx
+                .send(UiEvent::FreeVerificationStatus {
+                    provider_id: provider_id.to_string(),
+                    in_progress: false,
+                    checked: 0,
+                    total: 0,
+                    verified_free: 0,
+                    marked_paid: 0,
+                })
+                .await;
+            return;
+        };
+
+        let fp = key_fingerprint(Some(&api_key));
+        if force_reprobe {
+            let _ = clear_key_verifications_for_provider(&self.db, provider_id, Some(&fp));
+            let _ = clear_paid_overrides_for_provider(&self.db, provider_id, Some(&fp));
+            self.router.clear_provider_paid_overrides(provider_id);
+        }
+
+        let existing_verifs = if force_reprobe {
+            HashMap::new()
+        } else {
+            load_key_verifications_map(&self.db, provider_id, &fp).unwrap_or_default()
+        };
+
+        let targets: Vec<String> = self
+            .provider_snapshots
+            .get(provider_id)
+            .map(|snap| {
+                snap.models
+                    .iter()
+                    .filter(|m| m.modality == ModelModality::ChatCode && !m.is_legacy_or_snapshot)
+                    .filter(|m| force_reprobe || !existing_verifs.contains_key(&m.model_id))
+                    .take(16)
+                    .map(|m| m.model_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if targets.is_empty() {
+            let _ = event_tx
+                .send(UiEvent::FreeVerificationStatus {
+                    provider_id: provider_id.to_string(),
+                    in_progress: false,
+                    checked: 0,
+                    total: 0,
+                    verified_free: 0,
+                    marked_paid: 0,
+                })
+                .await;
+            return;
+        }
+
+        let total = targets.len();
+        let mut verified_free = 0usize;
+        let mut marked_paid = 0usize;
+
+        let _ = event_tx
+            .send(UiEvent::FreeVerificationStatus {
+                provider_id: provider_id.to_string(),
+                in_progress: true,
+                checked: 0,
+                total,
+                verified_free: 0,
+                marked_paid: 0,
+            })
+            .await;
+
+        for (idx, model_id) in targets.iter().enumerate() {
+            let probe = self
+                .fetcher
+                .probe_model_free_tier(provider_id, model_id, Some(&api_key))
+                .await;
+            let now_ms = unix_now_ms_i64();
+
+            match probe {
+                ModelProbeStatus::VerifiedFree => {
+                    let _ = save_model_verification(
+                        &self.db,
+                        provider_id,
+                        model_id,
+                        &fp,
+                        true,
+                        None,
+                        now_ms,
+                    );
+                    verified_free += 1;
+                }
+                ModelProbeStatus::PaidOnly { reason } => {
+                    let clean_reason = self.redactor.redact(&reason);
+                    let _ = save_model_verification(
+                        &self.db,
+                        provider_id,
+                        model_id,
+                        &fp,
+                        false,
+                        Some(&clean_reason),
+                        now_ms,
+                    );
+                    self.router.mark_model_paid_only(
+                        CandidateKey {
+                            provider_id: provider_id.to_string(),
+                            model_id: model_id.clone(),
+                            account_id: String::from("default"),
+                        },
+                        clean_reason,
+                    );
+                    marked_paid += 1;
+                }
+                ModelProbeStatus::Inconclusive { .. } => {}
+            }
+
+            let _ = event_tx
+                .send(UiEvent::FreeVerificationStatus {
+                    provider_id: provider_id.to_string(),
+                    in_progress: true,
+                    checked: idx + 1,
+                    total,
+                    verified_free,
+                    marked_paid,
+                })
+                .await;
+
+            if idx + 1 < total && self.probe_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.probe_delay_ms)).await;
+            }
+        }
+
+        if let Ok(Some(mut refreshed)) = load_provider_catalog(
+            &self.db,
+            provider_id,
+            &fp,
+            unix_now_ms_i64(),
+            self.cache_ttl_ms,
+        ) {
+            if let Some(prev) = self.provider_snapshots.get(provider_id) {
+                refreshed.source = prev.source;
+                refreshed.stale = prev.stale;
+            }
+            self.provider_snapshots
+                .insert(provider_id.to_string(), refreshed.clone());
+            let ordered = self.ordered_snapshots();
+            let configured = self.configured_providers_list();
+            sync_catalog_with_snapshots(&mut self.catalog, &ordered, &configured);
+            let _ = event_tx
+                .send(UiEvent::CatalogUpdated {
+                    snapshot: refreshed,
+                })
+                .await;
+            let warnings = self.collect_combo_warnings();
+            let _ = event_tx
+                .send(UiEvent::ComboHealthWarnings { warnings })
+                .await;
+        }
+
+        let _ = event_tx
+            .send(UiEvent::FreeVerificationStatus {
+                provider_id: provider_id.to_string(),
+                in_progress: false,
+                checked: total,
+                total,
+                verified_free,
+                marked_paid,
+            })
+            .await;
+
+        let _ = event_tx
+            .send(UiEvent::Notice {
+                message: format!(
+                    "Google AI Studio verificado: {verified_free} gratis, {marked_paid} solo pago ocultos."
+                ),
+            })
+            .await;
+    }
+
     fn log(&self, level: &str, msg: &str) {
         if let Some(logger) = &self.logger {
             let _ = logger.log_line(level, msg);
@@ -363,12 +575,41 @@ impl RuntimeEngine {
                         if can_query_without_key || has_key {
                             self.refresh_provider_and_emit(provider_id, force, event_tx)
                                 .await;
+                            if provider_id == PROVIDER_AI_STUDIO && has_key {
+                                self.verify_provider_free_models(
+                                    PROVIDER_AI_STUDIO,
+                                    false,
+                                    event_tx,
+                                )
+                                .await;
+                            }
                         }
                     }
                 } else if ALL_TIER1_PROVIDERS.contains(&target) {
                     self.refresh_provider_and_emit(target, force, event_tx)
                         .await;
+                    if target == PROVIDER_AI_STUDIO {
+                        self.verify_provider_free_models(PROVIDER_AI_STUDIO, false, event_tx)
+                            .await;
+                    }
                 }
+            }
+            "models.verify_free" => {
+                let target = cmd
+                    .args
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(PROVIDER_AI_STUDIO);
+                if self
+                    .provider_snapshots
+                    .get(target)
+                    .is_none_or(|s| s.models.is_empty())
+                {
+                    self.refresh_provider_and_emit(target, false, event_tx)
+                        .await;
+                }
+                self.verify_provider_free_models(target, true, event_tx)
+                    .await;
             }
             "models.refresh_stale" => {
                 for provider_id in ALL_TIER1_PROVIDERS {
@@ -390,6 +631,10 @@ impl RuntimeEngine {
                     if can_query_without_key || has_key {
                         self.refresh_provider_and_emit(provider_id, false, event_tx)
                             .await;
+                        if provider_id == PROVIDER_AI_STUDIO && has_key {
+                            self.verify_provider_free_models(PROVIDER_AI_STUDIO, false, event_tx)
+                                .await;
+                        }
                     }
                 }
             }
@@ -467,7 +712,11 @@ impl RuntimeEngine {
                             {
                                 let _ = clear_provider_cache(&self.db, &pid);
                                 let _ = clear_paid_overrides_for_provider(&self.db, &pid, None);
+                                let _ = clear_key_verifications_for_provider(&self.db, &pid, None);
                                 self.refresh_provider_and_emit(&pid, true, event_tx).await;
+                                if pid == PROVIDER_AI_STUDIO {
+                                    self.verify_provider_free_models(&pid, true, event_tx).await;
+                                }
                             }
                         }
                         Err(err) => {
@@ -560,6 +809,7 @@ impl RuntimeEngine {
                 };
                 let est_tokens = self.estimator.estimate_text(&prompt);
                 let session = ensure_session_in(&mut self.sessions, &self.db, &thread_id);
+                let prev_msg_len = session.messages.len();
                 session.push_message(
                     Role::User,
                     vec![ContentBlock::Text {
@@ -594,6 +844,12 @@ impl RuntimeEngine {
                     cancel_rx: &mut cancel_rx,
                 })
                 .await;
+
+                if result.is_err()
+                    && let Some(session) = self.sessions.get_mut(&thread_id)
+                {
+                    session.messages.truncate(prev_msg_len);
+                }
 
                 for rec in paid_records {
                     let _ = mark_model_paid_only(

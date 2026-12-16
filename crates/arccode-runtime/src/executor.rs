@@ -87,6 +87,7 @@ pub async fn execute_combo_turn(
     let mut tried: Vec<CandidateKey> = Vec::new();
     let mut failovers_used = 0usize;
     let mut last_candidate_label: Option<String> = None;
+    let mut last_failure_detail: Option<String> = None;
 
     loop {
         if *ctx.cancel_rx.borrow() {
@@ -107,11 +108,11 @@ pub async fn execute_combo_turn(
                 )));
             }
             Err(FailoverDecision::PauseAndReport { reason }) => {
-                return Err(ExecutorError::Failed(reason));
+                return Err(ExecutorError::Failed(last_failure_detail.unwrap_or(reason)));
             }
             Err(_) => {
-                return Err(ExecutorError::Failed(String::from(
-                    "No se pudo enrutar la petición con los modelos disponibles.",
+                return Err(ExecutorError::Failed(last_failure_detail.unwrap_or_else(
+                    || String::from("No se pudo enrutar la petición con los modelos disponibles."),
                 )));
             }
         };
@@ -230,6 +231,13 @@ pub async fn execute_combo_turn(
                             .await;
                     }
                 }
+                let detail = format_failure_for_user(
+                    &candidate.key.provider_id,
+                    &candidate.key.model_id,
+                    &failure,
+                    ctx.combo,
+                    ctx.redactor,
+                );
                 let decision = ctx.router.record_failure(
                     ctx.combo,
                     &candidate.key,
@@ -245,14 +253,20 @@ pub async fn execute_combo_turn(
                     | FailoverDecision::SkipModelAndRotate { .. }
                     | FailoverDecision::DisableAccountAndRotate { .. } => {
                         tried.push(candidate.key);
+                        let has_more_candidates =
+                            ctx.combo.candidates.iter().any(|c| !tried.contains(&c.key));
+                        if !has_more_candidates {
+                            return Err(ExecutorError::Failed(detail));
+                        }
+                        last_failure_detail = Some(detail);
                         last_candidate_label = Some(cand_label);
                     }
                     FailoverDecision::CompactAndRetry => {
                         apply_compaction_with_real_eviction(ctx.session, &compaction_policy);
                     }
-                    FailoverDecision::DisableAccountAndStop { reason, .. }
-                    | FailoverDecision::PauseAndReport { reason } => {
-                        return Err(ExecutorError::Failed(ctx.redactor.redact(&reason)));
+                    FailoverDecision::DisableAccountAndStop { .. }
+                    | FailoverDecision::PauseAndReport { .. } => {
+                        return Err(ExecutorError::Failed(detail));
                     }
                     FailoverDecision::FallbackToOllama => {
                         return Err(ExecutorError::Failed(String::from(
@@ -401,7 +415,10 @@ async fn run_single_attempt(
         .is_some_and(|b| !b.tool_calls.is_empty() || !b.reasoning.trim().is_empty());
     if final_text.trim().is_empty() && !has_tool_or_reasoning {
         return Err((
-            HttpFailureKind::TransientUpstream { status: 502 },
+            HttpFailureKind::EmbeddedErrorIn200 {
+                code: String::from("empty_response"),
+                message: String::from("El proveedor cerró la respuesta sin texto."),
+            },
             emitted_tokens,
         ));
     }
@@ -417,6 +434,63 @@ async fn run_single_attempt(
     };
 
     Ok((final_text, usage_source, total_tokens))
+}
+
+fn format_failure_for_user(
+    provider_id: &str,
+    model_id: &str,
+    failure: &HttpFailureKind,
+    combo: &ComboConfig,
+    redactor: &SecretRedactor,
+) -> String {
+    let raw = match failure {
+        HttpFailureKind::ClientAborted499 => String::from("Solicitud cancelada por el usuario."),
+        HttpFailureKind::RateLimited429 { retry_after_secs } => {
+            let secs = retry_after_secs
+                .unwrap_or(combo.base_cooldown_secs)
+                .min(combo.max_trusted_cooldown_secs);
+            format!(
+                "Límite temporal HTTP 429 en {provider_id}/{model_id} (espera {secs}s o cambia de modelo)."
+            )
+        }
+        HttpFailureKind::TransientUpstream { status } => {
+            format!("Error de red o del proveedor {provider_id}/{model_id} (HTTP {status}).")
+        }
+        HttpFailureKind::EmbeddedErrorIn200 { code, message } => {
+            format!("Error de {provider_id}/{model_id} ({code}): {message}")
+        }
+        HttpFailureKind::TtftTimeout => format!(
+            "Tiempo de espera agotado (TTFT) esperando respuesta de {provider_id}/{model_id}."
+        ),
+        HttpFailureKind::ChunkIdleTimeout => format!(
+            "El flujo de {provider_id}/{model_id} dejó de enviar datos a mitad de la respuesta."
+        ),
+        HttpFailureKind::RequestTimeout => {
+            format!("La petición a {provider_id}/{model_id} superó el tiempo máximo permitido.")
+        }
+        HttpFailureKind::BadRequest400 {
+            context_overflow,
+            message,
+        } => {
+            if *context_overflow {
+                format!(
+                    "El historial excedió el contexto máximo de {provider_id}/{model_id} ({message})."
+                )
+            } else {
+                format!("Petición rechazada por {provider_id}/{model_id} (HTTP 400): {message}")
+            }
+        }
+        HttpFailureKind::AuthOrBilling { status, reason } => format!(
+            "Error de credencial o cuenta en {provider_id} (HTTP {status}): {reason}. Revisa tu API key en Ajustes."
+        ),
+        HttpFailureKind::ModelPaidOnlyOrQuotaZero { status, reason } => format!(
+            "'{model_id}' ({provider_id}) devolvió cuota gratuita 0 / Solo pago (HTTP {status}: {reason})."
+        ),
+        HttpFailureKind::ModelRetiredOrNotFound { status, reason } => format!(
+            "El modelo '{model_id}' ({provider_id}) fue retirado o no existe (HTTP {status}: {reason})."
+        ),
+    };
+    redactor.redact(&raw)
 }
 
 fn unix_now_ms() -> u64 {

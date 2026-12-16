@@ -7,19 +7,23 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use arccode_core::model_discovery::{
-    CatalogSource, DEFAULT_OLLAMA_BASE_URL, DiscoveredModel, PROVIDER_AI_STUDIO, PROVIDER_CEREBRAS,
-    PROVIDER_OLLAMA, PROVIDER_OPENROUTER, ProviderCatalogSnapshot, empty_provider_snapshot,
-    key_fingerprint, missing_key_message, ollama_not_detected_message, parse_ai_studio_models,
-    parse_cerebras_models, parse_ollama_tags, parse_openrouter_models, sort_discovered_models,
+    CatalogSource, DEFAULT_OLLAMA_BASE_URL, DiscoveredModel, ModelProbeStatus, PROVIDER_AI_STUDIO,
+    PROVIDER_CEREBRAS, PROVIDER_OLLAMA, PROVIDER_OPENROUTER, ProviderCatalogSnapshot,
+    classify_probe_response, empty_provider_snapshot, key_fingerprint, missing_key_message,
+    normalize_discovered_models, ollama_not_detected_message, parse_ai_studio_models,
+    parse_cerebras_models, parse_ollama_tags, parse_openrouter_models,
 };
 use arccode_storage::db::StorageDb;
 use arccode_storage::model_cache::{
-    clear_paid_overrides_for_provider, clear_provider_cache, load_provider_catalog,
-    save_provider_catalog,
+    clear_provider_cache, load_provider_catalog, save_provider_catalog,
 };
+
+use crate::providers::with_json_body;
 
 pub type DiscoveryBoxFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<DiscoveredModel>, String>> + Send + 'a>>;
+
+pub type ProbeBoxFuture<'a> = Pin<Box<dyn Future<Output = ModelProbeStatus> + Send + 'a>>;
 
 /// Injectable catalog discovery fetcher (`ReqwestDiscoveryFetcher` in prod, mock in tests).
 pub trait ModelDiscoveryFetcher: Send + Sync {
@@ -29,6 +33,21 @@ pub trait ModelDiscoveryFetcher: Send + Sync {
         api_key: Option<&'a str>,
         base_url: Option<&'a str>,
     ) -> DiscoveryBoxFuture<'a>;
+
+    /// Executes a lightweight single-token probe (`maxOutputTokens: 1`) to verify whether
+    /// `model_id` is enabled on the caller's free-tier key or requires a paid plan.
+    fn probe_model_free_tier<'a>(
+        &'a self,
+        _provider_id: &'a str,
+        _model_id: &'a str,
+        _api_key: Option<&'a str>,
+    ) -> ProbeBoxFuture<'a> {
+        Box::pin(async move {
+            ModelProbeStatus::Inconclusive {
+                reason: String::from("Verificación por sonda no aplicable a este proveedor"),
+            }
+        })
+    }
 }
 
 /// Production `reqwest 0.13.5` (`rustls`, 0 OpenSSL) endpoint fetcher.
@@ -135,7 +154,7 @@ impl ReqwestDiscoveryFetcher {
             }
         }
 
-        sort_discovered_models(&mut all);
+        normalize_discovered_models(PROVIDER_AI_STUDIO, &mut all);
         Ok(all)
     }
 
@@ -193,6 +212,42 @@ impl ReqwestDiscoveryFetcher {
     }
 }
 
+impl ReqwestDiscoveryFetcher {
+    async fn probe_ai_studio_model(
+        &self,
+        model_id: &str,
+        api_key: Option<&str>,
+    ) -> ModelProbeStatus {
+        let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) else {
+            return ModelProbeStatus::Inconclusive {
+                reason: missing_key_message(PROVIDER_AI_STUDIO, true),
+            };
+        };
+        let clean_model = model_id.strip_prefix("models/").unwrap_or(model_id);
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent"
+        );
+        let payload = serde_json::json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "generationConfig": { "maxOutputTokens": 1 }
+        });
+        let req = with_json_body(
+            self.cloud_client.post(url).header("x-goog-api-key", key),
+            &payload,
+        );
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let body = resp.text().await.unwrap_or_default();
+                classify_probe_response(status, &body)
+            }
+            Err(err) => ModelProbeStatus::Inconclusive {
+                reason: format!("Error de red al verificar {clean_model}: {err}"),
+            },
+        }
+    }
+}
+
 impl ModelDiscoveryFetcher for ReqwestDiscoveryFetcher {
     fn fetch_models<'a>(
         &'a self,
@@ -207,6 +262,23 @@ impl ModelDiscoveryFetcher for ReqwestDiscoveryFetcher {
                 PROVIDER_CEREBRAS => self.fetch_cerebras(api_key).await,
                 PROVIDER_OLLAMA => self.fetch_ollama(base_url).await,
                 other => Err(format!("Proveedor desconocido: {other}")),
+            }
+        })
+    }
+
+    fn probe_model_free_tier<'a>(
+        &'a self,
+        provider_id: &'a str,
+        model_id: &'a str,
+        api_key: Option<&'a str>,
+    ) -> ProbeBoxFuture<'a> {
+        Box::pin(async move {
+            if provider_id == PROVIDER_AI_STUDIO {
+                self.probe_ai_studio_model(model_id, api_key).await
+            } else {
+                ModelProbeStatus::Inconclusive {
+                    reason: String::from("Verificación por sonda no requerida para este proveedor"),
+                }
             }
         })
     }
@@ -239,7 +311,6 @@ pub fn lookup_fresh_or_stale_cache(
 
     let fp = key_fingerprint(api_key);
     if force_refresh {
-        let _ = clear_paid_overrides_for_provider(db, provider_id, None);
         return Err(None);
     }
     match load_provider_catalog(db, provider_id, &fp, now_ms, ttl_ms) {

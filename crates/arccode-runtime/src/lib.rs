@@ -1108,4 +1108,210 @@ mod tests {
             other => panic!("expected ErrorOccurred, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn ai_studio_probe_verifies_free_models_and_hides_paid_per_key() {
+        use arccode_core::model_discovery::{
+            ModelFilterOptions, ModelPricingTier, ModelProbeStatus, PROVIDER_AI_STUDIO,
+            filter_models, parse_ai_studio_models,
+        };
+        use arccode_storage::db::StorageDb;
+
+        use crate::discovery::{DiscoveryBoxFuture, ModelDiscoveryFetcher, ProbeBoxFuture};
+        use crate::engine::RuntimeEngine;
+
+        struct ProbeFetcher {
+            probed: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl ModelDiscoveryFetcher for ProbeFetcher {
+            fn fetch_models<'a>(
+                &'a self,
+                provider_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> DiscoveryBoxFuture<'a> {
+                Box::pin(async move {
+                    if provider_id == PROVIDER_AI_STUDIO {
+                        let payload = serde_json::json!({
+                            "models": [
+                                { "name": "models/gemini-flash-latest", "supportedGenerationMethods": ["generateContent"] },
+                                { "name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"] },
+                                { "name": "models/gemini-4-carbon", "supportedGenerationMethods": ["generateContent"] },
+                                { "name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"] },
+                                { "name": "models/nano-banana-pro", "supportedGenerationMethods": ["generateContent"] }
+                            ]
+                        });
+                        return Ok(parse_ai_studio_models(&payload));
+                    }
+                    Ok(Vec::new())
+                })
+            }
+
+            fn probe_model_free_tier<'a>(
+                &'a self,
+                _provider_id: &'a str,
+                model_id: &'a str,
+                _api_key: Option<&'a str>,
+            ) -> ProbeBoxFuture<'a> {
+                Box::pin(async move {
+                    self.probed.lock().expect("lock").push(model_id.to_string());
+                    if model_id == "gemini-4-carbon" {
+                        ModelProbeStatus::PaidOnly {
+                            reason: String::from("limit: 0 free tier"),
+                        }
+                    } else {
+                        ModelProbeStatus::VerifiedFree
+                    }
+                })
+            }
+        }
+
+        let app_root = TempDirGuard::new("probe_ai_studio");
+        let paths = AppPaths::from_root(&app_root.path);
+        let db = StorageDb::open_in_memory().expect("mem db");
+        let secrets = Arc::new(InMemorySecretStore::default());
+        let transport: Arc<dyn LlmTransport> = Arc::new(MockTransport::new(vec![]));
+        let fetcher_impl = Arc::new(ProbeFetcher {
+            probed: std::sync::Mutex::new(Vec::new()),
+        });
+        let fetcher: Arc<dyn ModelDiscoveryFetcher> = fetcher_impl.clone();
+
+        let mut engine =
+            RuntimeEngine::with_components_and_fetcher(paths, db, secrets, transport, fetcher);
+        engine.set_probe_delay_ms(0);
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("secret.set"),
+                    args: serde_json::json!({
+                        "provider_id": PROVIDER_AI_STUDIO,
+                        "key": "provider.ai_studio",
+                        "value": "AIzaRealKeyTest"
+                    }),
+                },
+                &ev_tx,
+            )
+            .await;
+
+        // Only filtered current chat/code models are probed (never gemini-2.5 or nano-banana),
+        // ordered by smart ranking (alias first, then descending generation 4 -> 3.8).
+        let probed = fetcher_impl.probed.lock().expect("lock").clone();
+        assert_eq!(
+            probed,
+            vec!["gemini-flash-latest", "gemini-4-carbon", "gemini-3.8-flash"]
+        );
+
+        let snap = engine.snapshot_for(PROVIDER_AI_STUDIO).expect("snapshot");
+        let free_only = filter_models(&snap.models, &ModelFilterOptions::default());
+        assert_eq!(free_only.len(), 2);
+        assert_eq!(free_only[0].model_id, "gemini-flash-latest");
+        assert_eq!(free_only[0].pricing, ModelPricingTier::FreeConfirmed);
+        assert!(free_only[0].verified_free);
+        assert_eq!(free_only[1].model_id, "gemini-3.8-flash");
+        assert_eq!(free_only[1].pricing, ModelPricingTier::FreeConfirmed);
+        assert!(!free_only.iter().any(|m| m.model_id == "gemini-4-carbon"));
+
+        let mut saw_verify_done = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(
+                ev,
+                UiEvent::FreeVerificationStatus {
+                    in_progress: false,
+                    verified_free: 2,
+                    marked_paid: 1,
+                    ..
+                }
+            ) {
+                saw_verify_done = true;
+            }
+        }
+        assert!(saw_verify_done);
+    }
+
+    #[tokio::test]
+    async fn consecutive_direct_model_sends_work_and_429_reports_exact_cause() {
+        use arccode_storage::db::StorageDb;
+
+        use crate::discovery::{DiscoveryBoxFuture, ModelDiscoveryFetcher};
+        use crate::engine::RuntimeEngine;
+
+        struct EmptyFetcher;
+        impl ModelDiscoveryFetcher for EmptyFetcher {
+            fn fetch_models<'a>(
+                &'a self,
+                _provider_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> DiscoveryBoxFuture<'a> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let app_root = TempDirGuard::new("consec_openrouter");
+        let paths = AppPaths::from_root(&app_root.path);
+        let db = StorageDb::open_in_memory().expect("mem db");
+        let secrets = Arc::new(InMemorySecretStore::default());
+        secrets
+            .set_secret("provider.openrouter", "sk-or-v1-test")
+            .expect("set key");
+
+        let transport: Arc<dyn LlmTransport> = Arc::new(MockTransport::new(vec![
+            MockStep::StreamOk(String::from("Respuesta 1")),
+            MockStep::StreamOk(String::from("Respuesta 2")),
+            MockStep::Immediate429 {
+                retry_after_secs: 12,
+            },
+        ]));
+        let fetcher: Arc<dyn ModelDiscoveryFetcher> = Arc::new(EmptyFetcher);
+
+        let mut engine =
+            RuntimeEngine::with_components_and_fetcher(paths, db, secrets, transport, fetcher);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        let send_hola = || CommandInvocation {
+            id: CommandId::new("chat.send"),
+            args: serde_json::json!({
+                "thread_id": "t-or",
+                "prompt": "Hola",
+                "provider_id": "openrouter",
+                "model_id": "meta/muse-ember-1.1:free",
+                "combo_id": "openrouter/meta/muse-ember-1.1:free"
+            }),
+        };
+
+        // Turn 1 -> OK
+        engine.handle_command(send_hola(), &ev_tx).await;
+        let mut texts = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let UiEvent::TurnCompleted { final_text, .. } = ev {
+                texts.push(final_text);
+            }
+        }
+        assert_eq!(texts, vec!["Respuesta 1"]);
+
+        // Turn 2 -> OK consecutively
+        engine.handle_command(send_hola(), &ev_tx).await;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let UiEvent::TurnCompleted { final_text, .. } = ev {
+                texts.push(final_text);
+            }
+        }
+        assert_eq!(texts, vec!["Respuesta 1", "Respuesta 2"]);
+
+        // Turn 3 -> 429 must report exact 429 + model name, NEVER "Ningún proveedor configurado..."
+        engine.handle_command(send_hola(), &ev_tx).await;
+        let mut err_msg = None;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let UiEvent::ErrorOccurred { message, .. } = ev {
+                err_msg = Some(message);
+            }
+        }
+        let msg = err_msg.expect("ErrorOccurred emitted");
+        assert!(!msg.contains("Ningún proveedor configurado"), "got: {msg}");
+        assert!(msg.contains("429"), "got: {msg}");
+        assert!(msg.contains("meta/muse-ember-1.1:free"), "got: {msg}");
+    }
 }
