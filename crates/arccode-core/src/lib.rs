@@ -32,6 +32,9 @@ pub const APP_NAME: &str = "ARCcode";
 /// Official CLI/desktop binary name.
 pub const BINARY_NAME: &str = "arccode";
 
+/// Dynamic workspace/package version from `Cargo.toml`.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Current JSON document schema version.
 pub const CURRENT_SCHEMA_VERSION: u32 = schema::SCHEMA_VERSION_V1;
 

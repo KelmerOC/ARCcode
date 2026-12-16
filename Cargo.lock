@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "arccode-core"
-version = "0.1.0"
+version = "0.2.0-sandbox-pty"
 dependencies = [
  "serde",
  "serde_json",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "arccode-runtime"
-version = "0.1.0"
+version = "0.2.0-sandbox-pty"
 dependencies = [
  "alacritty_terminal",
  "arccode-core",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "arccode-storage"
-version = "0.1.0"
+version = "0.2.0-sandbox-pty"
 dependencies = [
  "arccode-core",
  "directories",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "arccode-ui"
-version = "0.1.0"
+version = "0.2.0-sandbox-pty"
 dependencies = [
  "arccode-core",
  "arccode-runtime",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "arccode-voice"
-version = "0.1.0"
+version = "0.2.0-sandbox-pty"
 dependencies = [
  "arccode-core",
  "cpal",

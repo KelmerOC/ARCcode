@@ -507,7 +507,9 @@ pub fn parse_openrouter_models(payload: &serde_json::Value) -> Vec<DiscoveredMod
 
         let modality = classify_model_modality(model_id, &display_name, &output_modalities);
         let is_auto_alias = is_auto_updating_alias(PROVIDER_OPENROUTER, model_id);
-        let is_legacy_or_snapshot = !is_auto_alias && is_dated_snapshot(model_id);
+        let is_openrouter_free = model_id == "openrouter/free" || model_id.ends_with(":free");
+        let is_legacy_or_snapshot =
+            !is_auto_alias && !is_openrouter_free && is_dated_snapshot(model_id);
 
         out.push(DiscoveredModel {
             provider_id: String::from(PROVIDER_OPENROUTER),
@@ -778,6 +780,13 @@ pub fn normalize_discovered_models(provider_id: &str, models: &mut [DiscoveredMo
                 && parse_generation_version(&m.model_id).is_some_and(|v| v < (4, 0));
             m.is_legacy_or_snapshot = dated || legacy_gemini || legacy_gemma;
         }
+    } else if provider_id == PROVIDER_OPENROUTER {
+        for m in models.iter_mut() {
+            let is_openrouter_free =
+                m.model_id == "openrouter/free" || m.model_id.ends_with(":free");
+            m.is_legacy_or_snapshot =
+                !m.is_auto_alias && !is_openrouter_free && is_dated_snapshot(&m.model_id);
+        }
     } else {
         for m in models.iter_mut() {
             m.is_legacy_or_snapshot = !m.is_auto_alias && is_dated_snapshot(&m.model_id);
@@ -1020,8 +1029,15 @@ pub fn classify_probe_response(status: u16, body: &str) -> ModelProbeStatus {
         };
     }
 
-    if status == 400 {
-        let short_tag = if is_tools_only_chat_error(body) {
+    if status == 408 {
+        return ModelProbeStatus::Degraded {
+            short_tag: String::from("Timeout 20s"),
+            reason: clean,
+        };
+    }
+
+    if status == 400 || status == 422 {
+        let short_tag = if status == 400 && is_tools_only_chat_error(body) {
             String::from("Solo tools")
         } else {
             String::from("Error")

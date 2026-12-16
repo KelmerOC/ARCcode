@@ -268,6 +268,39 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
+/// ANSI / xterm-256 / 24-bit RGB color reference for a PTY cell span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalColor {
+    #[default]
+    DefaultFg,
+    DefaultBg,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// Contiguous horizontal run of PTY cells sharing identical colors and text attributes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TerminalCellSpan {
+    pub start_col: u16,
+    pub text: String,
+    pub fg: TerminalColor,
+    pub bg: TerminalColor,
+    pub inverse: bool,
+    pub bold: bool,
+    pub dim: bool,
+}
+
+/// One styled row inside [`TerminalSnapshot`] preserving ANSI/256/RGB colors and attributes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TerminalStyledRow {
+    pub spans: Vec<TerminalCellSpan>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Lightweight immutable snapshot of an embedded PTY VT100 grid for `iced::widget::canvas`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSnapshot {
@@ -275,8 +308,16 @@ pub struct TerminalSnapshot {
     pub cols: u16,
     pub rows: u16,
     pub lines: Vec<String>,
+    #[serde(default)]
+    pub styled_rows: Vec<TerminalStyledRow>,
     pub cursor_col: u16,
     pub cursor_row: u16,
+    #[serde(default)]
+    pub app_cursor_mode: bool,
+    #[serde(default)]
+    pub alt_screen: bool,
+    #[serde(default = "default_true")]
+    pub cursor_visible: bool,
     pub title: String,
     pub content_seq: u64,
     pub arccode_env_active: bool,
