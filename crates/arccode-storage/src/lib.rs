@@ -629,4 +629,153 @@ mod tests {
             ModelPricingTier::FreeCandidate
         );
     }
+
+    #[test]
+    fn obsolete_cache_version_invalidates_stale_rows_and_per_key_verification_persists() {
+        use crate::model_cache::{
+            DEFAULT_CACHE_TTL_MS, MODEL_CACHE_VERSION, is_cache_stale, load_provider_catalog,
+            save_model_verification, save_provider_catalog,
+        };
+        use arccode_core::model_discovery::{
+            CatalogSource, DiscoveredModel, ModelFilterOptions, ModelModality, ModelPricingTier,
+            PROVIDER_AI_STUDIO, filter_models, key_fingerprint,
+        };
+
+        let db = StorageDb::open_in_memory().expect("open sqlite");
+        let mk_model = |model_id: &str| DiscoveredModel {
+            provider_id: String::from(PROVIDER_AI_STUDIO),
+            model_id: model_id.to_string(),
+            display_name: model_id.to_string(),
+            pricing: ModelPricingTier::FreeCandidate,
+            modality: ModelModality::ChatCode,
+            is_auto_alias: false,
+            is_legacy_or_snapshot: false,
+            capabilities: arccode_core::guard::ModelCapabilities {
+                max_context_tokens: 1_000_000,
+                effective_tpm_cap: None,
+                supports_tools: true,
+                supports_json_schema: true,
+                supports_vision: true,
+            },
+            max_output_tokens: Some(65_536),
+            input_cost_per_m: 0.0,
+            output_cost_per_m: 0.0,
+            verified_free: false,
+            paid_override_reason: None,
+        };
+
+        // Deliberately save alphabetically unordered models including legacy/non-chat rows.
+        let models = vec![
+            mk_model("antigravity-preview-latest"),
+            mk_model("deep-research-pro-preview-12-2025"),
+            mk_model("gemini-2.5-flash"),
+            mk_model("gemini-4-carbon"),
+            mk_model("gemini-flash-latest"),
+        ];
+        save_provider_catalog(
+            &db,
+            PROVIDER_AI_STUDIO,
+            &models,
+            10_000,
+            CatalogSource::Live,
+        )
+        .expect("save v2");
+
+        // Downgrade `cache_version` to 1 to simulate an old arccode.db file on disk.
+        db.conn()
+            .execute(
+                "UPDATE provider_catalog_meta SET cache_version = 1 WHERE provider_id = ?1",
+                rusqlite::params![PROVIDER_AI_STUDIO],
+            )
+            .expect("downgrade version");
+        assert!(
+            is_cache_stale(&db, PROVIDER_AI_STUDIO, 15_000, DEFAULT_CACHE_TTL_MS)
+                .expect("stale v1")
+        );
+        let invalidated = load_provider_catalog(
+            &db,
+            PROVIDER_AI_STUDIO,
+            "anon",
+            15_000,
+            DEFAULT_CACHE_TTL_MS,
+        )
+        .expect("load v1");
+        assert!(
+            invalidated.is_none(),
+            "old cache_version=1 must be invalidated and cleared"
+        );
+
+        // Save fresh v2 catalog with unordered input and verify SQLite read always normalizes + sorts.
+        save_provider_catalog(
+            &db,
+            PROVIDER_AI_STUDIO,
+            &models,
+            20_000,
+            CatalogSource::Live,
+        )
+        .expect("save v2");
+        let persisted_ver: i64 = db
+            .conn()
+            .query_row(
+                "SELECT cache_version FROM provider_catalog_meta WHERE provider_id = ?1",
+                rusqlite::params![PROVIDER_AI_STUDIO],
+                |row| row.get(0),
+            )
+            .expect("query cache_version");
+        assert_eq!(persisted_ver, MODEL_CACHE_VERSION);
+
+        let fp1 = key_fingerprint(Some("AIzaKey1"));
+        let fp2 = key_fingerprint(Some("AIzaKey2"));
+        save_model_verification(
+            &db,
+            PROVIDER_AI_STUDIO,
+            "gemini-flash-latest",
+            &fp1,
+            true,
+            None,
+            21_000,
+        )
+        .expect("verify free");
+        save_model_verification(
+            &db,
+            PROVIDER_AI_STUDIO,
+            "gemini-4-carbon",
+            &fp1,
+            false,
+            Some("limit: 0"),
+            21_500,
+        )
+        .expect("verify paid");
+
+        let snap1 =
+            load_provider_catalog(&db, PROVIDER_AI_STUDIO, &fp1, 22_000, DEFAULT_CACHE_TTL_MS)
+                .expect("load fp1")
+                .expect("present");
+        let filtered1 = filter_models(&snap1.models, &ModelFilterOptions::default());
+        assert_eq!(filtered1[0].model_id, "gemini-flash-latest");
+        assert_eq!(filtered1[0].pricing, ModelPricingTier::FreeConfirmed);
+        assert!(filtered1[0].verified_free);
+        assert!(
+            !filtered1.iter().any(|m| m.model_id == "gemini-4-carbon"),
+            "paid_only model hidden when free_only=true"
+        );
+        assert!(!filtered1.iter().any(|m| m.model_id == "gemini-2.5-flash"));
+        assert!(
+            !filtered1
+                .iter()
+                .any(|m| m.model_id == "deep-research-pro-preview-12-2025")
+        );
+
+        // Key 2 sees unverified FreeCandidate defaults without leaking Key 1 overrides.
+        let snap2 =
+            load_provider_catalog(&db, PROVIDER_AI_STUDIO, &fp2, 22_000, DEFAULT_CACHE_TTL_MS)
+                .expect("load fp2")
+                .expect("present");
+        let carbon2 = snap2
+            .models
+            .iter()
+            .find(|m| m.model_id == "gemini-4-carbon")
+            .expect("carbon on key2");
+        assert_eq!(carbon2.pricing, ModelPricingTier::FreeCandidate);
+    }
 }

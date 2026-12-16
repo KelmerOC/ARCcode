@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use arccode_core::guard::ModelCapabilities;
 use arccode_core::model_discovery::{
     CatalogSource, DiscoveredModel, ModelModality, ModelPricingTier, ProviderCatalogSnapshot,
+    normalize_discovered_models,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -14,6 +15,16 @@ use crate::db::StorageDb;
 
 /// Default background refresh TTL: 6 hours (within the 6–12h spec).
 pub const DEFAULT_CACHE_TTL_MS: i64 = 6 * 60 * 60 * 1_000;
+
+/// Cache format version; bumping invalidates older pre-filtered/unsorted SQLite snapshots.
+pub const MODEL_CACHE_VERSION: i64 = 2;
+
+/// Stored per-key verification status for models whose listing endpoint omits free vs. paid tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyVerificationEntry {
+    VerifiedFree,
+    PaidOnly(String),
+}
 
 /// Saves a discovered catalog for `provider_id` atomically into SQLite.
 pub fn save_provider_catalog(
@@ -67,14 +78,20 @@ pub fn save_provider_catalog(
 
         conn.execute(
             r#"
-            INSERT INTO provider_catalog_meta (provider_id, updated_at_ms, source, last_error)
-            VALUES (?1, ?2, ?3, NULL)
+            INSERT INTO provider_catalog_meta (provider_id, updated_at_ms, source, last_error, cache_version)
+            VALUES (?1, ?2, ?3, NULL, ?4)
             ON CONFLICT(provider_id) DO UPDATE SET
                 updated_at_ms = excluded.updated_at_ms,
                 source = excluded.source,
-                last_error = NULL
+                last_error = NULL,
+                cache_version = excluded.cache_version
             "#,
-            params![provider_id, updated_at_ms, source_to_str(source)],
+            params![
+                provider_id,
+                updated_at_ms,
+                source_to_str(source),
+                MODEL_CACHE_VERSION
+            ],
         )?;
         Ok(())
     })();
@@ -91,8 +108,9 @@ pub fn save_provider_catalog(
     }
 }
 
-/// Loads the cached catalog for `provider_id`, applying any `PaidOnly` overrides
-/// recorded for `key_fingerprint`.
+/// Loads the cached catalog for `provider_id`, invalidating obsolete cache versions
+/// (`< MODEL_CACHE_VERSION`), applying per-key `PaidOnly` / `VerifiedFree` results,
+/// and re-normalizing modality/legacy filters and smart order on every read.
 pub fn load_provider_catalog(
     db: &StorageDb,
     provider_id: &str,
@@ -100,20 +118,26 @@ pub fn load_provider_catalog(
     now_ms: i64,
     ttl_ms: i64,
 ) -> Result<Option<ProviderCatalogSnapshot>, StorageError> {
-    let meta: Option<(i64, String, Option<String>)> = db
+    let meta: Option<(i64, String, Option<String>, i64)> = db
         .conn()
         .query_row(
-            "SELECT updated_at_ms, source, last_error FROM provider_catalog_meta WHERE provider_id = ?1",
+            "SELECT updated_at_ms, source, last_error, cache_version FROM provider_catalog_meta WHERE provider_id = ?1",
             params![provider_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
-    let Some((updated_at_ms, _saved_source, last_error)) = meta else {
+    let Some((updated_at_ms, _saved_source, last_error, cache_version)) = meta else {
         return Ok(None);
     };
 
+    if cache_version < MODEL_CACHE_VERSION {
+        let _ = clear_provider_cache(db, provider_id);
+        return Ok(None);
+    }
+
     let overrides = load_paid_overrides_map(db, provider_id, key_fingerprint)?;
+    let verifications = load_key_verifications_map(db, provider_id, key_fingerprint)?;
 
     let mut stmt = db.conn().prepare(
         r#"
@@ -171,6 +195,20 @@ pub fn load_provider_catalog(
     let mut models = Vec::new();
     for item in rows {
         let mut model = item?;
+        if let Some(verif) = verifications.get(&model.model_id) {
+            match verif {
+                KeyVerificationEntry::VerifiedFree => {
+                    model.pricing = ModelPricingTier::FreeConfirmed;
+                    model.verified_free = true;
+                    model.paid_override_reason = None;
+                }
+                KeyVerificationEntry::PaidOnly(reason) => {
+                    model.pricing = ModelPricingTier::PaidOnly;
+                    model.verified_free = false;
+                    model.paid_override_reason = Some(reason.clone());
+                }
+            }
+        }
         if let Some(reason) = overrides.get(&model.model_id) {
             model.pricing = ModelPricingTier::PaidOnly;
             model.verified_free = false;
@@ -182,6 +220,8 @@ pub fn load_provider_catalog(
     if models.is_empty() {
         return Ok(None);
     }
+
+    normalize_discovered_models(provider_id, &mut models);
 
     let stale = now_ms.saturating_sub(updated_at_ms) >= ttl_ms;
     Ok(Some(ProviderCatalogSnapshot {
@@ -270,24 +310,120 @@ pub fn load_paid_overrides_map(
     Ok(map)
 }
 
-/// Returns `true` when `provider_id` has no cached catalog or its TTL expired.
+/// Persists a per-key verification result (`VerifiedFree` or `PaidOnly`) in `model_key_verifications`
+/// and keeps `model_paid_overrides` synchronized for `key_fingerprint`.
+pub fn save_model_verification(
+    db: &StorageDb,
+    provider_id: &str,
+    model_id: &str,
+    key_fingerprint: &str,
+    is_free: bool,
+    reason: Option<&str>,
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    let tier = if is_free {
+        "verified_free"
+    } else {
+        "paid_only"
+    };
+    db.conn().execute(
+        r#"
+        INSERT INTO model_key_verifications (
+            provider_id, model_id, key_fingerprint, tier, reason, checked_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(provider_id, model_id, key_fingerprint) DO UPDATE SET
+            tier = excluded.tier,
+            reason = excluded.reason,
+            checked_at_ms = excluded.checked_at_ms
+        "#,
+        params![provider_id, model_id, key_fingerprint, tier, reason, now_ms],
+    )?;
+
+    if is_free {
+        db.conn().execute(
+            "DELETE FROM model_paid_overrides WHERE provider_id = ?1 AND model_id = ?2 AND key_fingerprint = ?3",
+            params![provider_id, model_id, key_fingerprint],
+        )?;
+    } else {
+        mark_model_paid_only(
+            db,
+            provider_id,
+            model_id,
+            key_fingerprint,
+            reason.unwrap_or("Solo pago"),
+            now_ms,
+        )?;
+    }
+    Ok(())
+}
+
+/// Loads all per-key verification entries currently stored for `(provider_id, key_fingerprint)`.
+pub fn load_key_verifications_map(
+    db: &StorageDb,
+    provider_id: &str,
+    key_fingerprint: &str,
+) -> Result<HashMap<String, KeyVerificationEntry>, StorageError> {
+    let mut stmt = db.conn().prepare(
+        "SELECT model_id, tier, reason FROM model_key_verifications WHERE provider_id = ?1 AND key_fingerprint = ?2",
+    )?;
+    let rows = stmt.query_map(params![provider_id, key_fingerprint], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut map = HashMap::new();
+    for item in rows {
+        let (model_id, tier, reason) = item?;
+        let entry = if tier == "verified_free" {
+            KeyVerificationEntry::VerifiedFree
+        } else {
+            KeyVerificationEntry::PaidOnly(reason.unwrap_or_else(|| String::from("Solo pago")))
+        };
+        map.insert(model_id, entry);
+    }
+    Ok(map)
+}
+
+/// Clears per-key verification entries for `provider_id` (optionally scoped to one `key_fingerprint`).
+pub fn clear_key_verifications_for_provider(
+    db: &StorageDb,
+    provider_id: &str,
+    key_fingerprint: Option<&str>,
+) -> Result<usize, StorageError> {
+    let deleted = match key_fingerprint {
+        Some(fp) => db.conn().execute(
+            "DELETE FROM model_key_verifications WHERE provider_id = ?1 AND key_fingerprint = ?2",
+            params![provider_id, fp],
+        )?,
+        None => db.conn().execute(
+            "DELETE FROM model_key_verifications WHERE provider_id = ?1",
+            params![provider_id],
+        )?,
+    };
+    Ok(deleted)
+}
+
+/// Returns `true` when `provider_id` has no cached catalog, its cache version is outdated, or its TTL expired.
 pub fn is_cache_stale(
     db: &StorageDb,
     provider_id: &str,
     now_ms: i64,
     ttl_ms: i64,
 ) -> Result<bool, StorageError> {
-    let updated_at_ms: Option<i64> = db
+    let meta: Option<(i64, i64)> = db
         .conn()
         .query_row(
-            "SELECT updated_at_ms FROM provider_catalog_meta WHERE provider_id = ?1",
+            "SELECT updated_at_ms, cache_version FROM provider_catalog_meta WHERE provider_id = ?1",
             params![provider_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    match updated_at_ms {
+    match meta {
         None => Ok(true),
-        Some(ts) => Ok(now_ms.saturating_sub(ts) >= ttl_ms),
+        Some((_, ver)) if ver < MODEL_CACHE_VERSION => Ok(true),
+        Some((ts, _)) => Ok(now_ms.saturating_sub(ts) >= ttl_ms),
     }
 }
 

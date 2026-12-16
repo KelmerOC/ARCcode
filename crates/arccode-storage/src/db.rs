@@ -101,7 +101,8 @@ impl StorageDb {
                 provider_id TEXT PRIMARY KEY,
                 updated_at_ms INTEGER NOT NULL,
                 source TEXT NOT NULL,
-                last_error TEXT
+                last_error TEXT,
+                cache_version INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS provider_models_cache (
@@ -133,11 +134,25 @@ impl StorageDb {
                 marked_at_ms INTEGER NOT NULL,
                 PRIMARY KEY (provider_id, model_id, key_fingerprint)
             );
+
+            CREATE TABLE IF NOT EXISTS model_key_verifications (
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                key_fingerprint TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                reason TEXT,
+                checked_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (provider_id, model_id, key_fingerprint)
+            );
             "#,
         )?;
-        // Forward-compatible migration for existing arccode.db files created before `is_legacy_or_snapshot`.
+        // Forward-compatible migrations for existing arccode.db files.
         let _ = conn.execute(
             "ALTER TABLE provider_models_cache ADD COLUMN is_legacy_or_snapshot INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE provider_catalog_meta ADD COLUMN cache_version INTEGER NOT NULL DEFAULT 1",
             [],
         );
         Ok(Self { conn })
