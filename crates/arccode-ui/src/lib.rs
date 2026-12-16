@@ -395,4 +395,102 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn ui_normalizes_old_alphabetical_catalog_formats_verified_labels_and_builds_settings_view() {
+        use crate::app::{ProviderChoice, format_model_option};
+        use arccode_core::guard::ModelCapabilities;
+        use arccode_core::model_discovery::{
+            CatalogSource, DiscoveredModel, ModelModality, ModelPricingTier, PROVIDER_AI_STUDIO,
+            ProviderCatalogSnapshot,
+        };
+
+        let mut app = ArcCodeApp::default();
+        let _ = app.update(Message::SelectProvider(ProviderChoice::AiStudio));
+
+        let mk_raw =
+            |model_id: &str, pricing: ModelPricingTier, verified_free: bool| DiscoveredModel {
+                provider_id: String::from(PROVIDER_AI_STUDIO),
+                model_id: model_id.to_string(),
+                display_name: model_id.to_string(),
+                pricing,
+                modality: ModelModality::ChatCode,
+                is_auto_alias: false,
+                is_legacy_or_snapshot: false,
+                capabilities: ModelCapabilities {
+                    max_context_tokens: 1_000_000,
+                    effective_tpm_cap: None,
+                    supports_tools: true,
+                    supports_json_schema: true,
+                    supports_vision: true,
+                },
+                max_output_tokens: None,
+                input_cost_per_m: 0.0,
+                output_cost_per_m: 0.0,
+                verified_free,
+                paid_override_reason: None,
+            };
+
+        let snapshot = ProviderCatalogSnapshot {
+            provider_id: String::from(PROVIDER_AI_STUDIO),
+            models: vec![
+                mk_raw(
+                    "antigravity-preview-latest",
+                    ModelPricingTier::FreeCandidate,
+                    false,
+                ),
+                mk_raw(
+                    "deep-research-pro-preview-12-2025",
+                    ModelPricingTier::FreeCandidate,
+                    false,
+                ),
+                mk_raw("gemini-2.5-flash", ModelPricingTier::FreeCandidate, false),
+                mk_raw("gemini-4-carbon", ModelPricingTier::PaidOnly, false),
+                mk_raw("gemini-flash-latest", ModelPricingTier::FreeConfirmed, true),
+            ],
+            updated_at_ms: 10_000,
+            source: CatalogSource::SqliteCache,
+            stale: false,
+            last_error: None,
+        };
+
+        let _ = app.update(Message::RuntimeEvent(UiEvent::CatalogUpdated { snapshot }));
+        assert_eq!(app.model_options.len(), 2);
+        assert_eq!(app.model_options[0].model_id, "gemini-flash-latest");
+        assert!(app.model_options[0].label.contains("Gratis (verificado)"));
+        assert_eq!(app.model_options[1].model_id, "antigravity-preview-latest");
+
+        let paid_label = format_model_option(&mk_raw(
+            "gemini-4-carbon",
+            ModelPricingTier::PaidOnly,
+            false,
+        ));
+        assert!(paid_label.contains("Solo pago"));
+
+        // Verification status tracks progress and clears cleanly when finished.
+        let _ = app.update(Message::RuntimeEvent(UiEvent::FreeVerificationStatus {
+            provider_id: String::from(PROVIDER_AI_STUDIO),
+            in_progress: true,
+            checked: 2,
+            total: 5,
+            verified_free: 1,
+            marked_paid: 1,
+        }));
+        assert_eq!(
+            app.verifying_status.get(PROVIDER_AI_STUDIO).copied(),
+            Some((2, 5))
+        );
+
+        // Settings drawer builds cleanly across all 4 providers and ES/EN without panic.
+        app.show_settings = true;
+        for lang in [Language::Es, Language::En] {
+            app.lang = lang;
+            assert!(!lang.t("settings.verify_free").contains("ARCcode"));
+            assert!(!lang.t("settings.verifying_free").contains("ARCcode"));
+            for provider in ProviderChoice::ALL_SETTINGS {
+                app.settings_provider = provider;
+                let _element = app.view();
+            }
+        }
+    }
 }

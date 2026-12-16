@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arccode_core::commands::CommandRegistry;
 use arccode_core::guard::{ContextAlert, ContextUsageSource};
-use arccode_core::model_discovery::PROVIDER_OLLAMA;
+use arccode_core::model_discovery::{PROVIDER_AI_STUDIO, PROVIDER_OLLAMA};
 use arccode_core::ui_utils::{TabState, ThemePackDef};
 use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
 use iced::{Alignment, Border, Element, Length};
@@ -472,19 +472,33 @@ fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Me
         lang.t("settings.refresh_models")
     };
 
+    let verify_label = if let Some((checked, total)) = app.verifying_status.get(settings_pid) {
+        if *total > 0 {
+            format!("{} ({checked}/{total})", lang.t("settings.verifying_free"))
+        } else {
+            String::from(lang.t("settings.verifying_free"))
+        }
+    } else {
+        String::from(lang.t("settings.verify_free"))
+    };
+
     let credential_row = if settings_pid == PROVIDER_OLLAMA {
         row![
-            text(lang.t("settings.ollama_url")).size(12),
+            text(lang.t("settings.ollama_url"))
+                .size(12)
+                .width(Length::Shrink),
             text_input("http://127.0.0.1:11434", &app.ollama_base_url)
                 .on_input(Message::OllamaBaseUrlChanged)
                 .width(Length::Fill),
             button(text(lang.t("settings.save_ollama")).size(12))
                 .padding([6, 12])
+                .width(Length::Shrink)
                 .style(btn_secondary(pack))
                 .on_press(Message::SaveOllamaBaseUrl),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
+        .width(Length::Fill)
     } else {
         row![
             text_input(lang.t("settings.key_placeholder"), &app.settings_api_key)
@@ -493,33 +507,74 @@ fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Me
                 .width(Length::Fill),
             button(text(lang.t("settings.save_key")).size(12))
                 .padding([6, 12])
+                .width(Length::Shrink)
                 .style(btn_secondary(pack))
                 .on_press(Message::SaveProviderKey),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
+        .width(Length::Fill)
     };
+
+    let mut action_row = row![
+        button(text(refresh_label).size(11))
+            .padding([4, 10])
+            .width(Length::Shrink)
+            .style(btn_secondary(pack))
+            .on_press(Message::RefreshModels {
+                provider_id: settings_pid.to_string(),
+                force: true,
+            }),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    if settings_pid == PROVIDER_AI_STUDIO {
+        action_row = action_row.push(
+            button(text(verify_label).size(11))
+                .padding([4, 10])
+                .width(Length::Shrink)
+                .style(btn_secondary(pack))
+                .on_press(Message::VerifyFreeModels {
+                    provider_id: settings_pid.to_string(),
+                }),
+        );
+    }
+
+    action_row = action_row.push(
+        text(catalog_status)
+            .size(11)
+            .color(rgb_to_color(pack.ui.text_muted))
+            .width(Length::Fill),
+    );
 
     let col = column![
         row![
             text(lang.t("settings.title"))
                 .size(13)
-                .color(rgb_to_color(pack.ui.accent)),
+                .color(rgb_to_color(pack.ui.accent))
+                .width(Length::Fill),
             button(text(lang.t("settings.close")).size(11))
                 .padding([2, 8])
+                .width(Length::Shrink)
                 .style(btn_secondary(pack))
                 .on_press(Message::ToggleSettings),
         ]
-        .spacing(12),
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
         row![
             text(lang.t("settings.language")).size(12),
             button(text(lang.code()).size(12))
                 .padding([4, 10])
+                .width(Length::Shrink)
                 .style(btn_secondary(pack))
                 .on_press(Message::ToggleLanguage),
             text(lang.t("settings.theme")).size(12),
             button(text(app.theme_choice.label()).size(12))
                 .padding([4, 10])
+                .width(Length::Shrink)
                 .style(btn_secondary(pack))
                 .on_press(Message::CycleTheme),
             text(lang.t("settings.provider")).size(12),
@@ -539,34 +594,30 @@ fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Me
                 })),
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
         credential_row,
         row![
             button(text(free_label).size(11))
                 .padding([4, 10])
+                .width(Length::Shrink)
                 .style(btn_toggle(pack, app.filter_free_only))
                 .on_press(Message::ToggleFreeOnlyFilter),
             button(text(non_chat_label).size(11))
                 .padding([4, 10])
+                .width(Length::Shrink)
                 .style(btn_toggle(pack, app.filter_show_non_chat))
                 .on_press(Message::ToggleShowNonChatFilter),
-            button(text(refresh_label).size(11))
-                .padding([4, 10])
-                .style(btn_secondary(pack))
-                .on_press(Message::RefreshModels {
-                    provider_id: settings_pid.to_string(),
-                    force: true,
-                }),
-            text(catalog_status)
-                .size(11)
-                .color(rgb_to_color(pack.ui.text_muted)),
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        action_row,
     ]
-    .spacing(8);
+    .spacing(8)
+    .width(Length::Fill);
 
-    container(container(col).padding(10).style({
+    container(container(col).padding(10).width(Length::Fill).style({
         let surface = rgb_to_color(pack.ui.surface);
         let border = rgb_to_color(pack.ui.border);
         move |_t| container::Style {
@@ -579,6 +630,7 @@ fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Me
             ..Default::default()
         }
     }))
+    .width(Length::Fill)
     .padding([0, 12])
     .into()
 }

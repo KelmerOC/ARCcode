@@ -13,7 +13,8 @@ use arccode_core::model_discovery::{
     ALL_TIER1_PROVIDERS, CatalogSource, ComboSubstitutionWarning, DEFAULT_OLLAMA_BASE_URL,
     DiscoveredModel, ModelFilterOptions, ModelPricingTier, PROVIDER_AI_STUDIO, PROVIDER_CEREBRAS,
     PROVIDER_OLLAMA, PROVIDER_OPENROUTER, ProviderCatalogSnapshot, empty_provider_snapshot,
-    filter_models, format_relative_age, missing_key_message, ollama_not_detected_message,
+    filter_models, format_relative_age, missing_key_message, normalize_discovered_models,
+    ollama_not_detected_message,
 };
 use arccode_core::ui_utils::{ApprovalGuard, ListNav, TabState};
 use arccode_core::{CommandId, CommandInvocation, UiEvent};
@@ -165,6 +166,7 @@ pub enum Message {
     SelectSettingsProvider(ProviderChoice),
     SelectModel(ModelOption),
     RefreshModels { provider_id: String, force: bool },
+    VerifyFreeModels { provider_id: String },
     ToggleFreeOnlyFilter,
     ToggleShowNonChatFilter,
     OllamaBaseUrlChanged(String),
@@ -205,6 +207,7 @@ pub struct ArcCodeApp {
     pub provider_catalogs: BTreeMap<String, ProviderCatalogSnapshot>,
     pub configured_providers: Vec<String>,
     pub refreshing_providers: BTreeSet<String>,
+    pub verifying_status: BTreeMap<String, (usize, usize)>,
     pub filter_free_only: bool,
     pub filter_show_non_chat: bool,
     pub ollama_base_url: String,
@@ -274,6 +277,7 @@ impl ArcCodeApp {
             provider_catalogs,
             configured_providers: Vec::new(),
             refreshing_providers: BTreeSet::new(),
+            verifying_status: BTreeMap::new(),
             filter_free_only: true,
             filter_show_non_chat: false,
             ollama_base_url: String::from(DEFAULT_OLLAMA_BASE_URL),
@@ -501,6 +505,13 @@ impl ArcCodeApp {
             Message::RefreshModels { provider_id, force } => {
                 self.trigger_refresh(&provider_id, force);
             }
+            Message::VerifyFreeModels { provider_id } => {
+                self.verifying_status.insert(provider_id.clone(), (0, 0));
+                self.dispatch_command(
+                    "models.verify_free",
+                    serde_json::json!({ "provider_id": provider_id }),
+                );
+            }
             Message::ToggleFreeOnlyFilter => {
                 self.filter_free_only = !self.filter_free_only;
                 self.recompute_model_options();
@@ -693,6 +704,9 @@ impl ArcCodeApp {
                 provider_id: String::from("all"),
                 force: true,
             }),
+            "models.verify_free" => self.update(Message::VerifyFreeModels {
+                provider_id: String::from(PROVIDER_AI_STUDIO),
+            }),
             "combo.apply_substitutions" => self.update(Message::ApplyComboSubstitutions),
             "thread.new" => self.update(Message::NewTab),
             "agent.emergency_stop" => self.update(Message::EmergencyStop),
@@ -724,8 +738,13 @@ impl ArcCodeApp {
         let provider_id = self.selected_provider.provider_id().to_string();
         let model_id = if self.selected_provider == ProviderChoice::AutoCombo {
             String::new()
-        } else {
+        } else if !self.selected_model.trim().is_empty() {
             self.selected_model.clone()
+        } else {
+            self.model_options
+                .first()
+                .map(|o| o.model_id.clone())
+                .unwrap_or_default()
         };
         let combo_id = if self.selected_provider == ProviderChoice::AutoCombo {
             String::from("tier1-free")
@@ -854,9 +873,10 @@ impl ArcCodeApp {
             UiEvent::Notice { message } => {
                 self.notice_banner = Some(message);
             }
-            UiEvent::CatalogUpdated { snapshot } => {
+            UiEvent::CatalogUpdated { mut snapshot } => {
                 let pid = snapshot.provider_id.clone();
                 self.refreshing_providers.remove(&pid);
+                normalize_discovered_models(&pid, &mut snapshot.models);
                 if let Some(err) = &snapshot.last_error
                     && pid == self.settings_provider.provider_id()
                 {
@@ -864,6 +884,19 @@ impl ArcCodeApp {
                 }
                 self.provider_catalogs.insert(pid, snapshot);
                 self.recompute_model_options();
+            }
+            UiEvent::FreeVerificationStatus {
+                provider_id,
+                in_progress,
+                checked,
+                total,
+                ..
+            } => {
+                if in_progress {
+                    self.verifying_status.insert(provider_id, (checked, total));
+                } else {
+                    self.verifying_status.remove(&provider_id);
+                }
             }
             UiEvent::ComboHealthWarnings { warnings } => {
                 self.combo_warnings = warnings;
@@ -1056,7 +1089,13 @@ pub fn format_model_option(m: &DiscoveredModel) -> String {
     };
     let alias_prefix = if m.is_auto_alias { "★ " } else { "" };
     let tier_tag = match m.pricing {
-        ModelPricingTier::FreeConfirmed => "gratis",
+        ModelPricingTier::FreeConfirmed => {
+            if m.verified_free {
+                "Gratis (verificado)"
+            } else {
+                "gratis"
+            }
+        }
         ModelPricingTier::FreeCandidate => {
             if m.is_auto_alias {
                 "auto"
@@ -1064,7 +1103,7 @@ pub fn format_model_option(m: &DiscoveredModel) -> String {
                 "cand."
             }
         }
-        ModelPricingTier::PaidOnly => "pago",
+        ModelPricingTier::PaidOnly => "Solo pago",
     };
     format!("{alias_prefix}{} · {ctx} · {tier_tag}", m.model_id)
 }

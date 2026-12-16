@@ -80,6 +80,7 @@ pub fn view<'a>(
 
     let mic_btn = button(text(lang.t("chat.mic_lazy")).size(12))
         .padding([6, 10])
+        .width(Length::Shrink)
         .style(btn_secondary(pack))
         .on_press(Message::VoiceStubClicked);
 
@@ -88,16 +89,19 @@ pub fn view<'a>(
         Some(selected_provider),
         Message::SelectProvider,
     )
+    .width(Length::Shrink)
     .text_size(12)
     .padding([6, 10]);
 
     let mut controls = row![mic_btn, provider_picker]
         .spacing(8)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
     if selected_provider != ProviderChoice::AutoCombo {
         let model_picker = pick_list(model_options, selected_model, Message::SelectModel)
             .placeholder("Sin modelos filtrados")
+            .width(Length::Fill)
             .text_size(12)
             .padding([6, 10]);
         controls = controls.push(model_picker);
@@ -111,6 +115,7 @@ pub fn view<'a>(
     let refresh_label = if is_refreshing { "..." } else { "↻" };
     let refresh_btn = button(text(refresh_label).size(12))
         .padding([6, 10])
+        .width(Length::Shrink)
         .style(btn_secondary(pack))
         .on_press(Message::RefreshModels {
             provider_id: refresh_target,
@@ -121,17 +126,20 @@ pub fn view<'a>(
     let send_or_stop = if is_streaming {
         button(text(lang.t("chat.stop")).size(12))
             .padding([6, 14])
+            .width(Length::Shrink)
             .style(btn_danger(pack))
             .on_press(Message::EmergencyStop)
     } else {
         button(text(lang.t("chat.send")).size(12))
             .padding([6, 14])
+            .width(Length::Shrink)
             .style(btn_primary(pack))
             .on_press(Message::SendPrompt)
     };
 
     let gear_btn = button(text(lang.t("chat.gear")).size(12))
         .padding([6, 10])
+        .width(Length::Shrink)
         .style(btn_secondary(pack))
         .on_press(Message::ToggleSettings);
 
