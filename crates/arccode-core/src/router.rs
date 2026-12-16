@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::guard::{ModelCapabilities, TurnRequirements, evaluate_candidate};
+use crate::guard::{GuardRejection, ModelCapabilities, TurnRequirements, evaluate_candidate};
 
 /// Unique key isolating circuit-breaker state per `(provider, model, account)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -395,9 +395,88 @@ impl ComboRouter {
             .collect();
 
         if eligible.is_empty() {
+            if combo.candidates.is_empty() {
+                return Err(FailoverDecision::PauseAndReport {
+                    reason: String::from(
+                        "No hay proveedores configurados con modelos disponibles. Abre Ajustes (⚙) e ingresa una API key o inicia Ollama.",
+                    ),
+                });
+            }
+
+            let untried: Vec<&ComboCandidate> = combo
+                .candidates
+                .iter()
+                .filter(|c| !tried.contains(&c.key))
+                .collect();
+
+            if untried.is_empty() {
+                return Err(FailoverDecision::PauseAndReport {
+                    reason: String::from("Todos los modelos candidatos fallaron en este turno."),
+                });
+            }
+
+            for cand in &untried {
+                if let Some(reason) = self
+                    .disabled_accounts
+                    .get(&(cand.key.provider_id.clone(), cand.key.account_id.clone()))
+                {
+                    return Err(FailoverDecision::PauseAndReport {
+                        reason: format!(
+                            "Credencial rechazada para {}: {reason}. Revisa tu API key en Ajustes (⚙).",
+                            cand.key.provider_id
+                        ),
+                    });
+                }
+            }
+
+            for cand in &untried {
+                if let Some(reason) = self.paid_or_retired_models.get(&cand.key) {
+                    return Err(FailoverDecision::PauseAndReport {
+                        reason: format!(
+                            "El modelo '{}' ({}) está marcado como Solo pago o retirado ({reason}). Elige otro modelo gratuito.",
+                            cand.key.model_id, cand.key.provider_id
+                        ),
+                    });
+                }
+            }
+
+            if let Some(cand) = untried.first()
+                && let Err(rej) = evaluate_candidate(&cand.capabilities, req)
+            {
+                let detail = match rej {
+                    GuardRejection::ExceedsContextWindow {
+                        estimated,
+                        max_context,
+                    } => format!(
+                        "El hilo supera la ventana de contexto de {}/{} (~{estimated} > {max_context} tokens).",
+                        cand.key.provider_id, cand.key.model_id
+                    ),
+                    GuardRejection::ExceedsEffectiveTpmCap {
+                        estimated,
+                        effective_tpm_cap,
+                    } => format!(
+                        "La petición supera el límite TPM de {}/{} (~{estimated} > {effective_tpm_cap} tokens/min).",
+                        cand.key.provider_id, cand.key.model_id
+                    ),
+                    GuardRejection::MissingToolSupport => format!(
+                        "El modelo {}/{} no soporta herramientas requeridas para este turno.",
+                        cand.key.provider_id, cand.key.model_id
+                    ),
+                    GuardRejection::MissingJsonSchemaSupport => format!(
+                        "El modelo {}/{} no soporta JSON Schema requerido para este turno.",
+                        cand.key.provider_id, cand.key.model_id
+                    ),
+                    GuardRejection::MissingVisionSupport => format!(
+                        "El modelo {}/{} no soporta entrada visual requerida para este turno.",
+                        cand.key.provider_id, cand.key.model_id
+                    ),
+                };
+                return Err(FailoverDecision::PauseAndReport { reason: detail });
+            }
+
             return Err(FailoverDecision::PauseAndReport {
                 reason: String::from(
-                    "Ningún proveedor configurado tiene un modelo disponible compatible para esta petición.",
+                    "No se pudo seleccionar un candidato compatible para este turno.",
                 ),
             });
         }
@@ -437,11 +516,20 @@ impl ComboRouter {
                 }
             }
             OnAllFailed::FallbackLocalOllama => Err(FailoverDecision::FallbackToOllama),
-            OnAllFailed::PauseAndNotify => Err(FailoverDecision::PauseAndReport {
-                reason: String::from(
-                    "Todos los modelos activos están en pausa temporal por límite de cuota; intenta de nuevo en unos segundos.",
-                ),
-            }),
+            OnAllFailed::PauseAndNotify => {
+                let reason = if let Some((cand, reopen_at_ms)) = shortest_open {
+                    let remaining_secs = reopen_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
+                    format!(
+                        "El modelo '{}' ({}) está en pausa temporal por error o límite reciente (reintenta en {remaining_secs}s).",
+                        cand.key.model_id, cand.key.provider_id
+                    )
+                } else {
+                    String::from(
+                        "Todos los modelos activos están en pausa temporal por límite de cuota; intenta de nuevo en unos segundos.",
+                    )
+                };
+                Err(FailoverDecision::PauseAndReport { reason })
+            }
         }
     }
 }
@@ -599,5 +687,82 @@ mod tests {
                 String::from("quota exhausted upstream")
             ))
         );
+    }
+
+    #[test]
+    fn router_reports_exact_cause_instead_of_generic_missing_provider_message() {
+        let mut router = ComboRouter::new();
+        let combo = ComboConfig {
+            candidates: vec![mk_candidate(
+                "openrouter",
+                "meta/muse-ember-1.1:free",
+                "default",
+                2,
+            )],
+            ..Default::default()
+        };
+        let key = combo.candidates[0].key.clone();
+        let req = TurnRequirements {
+            estimated_prompt_tokens: 100,
+            needs_tools: false,
+            needs_json_schema: false,
+            needs_vision: false,
+        };
+
+        // 1. Open cooldown reports exact model + remaining seconds.
+        let _ = router.record_failure(
+            &combo,
+            &key,
+            &HttpFailureKind::RateLimited429 {
+                retry_after_secs: Some(15),
+            },
+            1_000,
+            0,
+        );
+        let err_cd = router
+            .select_next_candidate(&combo, &req, &[], 2_000)
+            .expect_err("open cooldown");
+        match err_cd {
+            FailoverDecision::PauseAndReport { reason } => {
+                assert!(!reason.contains("Ningún proveedor configurado"));
+                assert!(reason.contains("meta/muse-ember-1.1:free"));
+                assert!(reason.contains("14s"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 2. PaidOnly exclusion reports exact model + reason.
+        router.clear_provider_paid_overrides("openrouter");
+        router.mark_model_paid_only(key.clone(), String::from("limit: 0"));
+        let err_paid = router
+            .select_next_candidate(&combo, &req, &[], 2_000)
+            .expect_err("paid exclusion");
+        match err_paid {
+            FailoverDecision::PauseAndReport { reason } => {
+                assert!(!reason.contains("Ningún proveedor configurado"));
+                assert!(reason.contains("Solo pago"));
+                assert!(reason.contains("meta/muse-ember-1.1:free"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 3. Context limit rejection reports exact token mismatch.
+        router.clear_provider_paid_overrides("openrouter");
+        let huge_req = TurnRequirements {
+            estimated_prompt_tokens: 500_000,
+            needs_tools: false,
+            needs_json_schema: false,
+            needs_vision: false,
+        };
+        let err_ctx = router
+            .select_next_candidate(&combo, &huge_req, &[], 2_000)
+            .expect_err("context overflow");
+        match err_ctx {
+            FailoverDecision::PauseAndReport { reason } => {
+                assert!(!reason.contains("Ningún proveedor configurado"));
+                assert!(reason.contains("ventana de contexto"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

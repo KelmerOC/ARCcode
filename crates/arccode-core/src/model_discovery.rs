@@ -266,14 +266,18 @@ pub fn parse_generation_version(model_id: &str) -> Option<(u32, u32)> {
         return None;
     }
     if let Some((maj_s, min_s)) = token.split_once('.') {
-        let maj = maj_s.parse::<u32>().ok()?;
-        let min = min_s.parse::<u32>().ok()?;
+        let maj_digits: String = maj_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let min_digits: String = min_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let maj = maj_digits.parse::<u32>().ok()?;
+        let min = min_digits.parse::<u32>().ok()?;
         Some((maj, min))
-    } else if token.bytes().all(|b| b.is_ascii_digit()) {
-        let maj = token.parse::<u32>().ok()?;
-        Some((maj, 0))
     } else {
-        None
+        let digits: String = token.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let maj = digits.parse::<u32>().ok()?;
+        Some((maj, 0))
     }
 }
 
@@ -365,6 +369,7 @@ pub fn classify_model_modality(
         "robotics-",
         "deep-research-",
         "-customtools",
+        "learnlm-",
         "aqa",
         "moderation",
         "shieldgemma",
@@ -504,7 +509,7 @@ pub fn parse_openrouter_models(payload: &serde_json::Value) -> Vec<DiscoveredMod
         });
     }
 
-    sort_discovered_models(&mut out);
+    normalize_discovered_models(PROVIDER_OPENROUTER, &mut out);
     out
 }
 
@@ -585,27 +590,7 @@ pub fn parse_ai_studio_models(payload: &serde_json::Value) -> Vec<DiscoveredMode
         });
     }
 
-    let has_modern_gemini = out.iter().any(|m| {
-        m.modality == ModelModality::ChatCode
-            && (m.is_auto_alias
-                || (m.model_id.starts_with("gemini-")
-                    && !is_dated_snapshot(&m.model_id)
-                    && parse_generation_version(&m.model_id).is_some_and(|v| v >= (3, 5))))
-    });
-
-    for m in &mut out {
-        if m.is_auto_alias {
-            m.is_legacy_or_snapshot = false;
-            continue;
-        }
-        let dated = is_dated_snapshot(&m.model_id);
-        let legacy_gen = has_modern_gemini
-            && m.model_id.starts_with("gemini-")
-            && parse_generation_version(&m.model_id).is_some_and(|v| v < (3, 5));
-        m.is_legacy_or_snapshot = dated || legacy_gen;
-    }
-
-    sort_discovered_models(&mut out);
+    normalize_discovered_models(PROVIDER_AI_STUDIO, &mut out);
     out
 }
 
@@ -667,7 +652,7 @@ pub fn parse_cerebras_models(payload: &serde_json::Value) -> Vec<DiscoveredModel
         });
     }
 
-    sort_discovered_models(&mut out);
+    normalize_discovered_models(PROVIDER_CEREBRAS, &mut out);
     out
 }
 
@@ -715,8 +700,58 @@ pub fn parse_ollama_tags(payload: &serde_json::Value) -> Vec<DiscoveredModel> {
         });
     }
 
-    sort_discovered_models(&mut out);
+    normalize_discovered_models(PROVIDER_OLLAMA, &mut out);
     out
+}
+
+/// Re-classifies modality, alias status, dated/legacy generations (including `gemma-3*`/`3n`
+/// when `gemma-4*` or modern `gemini-*` exist), and applies smart non-alphabetical ordering.
+/// Must be run both on fresh API parses and when reading cached catalogs from SQLite/UI.
+pub fn normalize_discovered_models(provider_id: &str, models: &mut [DiscoveredModel]) {
+    for m in models.iter_mut() {
+        if m.modality == ModelModality::ChatCode {
+            m.modality = classify_model_modality(&m.model_id, &m.display_name, &[]);
+        }
+        m.is_auto_alias = is_auto_updating_alias(provider_id, &m.model_id);
+    }
+
+    if provider_id == PROVIDER_AI_STUDIO {
+        let has_modern_gemini = models.iter().any(|m| {
+            m.modality == ModelModality::ChatCode
+                && (m.is_auto_alias
+                    || (strip_models_prefix(&m.model_id).starts_with("gemini-")
+                        && !is_dated_snapshot(&m.model_id)
+                        && parse_generation_version(&m.model_id).is_some_and(|v| v >= (3, 5))))
+        });
+        let has_modern_gemma = models.iter().any(|m| {
+            m.modality == ModelModality::ChatCode
+                && strip_models_prefix(&m.model_id).starts_with("gemma-")
+                && !is_dated_snapshot(&m.model_id)
+                && parse_generation_version(&m.model_id).is_some_and(|v| v >= (4, 0))
+        });
+
+        for m in models.iter_mut() {
+            if m.is_auto_alias {
+                m.is_legacy_or_snapshot = false;
+                continue;
+            }
+            let clean = strip_models_prefix(&m.model_id).to_ascii_lowercase();
+            let dated = is_dated_snapshot(&m.model_id);
+            let legacy_gemini = has_modern_gemini
+                && clean.starts_with("gemini-")
+                && parse_generation_version(&m.model_id).is_some_and(|v| v < (3, 5));
+            let legacy_gemma = (has_modern_gemma || has_modern_gemini)
+                && clean.starts_with("gemma-")
+                && parse_generation_version(&m.model_id).is_some_and(|v| v < (4, 0));
+            m.is_legacy_or_snapshot = dated || legacy_gemini || legacy_gemma;
+        }
+    } else {
+        for m in models.iter_mut() {
+            m.is_legacy_or_snapshot = !m.is_auto_alias && is_dated_snapshot(&m.model_id);
+        }
+    }
+
+    sort_discovered_models(models);
 }
 
 /// Filters discovered models according to [`ModelFilterOptions`].
@@ -745,12 +780,15 @@ pub fn sort_discovered_models(models: &mut [DiscoveredModel]) {
         let b_non_chat = b.modality != ModelModality::ChatCode;
         let a_legacy = a.is_legacy_or_snapshot;
         let b_legacy = b.is_legacy_or_snapshot;
+        let a_paid = a.pricing == ModelPricingTier::PaidOnly;
+        let b_paid = b.pricing == ModelPricingTier::PaidOnly;
         let a_alias_rank = recommended_alias_rank(&a.provider_id, &a.model_id);
         let b_alias_rank = recommended_alias_rank(&b.provider_id, &b.model_id);
 
         a_non_chat
             .cmp(&b_non_chat)
             .then_with(|| a_legacy.cmp(&b_legacy))
+            .then_with(|| a_paid.cmp(&b_paid))
             .then_with(|| a_alias_rank.cmp(&b_alias_rank))
             .then_with(|| a.pricing.cmp(&b.pricing))
             .then_with(|| family_rank(&a.model_id).cmp(&family_rank(&b.model_id)))
@@ -786,6 +824,52 @@ fn stability_rank(model_id: &str) -> u8 {
         1
     } else {
         0
+    }
+}
+
+/// Classification outcome of a lightweight per-key free-tier probe (`maxOutputTokens: 1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelProbeStatus {
+    /// Confirmed usable on this key (`200` without billing error, or `429` with free quota > 0).
+    VerifiedFree,
+    /// Requires a paid plan / credits or has `limit: 0` on free tier.
+    PaidOnly { reason: String },
+    /// Network, invalid-key, or transient error; preserve candidate state without downgrading.
+    Inconclusive { reason: String },
+}
+
+/// Classifies a lightweight verification probe (`POST :generateContent` with `maxOutputTokens: 1`).
+pub fn classify_probe_response(status: u16, body: &str) -> ModelProbeStatus {
+    if status == 200 {
+        if let Some(reason) = is_quota_zero_or_paid_only_error(200, body) {
+            return ModelProbeStatus::PaidOnly { reason };
+        }
+        return ModelProbeStatus::VerifiedFree;
+    }
+
+    if let Some(reason) = is_quota_zero_or_paid_only_error(status, body) {
+        return ModelProbeStatus::PaidOnly { reason };
+    }
+
+    if status == 429 {
+        // Non-zero rate limit (`limit: 0` already matched above) means the model IS free-tier enabled.
+        return ModelProbeStatus::VerifiedFree;
+    }
+
+    let lower = body.to_ascii_lowercase();
+    if status == 403 {
+        if lower.contains("api key not valid") || lower.contains("api_key_invalid") {
+            return ModelProbeStatus::Inconclusive {
+                reason: truncate_reason(body, "HTTP 403: API key inválida"),
+            };
+        }
+        return ModelProbeStatus::PaidOnly {
+            reason: truncate_reason(body, "HTTP 403: modelo restringido o requiere plan de pago"),
+        };
+    }
+
+    ModelProbeStatus::Inconclusive {
+        reason: truncate_reason(body, &format!("HTTP {status}")),
     }
 }
 
@@ -1360,5 +1444,101 @@ mod tests {
         let filtered = filter_models(&ollama_models, &ModelFilterOptions::default());
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].model_id, "qwen2.5-coder:7b");
+    }
+
+    #[test]
+    fn normalize_reclassifies_legacy_cached_alphabetical_list_and_sorts_smartly() {
+        let mk_old_row = |model_id: &str| DiscoveredModel {
+            provider_id: String::from(PROVIDER_AI_STUDIO),
+            model_id: model_id.to_string(),
+            display_name: model_id.to_string(),
+            pricing: ModelPricingTier::FreeCandidate,
+            modality: ModelModality::ChatCode,
+            is_auto_alias: model_id == "antigravity-preview-latest",
+            is_legacy_or_snapshot: false,
+            capabilities: ModelCapabilities {
+                max_context_tokens: 1_000_000,
+                effective_tpm_cap: None,
+                supports_tools: true,
+                supports_json_schema: true,
+                supports_vision: true,
+            },
+            max_output_tokens: None,
+            input_cost_per_m: 0.0,
+            output_cost_per_m: 0.0,
+            verified_free: false,
+            paid_override_reason: None,
+        };
+
+        let mut stale_alphabetical = vec![
+            mk_old_row("antigravity-preview-latest"),
+            mk_old_row("deep-research-pro-preview-12-2025"),
+            mk_old_row("gemini-2.5-flash"),
+            mk_old_row("gemini-3.1-pro-preview-customtools"),
+            mk_old_row("gemini-3.8-flash"),
+            mk_old_row("gemini-flash-latest"),
+            mk_old_row("gemma-3n-e4b-it"),
+            mk_old_row("gemma-4-27b-it"),
+        ];
+
+        normalize_discovered_models(PROVIDER_AI_STUDIO, &mut stale_alphabetical);
+        let visible: Vec<&str> = filter_models(&stale_alphabetical, &ModelFilterOptions::default())
+            .into_iter()
+            .map(|m| m.model_id.as_str())
+            .collect();
+        assert_eq!(
+            visible,
+            vec![
+                "gemini-flash-latest",
+                "gemini-3.8-flash",
+                "gemma-4-27b-it",
+                "antigravity-preview-latest",
+            ]
+        );
+        assert!(!visible.contains(&"gemini-2.5-flash"));
+        assert!(!visible.contains(&"gemma-3n-e4b-it"));
+        assert!(!visible.contains(&"deep-research-pro-preview-12-2025"));
+        assert!(!visible.contains(&"gemini-3.1-pro-preview-customtools"));
+    }
+
+    #[test]
+    fn classify_probe_response_distinguishes_verified_free_paid_only_and_inconclusive() {
+        assert_eq!(
+            classify_probe_response(200, r#"{"candidates":[]}"#),
+            ModelProbeStatus::VerifiedFree
+        );
+        // 429 with rate limit > 0 confirms the model IS free-tier enabled.
+        assert_eq!(
+            classify_probe_response(
+                429,
+                r#"{"error":{"code":429,"message":"Rate limit exceeded, limit: 15"}}"#
+            ),
+            ModelProbeStatus::VerifiedFree
+        );
+        // 429 with limit: 0 is paid-only.
+        assert!(matches!(
+            classify_probe_response(
+                429,
+                r#"{"error":{"code":429,"message":"free_tier_requests, limit: 0"}}"#
+            ),
+            ModelProbeStatus::PaidOnly { .. }
+        ));
+        assert!(matches!(
+            classify_probe_response(402, "Payment required"),
+            ModelProbeStatus::PaidOnly { .. }
+        ));
+        assert!(matches!(
+            classify_probe_response(403, "Enable billing for this model"),
+            ModelProbeStatus::PaidOnly { .. }
+        ));
+        // Invalid API key must be Inconclusive, never wrongly marked PaidOnly.
+        assert!(matches!(
+            classify_probe_response(403, r#"{"error":{"message":"API key not valid"}}"#),
+            ModelProbeStatus::Inconclusive { .. }
+        ));
+        assert!(matches!(
+            classify_probe_response(503, "Service unavailable"),
+            ModelProbeStatus::Inconclusive { .. }
+        ));
     }
 }

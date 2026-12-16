@@ -109,6 +109,15 @@ pub enum UiEvent {
     EmergencyStopped { cancelled_approvals: usize },
     /// Updated catalog snapshot for one provider (live, SQLite cache, or offline fallback).
     CatalogUpdated { snapshot: ProviderCatalogSnapshot },
+    /// Progress and summary of lightweight per-key free-tier verification (`maxOutputTokens: 1`).
+    FreeVerificationStatus {
+        provider_id: String,
+        in_progress: bool,
+        checked: usize,
+        total: usize,
+        verified_free: usize,
+        marked_paid: usize,
+    },
     /// Combo health warnings when a combo references retired or paid-only models.
     ComboHealthWarnings {
         warnings: Vec<ComboSubstitutionWarning>,

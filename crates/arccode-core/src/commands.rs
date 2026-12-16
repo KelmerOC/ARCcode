@@ -138,6 +138,13 @@ impl CommandRegistry {
                 false,
             ),
             spec(
+                "models.verify_free",
+                "cmd.models.verify_free",
+                CommandCategory::Settings,
+                vec![FocusZone::Global],
+                false,
+            ),
+            spec(
                 "combo.apply_substitutions",
                 "cmd.combo.apply_substitutions",
                 CommandCategory::Settings,
