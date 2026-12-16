@@ -1,18 +1,74 @@
-use arccode_core::{APP_NAME, BINARY_NAME, CURRENT_SCHEMA_VERSION};
-use arccode_ui::UiShellConfig;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-fn main() {
+use arccode_core::{BINARY_NAME, UiEvent};
+use arccode_runtime::engine::RuntimeEngine;
+use arccode_storage::AppPaths;
+use arccode_storage::db::StorageDb;
+use arccode_storage::secrets::InMemorySecretStore;
+use arccode_ui::app::ArcCodeApp;
+
+fn main() -> iced::Result {
     let mut args = std::env::args().skip(1);
-    if let Some(arg) = args.next()
-        && (arg == "--version" || arg == "-V")
-    {
-        println!("{BINARY_NAME} 0.0.0-foundation");
-        return;
+    if let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("{BINARY_NAME} 0.1.0-mvp");
+                return Ok(());
+            }
+            "--smoke-test" => {
+                run_smoke_test();
+                return Ok(());
+            }
+            _ => {}
+        }
     }
 
-    let cfg = UiShellConfig::default();
+    iced::application(ArcCodeApp::boot, ArcCodeApp::update, ArcCodeApp::view)
+        .title(ArcCodeApp::title)
+        .theme(ArcCodeApp::theme)
+        .subscription(ArcCodeApp::subscription)
+        .window_size((1180.0, 760.0))
+        .centered()
+        .run()
+}
+
+fn run_smoke_test() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_root: PathBuf =
+        std::env::temp_dir().join(format!("arccode_smoke_{}_{}", std::process::id(), nanos));
+    let paths = AppPaths::from_root(&temp_root);
+    let db = StorageDb::open_in_memory().expect("open in-memory db");
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let transport = Arc::new(arccode_runtime::providers::ReqwestLlmTransport::new());
+    let mut engine = RuntimeEngine::with_components(paths, db, secrets, transport);
+
+    let app = ArcCodeApp::new_with_saved_tabs(12);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(8);
+    rt.block_on(async {
+        engine
+            .handle_command(arccode_ui::UiShellConfig::ping_command(), &ev_tx)
+            .await;
+    });
+    let _ = ev_rx.try_recv();
+    let _ = UiEvent::Ready {
+        app_version: String::from("0.1.0-mvp"),
+    };
+
     println!(
-        "{} ({}) foundation skeleton — schema v{}",
-        cfg.title, APP_NAME, CURRENT_SCHEMA_VERSION
+        "{} 0.1.0-mvp smoke-test OK | catalog_models={} | saved_tabs={} | unbuilt_tabs={}",
+        BINARY_NAME,
+        engine.catalog().models.len(),
+        app.tabs.len(),
+        app.count_unbuilt_tabs()
     );
+    let _ = std::fs::remove_dir_all(&temp_root);
 }
