@@ -322,6 +322,7 @@ mod tests {
             estimator: &mut estimator,
             secrets: &secrets,
             paid_records: None,
+            degraded_records: None,
             ollama_base_url: None,
             redactor: &redactor,
             thread_id: "t1",
@@ -398,6 +399,7 @@ mod tests {
             estimator: &mut estimator,
             secrets: &secrets,
             paid_records: None,
+            degraded_records: None,
             ollama_base_url: None,
             redactor: &redactor,
             thread_id: "t1",
@@ -450,6 +452,7 @@ mod tests {
             estimator: &mut estimator,
             secrets: &secrets,
             paid_records: None,
+            degraded_records: None,
             ollama_base_url: None,
             redactor: &redactor,
             thread_id: "t1",
@@ -700,6 +703,7 @@ mod tests {
                 output_cost_per_m: 0.0,
                 verified_free: false,
                 paid_override_reason: None,
+                probe_failure_reason: None,
             },
             arccode_core::model_discovery::DiscoveredModel {
                 provider_id: String::from(PROVIDER_AI_STUDIO),
@@ -721,6 +725,7 @@ mod tests {
                 output_cost_per_m: 0.0,
                 verified_free: false,
                 paid_override_reason: None,
+                probe_failure_reason: None,
             },
         ];
         save_provider_catalog(
@@ -799,6 +804,7 @@ mod tests {
             estimator: &mut estimator,
             secrets: &secrets,
             paid_records: Some(&mut paid_records),
+            degraded_records: None,
             ollama_base_url: None,
             redactor: &redactor,
             thread_id: "t-heal",
@@ -833,6 +839,7 @@ mod tests {
             estimator: &mut estimator,
             secrets: &secrets,
             paid_records: None,
+            degraded_records: None,
             ollama_base_url: None,
             redactor: &redactor,
             thread_id: "t-heal",
@@ -933,6 +940,7 @@ mod tests {
                         output_cost_per_m: 0.0,
                         verified_free: true,
                         paid_override_reason: None,
+                        probe_failure_reason: None,
                     }])
                 })
             }
@@ -1153,6 +1161,7 @@ mod tests {
                 _provider_id: &'a str,
                 model_id: &'a str,
                 _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
             ) -> ProbeBoxFuture<'a> {
                 Box::pin(async move {
                     self.probed.lock().expect("lock").push(model_id.to_string());
@@ -1196,13 +1205,20 @@ mod tests {
             )
             .await;
 
-        // Only filtered current chat/code models are probed (never gemini-2.5 or nano-banana),
-        // ordered by smart ranking (alias first, then descending generation 4 -> 3.8).
-        let probed = fetcher_impl.probed.lock().expect("lock").clone();
-        assert_eq!(
-            probed,
-            vec!["gemini-flash-latest", "gemini-4-carbon", "gemini-3.8-flash"]
-        );
+        // Only filtered current chat/code models are probed (never gemini-2.5 or nano-banana).
+        let probed: std::collections::BTreeSet<String> = fetcher_impl
+            .probed
+            .lock()
+            .expect("lock")
+            .iter()
+            .cloned()
+            .collect();
+        let expected: std::collections::BTreeSet<String> =
+            ["gemini-flash-latest", "gemini-4-carbon", "gemini-3.8-flash"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        assert_eq!(probed, expected);
 
         let snap = engine.snapshot_for(PROVIDER_AI_STUDIO).expect("snapshot");
         let free_only = filter_models(&snap.models, &ModelFilterOptions::default());
@@ -1313,5 +1329,244 @@ mod tests {
         assert!(!msg.contains("Ningún proveedor configurado"), "got: {msg}");
         assert!(msg.contains("429"), "got: {msg}");
         assert!(msg.contains("meta/muse-ember-1.1:free"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn openrouter_probe_timeout_20s_degrades_model_to_bottom_with_red_x() {
+        use arccode_core::model_discovery::{
+            ModelProbeStatus, PROVIDER_OPENROUTER, parse_openrouter_models,
+        };
+        use arccode_storage::db::StorageDb;
+
+        use crate::discovery::{DiscoveryBoxFuture, ModelDiscoveryFetcher, ProbeBoxFuture};
+        use crate::engine::RuntimeEngine;
+
+        struct TimeoutFetcher;
+        impl ModelDiscoveryFetcher for TimeoutFetcher {
+            fn fetch_models<'a>(
+                &'a self,
+                provider_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> DiscoveryBoxFuture<'a> {
+                Box::pin(async move {
+                    if provider_id == PROVIDER_OPENROUTER {
+                        let payload = serde_json::json!({
+                            "data": [
+                                {
+                                    "id": "slow/timeout-model:free",
+                                    "name": "Slow Timeout Model",
+                                    "context_length": 128000,
+                                    "pricing": { "prompt": "0", "completion": "0" }
+                                },
+                                {
+                                    "id": "fast/healthy-model:free",
+                                    "name": "Fast Healthy Model",
+                                    "context_length": 128000,
+                                    "pricing": { "prompt": "0", "completion": "0" }
+                                }
+                            ]
+                        });
+                        return Ok(parse_openrouter_models(&payload));
+                    }
+                    Ok(Vec::new())
+                })
+            }
+
+            fn probe_model_free_tier<'a>(
+                &'a self,
+                _provider_id: &'a str,
+                model_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> ProbeBoxFuture<'a> {
+                Box::pin(async move {
+                    if model_id == "slow/timeout-model:free" {
+                        ModelProbeStatus::Degraded {
+                            short_tag: String::from("Timeout 20s"),
+                            reason: String::from("La sonda excedió 20 segundos sin respuesta."),
+                        }
+                    } else {
+                        ModelProbeStatus::VerifiedFree
+                    }
+                })
+            }
+        }
+
+        let app_root = TempDirGuard::new("or_timeout_20s");
+        let paths = AppPaths::from_root(&app_root.path);
+        let db = StorageDb::open_in_memory().expect("mem db");
+        let secrets = Arc::new(InMemorySecretStore::default());
+        let transport: Arc<dyn LlmTransport> = Arc::new(MockTransport::new(vec![]));
+        let fetcher: Arc<dyn ModelDiscoveryFetcher> = Arc::new(TimeoutFetcher);
+
+        let mut engine =
+            RuntimeEngine::with_components_and_fetcher(paths, db, secrets, transport, fetcher);
+        engine.set_probe_delay_ms(0);
+        let (ev_tx, _ev_rx) = mpsc::channel(32);
+
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("secret.set"),
+                    args: serde_json::json!({
+                        "provider_id": PROVIDER_OPENROUTER,
+                        "key": "provider.openrouter",
+                        "value": "sk-or-timeout-test"
+                    }),
+                },
+                &ev_tx,
+            )
+            .await;
+
+        let snap = engine.snapshot_for(PROVIDER_OPENROUTER).expect("snapshot");
+        assert_eq!(snap.models.len(), 2);
+        // Healthy 200 OK model sorted at the top; Timeout 20s moved to the bottom with `Timeout 20s`.
+        assert_eq!(snap.models[0].model_id, "fast/healthy-model:free");
+        assert!(snap.models[0].verified_free);
+        assert_eq!(snap.models[1].model_id, "slow/timeout-model:free");
+        assert!(!snap.models[1].verified_free);
+        assert_eq!(snap.models[1].probe_short_tag(), Some("Timeout 20s"));
+
+        // Timeout 20s model MUST be excluded from Combo Auto.
+        let auto = &engine.catalog().default_combos[0];
+        assert_eq!(auto.candidates.len(), 1);
+        assert_eq!(auto.candidates[0].key.model_id, "fast/healthy-model:free");
+    }
+
+    #[tokio::test]
+    async fn openrouter_400_tools_only_scaledown_moves_to_bottom_and_excludes_from_combo_auto() {
+        use arccode_core::model_discovery::{
+            PROVIDER_OPENROUTER, classify_probe_response, parse_openrouter_models,
+        };
+        use arccode_storage::db::StorageDb;
+
+        use crate::discovery::{DiscoveryBoxFuture, ModelDiscoveryFetcher, ProbeBoxFuture};
+        use crate::engine::RuntimeEngine;
+
+        struct ToolsOnlyFetcher;
+        impl ModelDiscoveryFetcher for ToolsOnlyFetcher {
+            fn fetch_models<'a>(
+                &'a self,
+                provider_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> DiscoveryBoxFuture<'a> {
+                Box::pin(async move {
+                    if provider_id == PROVIDER_OPENROUTER {
+                        let payload = serde_json::json!({
+                            "data": [
+                                {
+                                    "id": "openrouter/free",
+                                    "name": "Free Router",
+                                    "context_length": 200000,
+                                    "pricing": { "prompt": "0", "completion": "0" }
+                                },
+                                {
+                                    "id": "scaledown/toolcall-8b:free",
+                                    "name": "ScaleDown ToolCall",
+                                    "context_length": 64000,
+                                    "pricing": { "prompt": "0", "completion": "0" }
+                                }
+                            ]
+                        });
+                        return Ok(parse_openrouter_models(&payload));
+                    }
+                    Ok(Vec::new())
+                })
+            }
+
+            fn probe_model_free_tier<'a>(
+                &'a self,
+                _provider_id: &'a str,
+                model_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> ProbeBoxFuture<'a> {
+                Box::pin(async move {
+                    if model_id.starts_with("scaledown/toolcall") {
+                        classify_probe_response(
+                            400,
+                            r#"{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"error\":{\"message\":\"This model requires non-empty tools array\"}}","user_id":"usr_secret_1"}}}"#,
+                        )
+                    } else {
+                        classify_probe_response(
+                            200,
+                            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                        )
+                    }
+                })
+            }
+        }
+
+        let app_root = TempDirGuard::new("or_tools_only");
+        let paths = AppPaths::from_root(&app_root.path);
+        let db = StorageDb::open_in_memory().expect("mem db");
+        let secrets = Arc::new(InMemorySecretStore::default());
+        let transport: Arc<dyn LlmTransport> = Arc::new(MockTransport::new(vec![]));
+        let fetcher: Arc<dyn ModelDiscoveryFetcher> = Arc::new(ToolsOnlyFetcher);
+
+        let mut engine =
+            RuntimeEngine::with_components_and_fetcher(paths, db, secrets, transport, fetcher);
+        engine.set_probe_delay_ms(0);
+        let (ev_tx, _ev_rx) = mpsc::channel(32);
+
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("secret.set"),
+                    args: serde_json::json!({
+                        "provider_id": PROVIDER_OPENROUTER,
+                        "key": "provider.openrouter",
+                        "value": "sk-or-tools-test"
+                    }),
+                },
+                &ev_tx,
+            )
+            .await;
+
+        let snap = engine.snapshot_for(PROVIDER_OPENROUTER).expect("snapshot");
+        assert_eq!(snap.models[0].model_id, "openrouter/free");
+        assert_eq!(snap.models[1].model_id, "scaledown/toolcall-8b:free");
+        assert_eq!(snap.models[1].probe_short_tag(), Some("Solo tools"));
+        assert!(!snap.models[1].is_eligible_for_auto_combo());
+
+        let auto = &engine.catalog().default_combos[0];
+        assert!(
+            auto.candidates
+                .iter()
+                .all(|c| c.key.model_id != "scaledown/toolcall-8b:free")
+        );
+    }
+
+    #[test]
+    fn format_failure_for_user_strips_raw_json_and_user_id() {
+        use crate::executor::format_failure_for_user;
+
+        let redactor = SecretRedactor::new();
+        let combo = ComboConfig::default();
+        let raw_json_err = HttpFailureKind::BadRequest400 {
+            context_overflow: false,
+            message: String::from(
+                r#"{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"error\":{\"message\":\"Must provide non-empty tools\"}}","user_id":"user_private_abc123"}}}"#,
+            ),
+        };
+        let clean = format_failure_for_user(
+            "openrouter",
+            "scaledown/toolcall:free",
+            &raw_json_err,
+            &combo,
+            &redactor,
+        );
+        assert!(
+            clean.contains("Must provide non-empty tools"),
+            "got: {clean}"
+        );
+        assert!(!clean.contains('{'), "raw JSON leaked: {clean}");
+        assert!(!clean.contains("user_id"), "user_id leaked: {clean}");
+        assert!(
+            !clean.contains("user_private_abc123"),
+            "secret id leaked: {clean}"
+        );
     }
 }

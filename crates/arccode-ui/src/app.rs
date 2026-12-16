@@ -774,6 +774,7 @@ impl ArcCodeApp {
         };
 
         self.draft_dirty = false;
+        self.notice_banner = None;
 
         let preflight_error: Option<String> = if self.selected_provider != ProviderChoice::AutoCombo
         {
@@ -815,13 +816,12 @@ impl ArcCodeApp {
                 built.is_thinking = false;
                 built.messages.push(ChatEntry {
                     author: String::from("Error"),
-                    body: err_msg.clone(),
+                    body: err_msg,
                     is_user: false,
                     is_error: true,
                 });
             }
             self.is_streaming = false;
-            self.notice_banner = Some(err_msg);
             return;
         }
 
@@ -847,13 +847,12 @@ impl ArcCodeApp {
                 built.is_thinking = false;
                 built.messages.push(ChatEntry {
                     author: String::from("Error"),
-                    body: msg.clone(),
+                    body: msg,
                     is_user: false,
                     is_error: true,
                 });
             }
             self.is_streaming = false;
-            self.notice_banner = Some(msg);
             return;
         }
 
@@ -914,11 +913,29 @@ impl ArcCodeApp {
                             m.paid_override_reason = Some(reason.clone());
                         }
                     }
+                    normalize_discovered_models(&provider_id, &mut snap.models);
                 }
                 self.recompute_model_options();
                 self.notice_banner = Some(format!(
                     "'{model_id}' ({provider_id}) marcó cuota 0 / Solo pago y fue omitido de los combos gratuitos."
                 ));
+            }
+            UiEvent::ModelProbeDegraded {
+                provider_id,
+                model_id,
+                short_tag,
+                reason,
+            } => {
+                if let Some(snap) = self.provider_catalogs.get_mut(&provider_id) {
+                    for m in &mut snap.models {
+                        if m.model_id == model_id {
+                            m.verified_free = false;
+                            m.probe_failure_reason = Some(format!("{short_tag} · {reason}"));
+                        }
+                    }
+                    normalize_discovered_models(&provider_id, &mut snap.models);
+                }
+                self.recompute_model_options();
             }
             UiEvent::ProviderStatusUpdated {
                 configured_providers,
@@ -1038,6 +1055,7 @@ impl ArcCodeApp {
             }
             UiEvent::ErrorOccurred { thread_id, message } => {
                 self.is_streaming = false;
+                let has_thread = thread_id.is_some();
                 let target_idx = thread_id
                     .as_deref()
                     .and_then(|tid| self.tabs.iter().position(|t| t.id == tid))
@@ -1055,7 +1073,12 @@ impl ArcCodeApp {
                         is_error: true,
                     });
                 }
-                self.notice_banner = Some(message);
+                // Never repeat thread chat errors in both the red chat card and the bottom notice bar.
+                if has_thread {
+                    self.notice_banner = None;
+                } else {
+                    self.notice_banner = Some(message);
+                }
             }
         }
     }
@@ -1078,7 +1101,7 @@ impl ArcCodeApp {
     }
 }
 
-/// Formats a [`DiscoveredModel`] for display in selectors, highlighting auto-updating aliases.
+/// Formats a [`DiscoveredModel`] for display in selectors (`✓ Gratis`, `✕ <motivo>`, `Solo pago`).
 pub fn format_model_option(m: &DiscoveredModel) -> String {
     let ctx = if m.capabilities.max_context_tokens >= 1_000_000 {
         format!("{}M", m.capabilities.max_context_tokens / 1_000_000)
@@ -1088,10 +1111,13 @@ pub fn format_model_option(m: &DiscoveredModel) -> String {
         format!("{}", m.capabilities.max_context_tokens)
     };
     let alias_prefix = if m.is_auto_alias { "★ " } else { "" };
+    if let Some(short_tag) = m.probe_short_tag() {
+        return format!("{alias_prefix}{} · {ctx} · ✕ {short_tag}", m.model_id);
+    }
     let tier_tag = match m.pricing {
         ModelPricingTier::FreeConfirmed => {
             if m.verified_free {
-                "Gratis (verificado)"
+                "✓ Gratis"
             } else {
                 "gratis"
             }

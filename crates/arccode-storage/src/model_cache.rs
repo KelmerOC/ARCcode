@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use arccode_core::guard::ModelCapabilities;
 use arccode_core::model_discovery::{
-    CatalogSource, DiscoveredModel, ModelModality, ModelPricingTier, ProviderCatalogSnapshot,
-    normalize_discovered_models,
+    CatalogSource, DiscoveredModel, ModelModality, ModelPricingTier, ModelProbeStatus,
+    ProviderCatalogSnapshot, normalize_discovered_models,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -17,12 +17,13 @@ use crate::db::StorageDb;
 pub const DEFAULT_CACHE_TTL_MS: i64 = 6 * 60 * 60 * 1_000;
 
 /// Cache format version; bumping invalidates older pre-filtered/unsorted SQLite snapshots.
-pub const MODEL_CACHE_VERSION: i64 = 2;
+pub const MODEL_CACHE_VERSION: i64 = 3;
 
-/// Stored per-key verification status for models whose listing endpoint omits free vs. paid tier.
+/// Stored per-key verification status for models across all providers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyVerificationEntry {
     VerifiedFree,
+    Degraded { short_tag: String, reason: String },
     PaidOnly(String),
 }
 
@@ -189,6 +190,7 @@ pub fn load_provider_catalog(
             output_cost_per_m,
             verified_free: verified_free != 0,
             paid_override_reason: None,
+            probe_failure_reason: None,
         })
     })?;
 
@@ -201,11 +203,18 @@ pub fn load_provider_catalog(
                     model.pricing = ModelPricingTier::FreeConfirmed;
                     model.verified_free = true;
                     model.paid_override_reason = None;
+                    model.probe_failure_reason = None;
+                }
+                KeyVerificationEntry::Degraded { short_tag, reason } => {
+                    model.verified_free = false;
+                    model.paid_override_reason = None;
+                    model.probe_failure_reason = Some(format!("{short_tag} · {reason}"));
                 }
                 KeyVerificationEntry::PaidOnly(reason) => {
                     model.pricing = ModelPricingTier::PaidOnly;
                     model.verified_free = false;
                     model.paid_override_reason = Some(reason.clone());
+                    model.probe_failure_reason = None;
                 }
             }
         }
@@ -213,6 +222,7 @@ pub fn load_provider_catalog(
             model.pricing = ModelPricingTier::PaidOnly;
             model.verified_free = false;
             model.paid_override_reason = Some(reason.clone());
+            model.probe_failure_reason = None;
         }
         models.push(model);
     }
@@ -310,22 +320,29 @@ pub fn load_paid_overrides_map(
     Ok(map)
 }
 
-/// Persists a per-key verification result (`VerifiedFree` or `PaidOnly`) in `model_key_verifications`
+/// Persists a [`ModelProbeStatus`] verification/degradation result in `model_key_verifications`
 /// and keeps `model_paid_overrides` synchronized for `key_fingerprint`.
-pub fn save_model_verification(
+pub fn save_model_probe_outcome(
     db: &StorageDb,
     provider_id: &str,
     model_id: &str,
     key_fingerprint: &str,
-    is_free: bool,
-    reason: Option<&str>,
+    status: &ModelProbeStatus,
     now_ms: i64,
 ) -> Result<(), StorageError> {
-    let tier = if is_free {
-        "verified_free"
-    } else {
-        "paid_only"
+    let (tier, reason, is_paid) = match status {
+        ModelProbeStatus::VerifiedFree => (String::from("verified_free"), None, false),
+        ModelProbeStatus::Degraded { short_tag, reason } => (
+            format!("degraded:{short_tag}"),
+            Some(reason.as_str()),
+            false,
+        ),
+        ModelProbeStatus::PaidOnly { reason } => {
+            (String::from("paid_only"), Some(reason.as_str()), true)
+        }
+        ModelProbeStatus::Inconclusive { .. } => return Ok(()),
     };
+
     db.conn().execute(
         r#"
         INSERT INTO model_key_verifications (
@@ -339,12 +356,7 @@ pub fn save_model_verification(
         params![provider_id, model_id, key_fingerprint, tier, reason, now_ms],
     )?;
 
-    if is_free {
-        db.conn().execute(
-            "DELETE FROM model_paid_overrides WHERE provider_id = ?1 AND model_id = ?2 AND key_fingerprint = ?3",
-            params![provider_id, model_id, key_fingerprint],
-        )?;
-    } else {
+    if is_paid {
         mark_model_paid_only(
             db,
             provider_id,
@@ -353,8 +365,34 @@ pub fn save_model_verification(
             reason.unwrap_or("Solo pago"),
             now_ms,
         )?;
+    } else {
+        db.conn().execute(
+            "DELETE FROM model_paid_overrides WHERE provider_id = ?1 AND model_id = ?2 AND key_fingerprint = ?3",
+            params![provider_id, model_id, key_fingerprint],
+        )?;
     }
     Ok(())
+}
+
+/// Persists a per-key verification result (`VerifiedFree` or `PaidOnly`) in `model_key_verifications`
+/// and keeps `model_paid_overrides` synchronized for `key_fingerprint`.
+pub fn save_model_verification(
+    db: &StorageDb,
+    provider_id: &str,
+    model_id: &str,
+    key_fingerprint: &str,
+    is_free: bool,
+    reason: Option<&str>,
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    let status = if is_free {
+        ModelProbeStatus::VerifiedFree
+    } else {
+        ModelProbeStatus::PaidOnly {
+            reason: String::from(reason.unwrap_or("Solo pago")),
+        }
+    };
+    save_model_probe_outcome(db, provider_id, model_id, key_fingerprint, &status, now_ms)
 }
 
 /// Loads all per-key verification entries currently stored for `(provider_id, key_fingerprint)`.
@@ -378,6 +416,11 @@ pub fn load_key_verifications_map(
         let (model_id, tier, reason) = item?;
         let entry = if tier == "verified_free" {
             KeyVerificationEntry::VerifiedFree
+        } else if let Some(short_tag) = tier.strip_prefix("degraded:") {
+            KeyVerificationEntry::Degraded {
+                short_tag: short_tag.to_string(),
+                reason: reason.unwrap_or_else(|| short_tag.to_string()),
+            }
         } else {
             KeyVerificationEntry::PaidOnly(reason.unwrap_or_else(|| String::from("Solo pago")))
         };

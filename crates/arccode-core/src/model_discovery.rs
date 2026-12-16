@@ -77,6 +77,28 @@ pub struct DiscoveredModel {
     pub output_cost_per_m: f64,
     pub verified_free: bool,
     pub paid_override_reason: Option<String>,
+    /// Non-empty when a live probe or real chat turn failed (`Timeout 20s`, `429`, `Solo tools`, `Error`).
+    /// Moves the model to the bottom of selectors (`✕`) and excludes it from `Combo Auto`.
+    #[serde(default)]
+    pub probe_failure_reason: Option<String>,
+}
+
+impl DiscoveredModel {
+    /// Returns the short failure tag (`Timeout 20s`, `429`, `Solo tools`, `Error`) if degraded.
+    pub fn probe_short_tag(&self) -> Option<&str> {
+        self.probe_failure_reason
+            .as_deref()
+            .map(|r| r.split(" · ").next().unwrap_or(r).trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` when this model is eligible for inclusion in `Combo Auto (Tier 1)`.
+    pub fn is_eligible_for_auto_combo(&self) -> bool {
+        self.modality == ModelModality::ChatCode
+            && !self.is_legacy_or_snapshot
+            && self.pricing != ModelPricingTier::PaidOnly
+            && self.probe_failure_reason.is_none()
+    }
 }
 
 /// Filter options applied to model selectors.
@@ -506,6 +528,7 @@ pub fn parse_openrouter_models(payload: &serde_json::Value) -> Vec<DiscoveredMod
             output_cost_per_m,
             verified_free: is_free,
             paid_override_reason: None,
+            probe_failure_reason: None,
         });
     }
 
@@ -587,6 +610,7 @@ pub fn parse_ai_studio_models(payload: &serde_json::Value) -> Vec<DiscoveredMode
             output_cost_per_m: 0.0,
             verified_free: false,
             paid_override_reason: None,
+            probe_failure_reason: None,
         });
     }
 
@@ -649,6 +673,7 @@ pub fn parse_cerebras_models(payload: &serde_json::Value) -> Vec<DiscoveredModel
             output_cost_per_m: 0.0,
             verified_free: true,
             paid_override_reason: None,
+            probe_failure_reason: None,
         });
     }
 
@@ -697,6 +722,7 @@ pub fn parse_ollama_tags(payload: &serde_json::Value) -> Vec<DiscoveredModel> {
             output_cost_per_m: 0.0,
             verified_free: true,
             paid_override_reason: None,
+            probe_failure_reason: None,
         });
     }
 
@@ -713,6 +739,12 @@ pub fn normalize_discovered_models(provider_id: &str, models: &mut [DiscoveredMo
             m.modality = classify_model_modality(&m.model_id, &m.display_name, &[]);
         }
         m.is_auto_alias = is_auto_updating_alias(provider_id, &m.model_id);
+        if m.pricing == ModelPricingTier::PaidOnly {
+            m.verified_free = false;
+        }
+        if m.probe_failure_reason.is_some() {
+            m.verified_free = false;
+        }
     }
 
     if provider_id == PROVIDER_AI_STUDIO {
@@ -782,6 +814,10 @@ pub fn sort_discovered_models(models: &mut [DiscoveredModel]) {
         let b_legacy = b.is_legacy_or_snapshot;
         let a_paid = a.pricing == ModelPricingTier::PaidOnly;
         let b_paid = b.pricing == ModelPricingTier::PaidOnly;
+        let a_degraded = a.probe_failure_reason.is_some();
+        let b_degraded = b.probe_failure_reason.is_some();
+        let a_unverified = !(a.verified_free && !a_degraded && !a_paid);
+        let b_unverified = !(b.verified_free && !b_degraded && !b_paid);
         let a_alias_rank = recommended_alias_rank(&a.provider_id, &a.model_id);
         let b_alias_rank = recommended_alias_rank(&b.provider_id, &b.model_id);
 
@@ -789,6 +825,8 @@ pub fn sort_discovered_models(models: &mut [DiscoveredModel]) {
             .cmp(&b_non_chat)
             .then_with(|| a_legacy.cmp(&b_legacy))
             .then_with(|| a_paid.cmp(&b_paid))
+            .then_with(|| a_degraded.cmp(&b_degraded))
+            .then_with(|| a_unverified.cmp(&b_unverified))
             .then_with(|| a_alias_rank.cmp(&b_alias_rank))
             .then_with(|| a.pricing.cmp(&b.pricing))
             .then_with(|| family_rank(&a.model_id).cmp(&family_rank(&b.model_id)))
@@ -827,22 +865,145 @@ fn stability_rank(model_id: &str) -> u8 {
     }
 }
 
-/// Classification outcome of a lightweight per-key free-tier probe (`maxOutputTokens: 1`).
+/// Classification outcome of a lightweight per-key free-tier probe (`max_tokens: 1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelProbeStatus {
-    /// Confirmed usable on this key (`200` without billing error, or `429` with free quota > 0).
+    /// Confirmed `200 OK` within 20 s without billing/embedded error.
     VerifiedFree,
     /// Requires a paid plan / credits or has `limit: 0` on free tier.
     PaidOnly { reason: String },
-    /// Network, invalid-key, or transient error; preserve candidate state without downgrading.
+    /// Failed probe or runtime (`Timeout 20s`, `429`, `5xx`, `400 Solo tools`, etc.):
+    /// moved to the bottom with `✕` and excluded from `Combo Auto` until manual refresh.
+    Degraded { short_tag: String, reason: String },
+    /// Network/auth config error (`401`, missing key); preserve neutral state without downgrading.
     Inconclusive { reason: String },
 }
 
-/// Classifies a lightweight verification probe (`POST :generateContent` with `maxOutputTokens: 1`).
+/// Detects HTTP 400 / embedded errors indicating a model requires non-empty `tools` and cannot handle plain chat.
+pub fn is_tools_only_chat_error(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    (lower.contains("tool") || lower.contains("function_call"))
+        && (lower.contains("non-empty")
+            || lower.contains("must provide")
+            || lower.contains("required")
+            || lower.contains("empty")
+            || lower.contains("toolcall")
+            || lower.contains("not support plain chat")
+            || lower.contains("only supports tool"))
+}
+
+/// Extracts clean `error.message` (or nested `metadata.raw` message) from upstream JSON error payloads,
+/// stripping raw JSON braces and sensitive/noisy metadata like `user_id`.
+pub fn sanitize_provider_error_text(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::from(fallback);
+    }
+
+    let json_slice = trimmed
+        .find('{')
+        .and_then(|start| trimmed.rfind('}').map(|end| (start, end)))
+        .filter(|(s, e)| e >= s)
+        .map(|(s, e)| &trimmed[s..=e]);
+
+    let extracted = json_slice
+        .and_then(|js| serde_json::from_str::<serde_json::Value>(js).ok())
+        .and_then(|val| extract_clean_json_error_message(&val))
+        .unwrap_or_else(|| trimmed.to_string());
+
+    let stripped = strip_user_id_fragments(&extracted);
+    let clean = stripped.trim();
+    if clean.is_empty() {
+        String::from(fallback)
+    } else {
+        clean.chars().take(180).collect()
+    }
+}
+
+fn extract_clean_json_error_message(val: &serde_json::Value) -> Option<String> {
+    if let Some(err) = val.get("error") {
+        if let Some(msg) = err.as_str() {
+            return Some(msg.to_string());
+        }
+        let top_msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(raw_meta) = err
+            .get("metadata")
+            .and_then(|m| m.get("raw"))
+            .and_then(|r| r.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(inner_json) = serde_json::from_str::<serde_json::Value>(raw_meta)
+                && let Some(inner_msg) = extract_clean_json_error_message(&inner_json)
+            {
+                return Some(inner_msg);
+            }
+            if top_msg.is_none_or(|m| m.eq_ignore_ascii_case("Provider returned error")) {
+                return Some(raw_meta.to_string());
+            }
+        }
+
+        if let Some(msg) = top_msg {
+            return Some(msg.to_string());
+        }
+    }
+
+    val.get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn strip_user_id_fragments(input: &str) -> String {
+    let mut out = input.replace(['\r', '\n'], " ");
+    for marker in ["\"user_id\"", "user_id"] {
+        while let Some(idx) = out.to_ascii_lowercase().find(marker) {
+            let before = out[..idx].trim_end_matches([' ', ',', ';', '|', '"']);
+            let after_marker = &out[idx + marker.len()..];
+            let rest = after_marker
+                .trim_start_matches([':', '=', ' ', '"'])
+                .split_once([',', '}', ']', ';'])
+                .map(|(_, tail)| tail.trim_start())
+                .unwrap_or("");
+            out = if before.is_empty() {
+                rest.to_string()
+            } else if rest.is_empty() {
+                before.to_string()
+            } else {
+                format!("{before} {rest}")
+            };
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Classifies a lightweight verification probe (`max_tokens: 1` / `maxOutputTokens: 1`, <= 20 s).
 pub fn classify_probe_response(status: u16, body: &str) -> ModelProbeStatus {
+    let clean = sanitize_provider_error_text(body, &format!("HTTP {status}"));
+
     if status == 200 {
         if let Some(reason) = is_quota_zero_or_paid_only_error(200, body) {
             return ModelProbeStatus::PaidOnly { reason };
+        }
+        if let Some((_code, err_msg)) = crate::router::detect_embedded_200_error(
+            &serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+        ) {
+            let sanitized = sanitize_provider_error_text(&err_msg, &err_msg);
+            let short_tag = if is_tools_only_chat_error(&sanitized) {
+                String::from("Solo tools")
+            } else {
+                String::from("Error")
+            };
+            return ModelProbeStatus::Degraded {
+                short_tag,
+                reason: sanitized,
+            };
         }
         return ModelProbeStatus::VerifiedFree;
     }
@@ -852,24 +1013,55 @@ pub fn classify_probe_response(status: u16, body: &str) -> ModelProbeStatus {
     }
 
     if status == 429 {
-        // Non-zero rate limit (`limit: 0` already matched above) means the model IS free-tier enabled.
-        return ModelProbeStatus::VerifiedFree;
+        return ModelProbeStatus::Degraded {
+            short_tag: String::from("429"),
+            reason: sanitize_provider_error_text(body, "Límite temporal HTTP 429"),
+        };
+    }
+
+    if status == 400 {
+        let short_tag = if is_tools_only_chat_error(body) {
+            String::from("Solo tools")
+        } else {
+            String::from("Error")
+        };
+        return ModelProbeStatus::Degraded {
+            short_tag,
+            reason: clean,
+        };
+    }
+
+    if status == 404 || is_model_retired_or_not_found(status, body) {
+        return ModelProbeStatus::Degraded {
+            short_tag: String::from("Error"),
+            reason: clean,
+        };
     }
 
     let lower = body.to_ascii_lowercase();
     if status == 403 {
         if lower.contains("api key not valid") || lower.contains("api_key_invalid") {
             return ModelProbeStatus::Inconclusive {
-                reason: truncate_reason(body, "HTTP 403: API key inválida"),
+                reason: truncate_reason(&clean, "HTTP 403: API key inválida"),
             };
         }
         return ModelProbeStatus::PaidOnly {
-            reason: truncate_reason(body, "HTTP 403: modelo restringido o requiere plan de pago"),
+            reason: truncate_reason(
+                &clean,
+                "HTTP 403: modelo restringido o requiere plan de pago",
+            ),
+        };
+    }
+
+    if status >= 500 {
+        return ModelProbeStatus::Degraded {
+            short_tag: String::from("Error"),
+            reason: clean,
         };
     }
 
     ModelProbeStatus::Inconclusive {
-        reason: truncate_reason(body, &format!("HTTP {status}")),
+        reason: truncate_reason(&clean, &format!("HTTP {status}")),
     }
 }
 
@@ -1468,6 +1660,7 @@ mod tests {
             output_cost_per_m: 0.0,
             verified_free: false,
             paid_override_reason: None,
+            probe_failure_reason: None,
         };
 
         let mut stale_alphabetical = vec![
@@ -1502,19 +1695,28 @@ mod tests {
     }
 
     #[test]
-    fn classify_probe_response_distinguishes_verified_free_paid_only_and_inconclusive() {
+    fn classify_probe_response_distinguishes_verified_paid_degraded_and_sanitizes_json() {
         assert_eq!(
             classify_probe_response(200, r#"{"candidates":[]}"#),
             ModelProbeStatus::VerifiedFree
         );
-        // 429 with rate limit > 0 confirms the model IS free-tier enabled.
-        assert_eq!(
+        // 429 with rate limit > 0 now degrades the model to the bottom (`✕ 429`).
+        assert!(matches!(
             classify_probe_response(
                 429,
                 r#"{"error":{"code":429,"message":"Rate limit exceeded, limit: 15"}}"#
             ),
-            ModelProbeStatus::VerifiedFree
-        );
+            ModelProbeStatus::Degraded { ref short_tag, .. } if short_tag == "429"
+        ));
+        // 400 incompatible with plain chat (e.g. scaledown/toolcall requiring non-empty tools) -> Solo tools.
+        assert!(matches!(
+            classify_probe_response(
+                400,
+                r#"{"error":{"message":"scaledown/toolcall requires non-empty tools","user_id":"usr_secret_123"}}"#
+            ),
+            ModelProbeStatus::Degraded { ref short_tag, ref reason }
+                if short_tag == "Solo tools" && !reason.contains("user_id") && !reason.contains('{')
+        ));
         // 429 with limit: 0 is paid-only.
         assert!(matches!(
             classify_probe_response(
@@ -1531,14 +1733,26 @@ mod tests {
             classify_probe_response(403, "Enable billing for this model"),
             ModelProbeStatus::PaidOnly { .. }
         ));
-        // Invalid API key must be Inconclusive, never wrongly marked PaidOnly.
+        // Invalid API key / 401 must be Inconclusive, never wrongly marked PaidOnly.
         assert!(matches!(
             classify_probe_response(403, r#"{"error":{"message":"API key not valid"}}"#),
             ModelProbeStatus::Inconclusive { .. }
         ));
         assert!(matches!(
-            classify_probe_response(503, "Service unavailable"),
+            classify_probe_response(401, "Missing API key"),
             ModelProbeStatus::Inconclusive { .. }
         ));
+        assert!(matches!(
+            classify_probe_response(503, "Service unavailable"),
+            ModelProbeStatus::Degraded { ref short_tag, .. } if short_tag == "Error"
+        ));
+
+        let sanitized = sanitize_provider_error_text(
+            r#"{"error":{"message":"Upstream rate limit reached","metadata":{"user_id":"user_xyz","provider_name":"OpenRouter"}}}"#,
+            "fallback",
+        );
+        assert_eq!(sanitized, "Upstream rate limit reached");
+        assert!(!sanitized.contains("user_id"));
+        assert!(!sanitized.contains('{'));
     }
 }

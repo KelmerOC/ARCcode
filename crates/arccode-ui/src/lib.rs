@@ -215,6 +215,7 @@ mod tests {
                     output_cost_per_m: 0.0,
                     verified_free: false,
                     paid_override_reason: None,
+                    probe_failure_reason: None,
                 },
                 DiscoveredModel {
                     provider_id: String::from(PROVIDER_AI_STUDIO),
@@ -236,6 +237,7 @@ mod tests {
                     output_cost_per_m: 0.0,
                     verified_free: false,
                     paid_override_reason: None,
+                    probe_failure_reason: None,
                 },
                 DiscoveredModel {
                     provider_id: String::from(PROVIDER_AI_STUDIO),
@@ -257,6 +259,7 @@ mod tests {
                     output_cost_per_m: 0.0,
                     verified_free: false,
                     paid_override_reason: None,
+                    probe_failure_reason: None,
                 },
             ],
             updated_at_ms: 10_000,
@@ -324,6 +327,10 @@ mod tests {
         )));
         let _ = app.update(Message::SendPrompt);
         assert!(!app.is_streaming);
+        assert!(
+            app.notice_banner.is_none(),
+            "error must not duplicate into notice_banner"
+        );
         if let TabState::Built(built) = &app.active_tab().state {
             assert!(!built.is_thinking);
             assert_eq!(built.messages.len(), 2);
@@ -333,16 +340,21 @@ mod tests {
             panic!("active tab must be built");
         }
 
-        // Runtime ErrorOccurred always clears thinking/streaming and appends visible error card.
+        // Runtime ErrorOccurred always clears thinking/streaming and appends visible error card without duplicating in bottom bar.
         if let TabState::Built(built) = &mut app.active_tab_mut().state {
             built.is_thinking = true;
         }
         app.is_streaming = true;
+        app.notice_banner = Some(String::from("Aviso previo"));
         let _ = app.update(Message::RuntimeEvent(UiEvent::ErrorOccurred {
             thread_id: Some(app.active_tab().id.clone()),
             message: String::from("Cuota temporal 429 agotada"),
         }));
         assert!(!app.is_streaming);
+        assert!(
+            app.notice_banner.is_none(),
+            "thread error must not duplicate in bottom notice_banner"
+        );
         if let TabState::Built(built) = &app.active_tab().state {
             assert!(!built.is_thinking);
             assert!(built.messages.last().expect("error card").is_error);
@@ -429,6 +441,7 @@ mod tests {
                 output_cost_per_m: 0.0,
                 verified_free,
                 paid_override_reason: None,
+                probe_failure_reason: None,
             };
 
         let snapshot = ProviderCatalogSnapshot {
@@ -457,8 +470,19 @@ mod tests {
         let _ = app.update(Message::RuntimeEvent(UiEvent::CatalogUpdated { snapshot }));
         assert_eq!(app.model_options.len(), 2);
         assert_eq!(app.model_options[0].model_id, "gemini-flash-latest");
-        assert!(app.model_options[0].label.contains("Gratis (verificado)"));
+        assert!(app.model_options[0].label.contains("✓ Gratis"));
         assert_eq!(app.model_options[1].model_id, "antigravity-preview-latest");
+
+        // Live ModelProbeDegraded moves the failed model to the bottom with `✕`.
+        let _ = app.update(Message::RuntimeEvent(UiEvent::ModelProbeDegraded {
+            provider_id: String::from(PROVIDER_AI_STUDIO),
+            model_id: String::from("gemini-flash-latest"),
+            short_tag: String::from("Timeout 20s"),
+            reason: String::from("La sonda excedió 20 segundos"),
+        }));
+        assert_eq!(app.model_options[0].model_id, "antigravity-preview-latest");
+        assert_eq!(app.model_options[1].model_id, "gemini-flash-latest");
+        assert!(app.model_options[1].label.contains("✕ Timeout 20s"));
 
         let paid_label = format_model_option(&mk_raw(
             "gemini-4-carbon",

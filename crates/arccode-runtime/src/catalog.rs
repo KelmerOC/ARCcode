@@ -122,7 +122,10 @@ pub fn rebuild_auto_combo_from_snapshots(
             continue;
         }
 
-        let filtered = filter_models(&snap.models, &filter);
+        let filtered: Vec<_> = filter_models(&snap.models, &filter)
+            .into_iter()
+            .filter(|m| m.is_eligible_for_auto_combo())
+            .collect();
         for (idx, model) in filtered.into_iter().take(2).enumerate() {
             candidates.push(ComboCandidate {
                 key: CandidateKey {

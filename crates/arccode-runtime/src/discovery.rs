@@ -20,6 +20,9 @@ use arccode_storage::model_cache::{
 
 use crate::providers::with_json_body;
 
+/// Strict per-probe timeout (`20 s`). Models exceeding this are marked `✕ Timeout 20s`.
+pub const PROBE_TIMEOUT_SECS: u64 = 20;
+
 pub type DiscoveryBoxFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<DiscoveredModel>, String>> + Send + 'a>>;
 
@@ -34,17 +37,18 @@ pub trait ModelDiscoveryFetcher: Send + Sync {
         base_url: Option<&'a str>,
     ) -> DiscoveryBoxFuture<'a>;
 
-    /// Executes a lightweight single-token probe (`maxOutputTokens: 1`) to verify whether
-    /// `model_id` is enabled on the caller's free-tier key or requires a paid plan.
+    /// Executes a lightweight single-token chat probe (`max_tokens: 1` / `maxOutputTokens: 1`, `<= 20 s`)
+    /// to verify whether `model_id` responds `200 OK` on the caller's credentials.
     fn probe_model_free_tier<'a>(
         &'a self,
         _provider_id: &'a str,
         _model_id: &'a str,
         _api_key: Option<&'a str>,
+        _base_url: Option<&'a str>,
     ) -> ProbeBoxFuture<'a> {
         Box::pin(async move {
             ModelProbeStatus::Inconclusive {
-                reason: String::from("Verificación por sonda no aplicable a este proveedor"),
+                reason: String::from("Sonda no implementada"),
             }
         })
     }
@@ -55,6 +59,7 @@ pub trait ModelDiscoveryFetcher: Send + Sync {
 pub struct ReqwestDiscoveryFetcher {
     cloud_client: reqwest::Client,
     local_client: reqwest::Client,
+    probe_client: reqwest::Client,
 }
 
 impl Default for ReqwestDiscoveryFetcher {
@@ -73,9 +78,14 @@ impl ReqwestDiscoveryFetcher {
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let probe_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             cloud_client,
             local_client,
+            probe_client,
         }
     }
 
@@ -213,6 +223,28 @@ impl ReqwestDiscoveryFetcher {
 }
 
 impl ReqwestDiscoveryFetcher {
+    async fn execute_probe_request(&self, req: reqwest::RequestBuilder) -> ModelProbeStatus {
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let body = resp.text().await.unwrap_or_default();
+                classify_probe_response(status, &body)
+            }
+            Err(err) => {
+                if err.is_timeout() {
+                    ModelProbeStatus::Degraded {
+                        short_tag: String::from("Timeout 20s"),
+                        reason: String::from("La sonda excedió 20 segundos sin respuesta."),
+                    }
+                } else {
+                    ModelProbeStatus::Inconclusive {
+                        reason: format!("Error de red al sondear: {err}"),
+                    }
+                }
+            }
+        }
+    }
+
     async fn probe_ai_studio_model(
         &self,
         model_id: &str,
@@ -232,19 +264,42 @@ impl ReqwestDiscoveryFetcher {
             "generationConfig": { "maxOutputTokens": 1 }
         });
         let req = with_json_body(
-            self.cloud_client.post(url).header("x-goog-api-key", key),
+            self.probe_client.post(url).header("x-goog-api-key", key),
             &payload,
         );
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                classify_probe_response(status, &body)
-            }
-            Err(err) => ModelProbeStatus::Inconclusive {
-                reason: format!("Error de red al verificar {clean_model}: {err}"),
-            },
+        self.execute_probe_request(req).await
+    }
+
+    async fn probe_openai_compat_model(
+        &self,
+        provider_id: &str,
+        url: String,
+        model_id: &str,
+        api_key: Option<&str>,
+        requires_key: bool,
+    ) -> ModelProbeStatus {
+        let clean_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+        if requires_key && clean_key.is_none() {
+            return ModelProbeStatus::Inconclusive {
+                reason: missing_key_message(provider_id, true),
+            };
         }
+
+        let payload = serde_json::json!({
+            "model": model_id,
+            "max_tokens": 1,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let mut req = self.probe_client.post(url);
+        if let Some(key) = clean_key {
+            req = req.bearer_auth(key);
+        }
+        if provider_id == PROVIDER_OPENROUTER {
+            req = req.header("X-Title", "ARCcode");
+        }
+        self.execute_probe_request(with_json_body(req, &payload))
+            .await
     }
 }
 
@@ -271,13 +326,69 @@ impl ModelDiscoveryFetcher for ReqwestDiscoveryFetcher {
         provider_id: &'a str,
         model_id: &'a str,
         api_key: Option<&'a str>,
+        base_url: Option<&'a str>,
     ) -> ProbeBoxFuture<'a> {
         Box::pin(async move {
-            if provider_id == PROVIDER_AI_STUDIO {
-                self.probe_ai_studio_model(model_id, api_key).await
-            } else {
-                ModelProbeStatus::Inconclusive {
-                    reason: String::from("Verificación por sonda no requerida para este proveedor"),
+            match provider_id {
+                PROVIDER_AI_STUDIO => self.probe_ai_studio_model(model_id, api_key).await,
+                PROVIDER_OPENROUTER => {
+                    self.probe_openai_compat_model(
+                        provider_id,
+                        String::from("https://openrouter.ai/api/v1/chat/completions"),
+                        model_id,
+                        api_key,
+                        true,
+                    )
+                    .await
+                }
+                PROVIDER_CEREBRAS => {
+                    self.probe_openai_compat_model(
+                        provider_id,
+                        String::from("https://api.cerebras.ai/v1/chat/completions"),
+                        model_id,
+                        api_key,
+                        true,
+                    )
+                    .await
+                }
+                PROVIDER_OLLAMA => {
+                    let base = base_url
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(DEFAULT_OLLAMA_BASE_URL)
+                        .trim_end_matches('/');
+                    self.probe_openai_compat_model(
+                        provider_id,
+                        format!("{base}/v1/chat/completions"),
+                        model_id,
+                        None,
+                        false,
+                    )
+                    .await
+                }
+                _ => {
+                    if let Some(base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
+                        let base = base.trim_end_matches('/');
+                        let endpoint = if base.ends_with("/v1") {
+                            format!("{base}/chat/completions")
+                        } else {
+                            format!("{base}/v1/chat/completions")
+                        };
+                        self.probe_openai_compat_model(
+                            provider_id,
+                            endpoint,
+                            model_id,
+                            api_key,
+                            api_key.is_some_and(|k| !k.trim().is_empty()),
+                        )
+                        .await
+                    } else {
+                        ModelProbeStatus::Inconclusive {
+                            reason: format!(
+                                "Sin endpoint de chat configurado para sondear {provider_id}"
+                            ),
+                        }
+                    }
                 }
             }
         })

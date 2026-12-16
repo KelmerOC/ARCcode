@@ -99,12 +99,29 @@ pub fn view<'a>(
         .width(Length::Fill);
 
     if selected_provider != ProviderChoice::AutoCombo {
+        let status_badge = selected_model.as_ref().and_then(|opt| {
+            if opt.label.contains("· ✕ ") {
+                Some(("✕", pack.ui.danger))
+            } else if opt.label.contains("· ✓ ") {
+                Some(("✓", pack.ui.success))
+            } else {
+                None
+            }
+        });
         let model_picker = pick_list(model_options, selected_model, Message::SelectModel)
             .placeholder("Sin modelos filtrados")
             .width(Length::Fill)
             .text_size(12)
             .padding([6, 10]);
         controls = controls.push(model_picker);
+        if let Some((glyph, glyph_color)) = status_badge {
+            controls = controls.push(
+                text(glyph)
+                    .size(13)
+                    .width(Length::Shrink)
+                    .color(rgb_to_color(glyph_color)),
+            );
+        }
     }
 
     let refresh_target = if selected_provider == ProviderChoice::AutoCombo {

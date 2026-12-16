@@ -510,6 +510,7 @@ mod tests {
                 output_cost_per_m: 0.0,
                 verified_free: false,
                 paid_override_reason: None,
+                probe_failure_reason: None,
             },
             DiscoveredModel {
                 provider_id: String::from(PROVIDER_AI_STUDIO),
@@ -531,6 +532,7 @@ mod tests {
                 output_cost_per_m: 0.0,
                 verified_free: false,
                 paid_override_reason: None,
+                probe_failure_reason: None,
             },
         ];
         save_provider_catalog(
@@ -662,6 +664,7 @@ mod tests {
             output_cost_per_m: 0.0,
             verified_free: false,
             paid_override_reason: None,
+            probe_failure_reason: None,
         };
 
         // Deliberately save alphabetically unordered models including legacy/non-chat rows.

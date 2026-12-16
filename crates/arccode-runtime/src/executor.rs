@@ -11,7 +11,9 @@ use arccode_core::context_trim::{
     should_compact,
 };
 use arccode_core::guard::{ContextMeter, ContextUsageSource, TurnRequirements};
-use arccode_core::model_discovery::key_fingerprint;
+use arccode_core::model_discovery::{
+    is_tools_only_chat_error, key_fingerprint, sanitize_provider_error_text,
+};
 use arccode_core::router::{
     CandidateKey, ComboConfig, ComboRouter, FailoverDecision, HttpFailureKind,
 };
@@ -29,6 +31,18 @@ pub struct PaidModelRecord {
     pub provider_id: String,
     pub model_id: String,
     pub key_fingerprint: String,
+    pub reason: String,
+    pub marked_at_ms: i64,
+}
+
+/// Record of a model degraded during real chat (`Timeout 20s`, `429`, `Solo tools`, `Error`)
+/// so the caller moves it to the bottom (`✕`) and removes it from `Combo Auto` until manual refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DegradedModelRecord {
+    pub provider_id: String,
+    pub model_id: String,
+    pub key_fingerprint: String,
+    pub short_tag: String,
     pub reason: String,
     pub marked_at_ms: i64,
 }
@@ -72,6 +86,7 @@ pub struct ExecutionContext<'a> {
     pub estimator: &'a mut TokenEstimator,
     pub secrets: &'a dyn SecretStore,
     pub paid_records: Option<&'a mut Vec<PaidModelRecord>>,
+    pub degraded_records: Option<&'a mut Vec<DegradedModelRecord>>,
     pub ollama_base_url: Option<&'a str>,
     pub redactor: &'a SecretRedactor,
     pub thread_id: &'a str,
@@ -227,6 +242,29 @@ pub async fn execute_combo_turn(
                                 provider_id: candidate.key.provider_id.clone(),
                                 model_id: candidate.key.model_id.clone(),
                                 reason: clean_reason,
+                            })
+                            .await;
+                    }
+                } else if let Some((short_tag, reason)) =
+                    classify_runtime_degradation(&failure, ctx.redactor)
+                {
+                    if let Some(out) = ctx.degraded_records.as_deref_mut() {
+                        out.push(DegradedModelRecord {
+                            provider_id: candidate.key.provider_id.clone(),
+                            model_id: candidate.key.model_id.clone(),
+                            key_fingerprint: key_fingerprint(api_key.as_deref()),
+                            short_tag: short_tag.clone(),
+                            reason: reason.clone(),
+                            marked_at_ms: fail_now_ms as i64,
+                        });
+                    }
+                    if let Some(tx) = ctx.event_tx {
+                        let _ = tx
+                            .send(UiEvent::ModelProbeDegraded {
+                                provider_id: candidate.key.provider_id.clone(),
+                                model_id: candidate.key.model_id.clone(),
+                                short_tag,
+                                reason,
                             })
                             .await;
                     }
@@ -436,7 +474,48 @@ async fn run_single_attempt(
     Ok((final_text, usage_source, total_tokens))
 }
 
-fn format_failure_for_user(
+fn classify_runtime_degradation(
+    failure: &HttpFailureKind,
+    redactor: &SecretRedactor,
+) -> Option<(String, String)> {
+    let pair = match failure {
+        HttpFailureKind::TtftTimeout
+        | HttpFailureKind::ChunkIdleTimeout
+        | HttpFailureKind::RequestTimeout => (
+            String::from("Timeout 20s"),
+            String::from("Tiempo de espera agotado"),
+        ),
+        HttpFailureKind::RateLimited429 { .. } => (
+            String::from("429"),
+            String::from("Límite temporal HTTP 429"),
+        ),
+        HttpFailureKind::BadRequest400 { message, .. } if is_tools_only_chat_error(message) => (
+            String::from("Solo tools"),
+            sanitize_provider_error_text(message, "Requiere tools"),
+        ),
+        HttpFailureKind::TransientUpstream { status } if *status >= 500 => {
+            (String::from("Error"), format!("HTTP {status}"))
+        }
+        HttpFailureKind::ModelRetiredOrNotFound { reason, .. } => (
+            String::from("Error"),
+            sanitize_provider_error_text(reason, "Modelo no disponible"),
+        ),
+        HttpFailureKind::EmbeddedErrorIn200 { message, .. } => {
+            let clean = sanitize_provider_error_text(message, "Error de proveedor");
+            let tag = if is_tools_only_chat_error(&clean) {
+                String::from("Solo tools")
+            } else {
+                String::from("Error")
+            };
+            (tag, clean)
+        }
+        _ => return None,
+    };
+    Some((pair.0, redactor.redact(&pair.1)))
+}
+
+/// Formats a human-readable Spanish failure reason stripping raw JSON and `user_id` metadata.
+pub fn format_failure_for_user(
     provider_id: &str,
     model_id: &str,
     failure: &HttpFailureKind,
@@ -457,7 +536,8 @@ fn format_failure_for_user(
             format!("Error de red o del proveedor {provider_id}/{model_id} (HTTP {status}).")
         }
         HttpFailureKind::EmbeddedErrorIn200 { code, message } => {
-            format!("Error de {provider_id}/{model_id} ({code}): {message}")
+            let clean = sanitize_provider_error_text(message, message);
+            format!("Error de {provider_id}/{model_id} ({code}): {clean}")
         }
         HttpFailureKind::TtftTimeout => format!(
             "Tiempo de espera agotado (TTFT) esperando respuesta de {provider_id}/{model_id}."
@@ -472,23 +552,33 @@ fn format_failure_for_user(
             context_overflow,
             message,
         } => {
+            let clean = sanitize_provider_error_text(message, "Petición rechazada (HTTP 400)");
             if *context_overflow {
                 format!(
-                    "El historial excedió el contexto máximo de {provider_id}/{model_id} ({message})."
+                    "El historial excedió el contexto máximo de {provider_id}/{model_id}: {clean}"
                 )
             } else {
-                format!("Petición rechazada por {provider_id}/{model_id} (HTTP 400): {message}")
+                format!("Petición rechazada por {provider_id}/{model_id}: {clean}")
             }
         }
-        HttpFailureKind::AuthOrBilling { status, reason } => format!(
-            "Error de credencial o cuenta en {provider_id} (HTTP {status}): {reason}. Revisa tu API key en Ajustes."
-        ),
-        HttpFailureKind::ModelPaidOnlyOrQuotaZero { status, reason } => format!(
-            "'{model_id}' ({provider_id}) devolvió cuota gratuita 0 / Solo pago (HTTP {status}: {reason})."
-        ),
-        HttpFailureKind::ModelRetiredOrNotFound { status, reason } => format!(
-            "El modelo '{model_id}' ({provider_id}) fue retirado o no existe (HTTP {status}: {reason})."
-        ),
+        HttpFailureKind::AuthOrBilling { status, reason } => {
+            let clean = sanitize_provider_error_text(reason, "Error de autenticación");
+            format!(
+                "Error de credencial o cuenta en {provider_id} (HTTP {status}): {clean}. Revisa tu API key en Ajustes."
+            )
+        }
+        HttpFailureKind::ModelPaidOnlyOrQuotaZero { status, reason } => {
+            let clean = sanitize_provider_error_text(reason, "Cuota gratuita 0 / Solo pago");
+            format!(
+                "'{model_id}' ({provider_id}) devolvió cuota gratuita 0 / Solo pago (HTTP {status}: {clean})."
+            )
+        }
+        HttpFailureKind::ModelRetiredOrNotFound { status, reason } => {
+            let clean = sanitize_provider_error_text(reason, "Modelo no encontrado");
+            format!(
+                "El modelo '{model_id}' ({provider_id}) fue retirado o no existe (HTTP {status}: {clean})."
+            )
+        }
     };
     redactor.redact(&raw)
 }

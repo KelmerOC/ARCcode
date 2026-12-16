@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arccode_core::commands::CommandRegistry;
 use arccode_core::guard::{ContextAlert, ContextUsageSource};
-use arccode_core::model_discovery::{PROVIDER_AI_STUDIO, PROVIDER_OLLAMA};
+use arccode_core::model_discovery::PROVIDER_OLLAMA;
 use arccode_core::ui_utils::{TabState, ThemePackDef};
 use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
 use iced::{Alignment, Border, Element, Length};
@@ -516,7 +516,7 @@ fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Me
         .width(Length::Fill)
     };
 
-    let mut action_row = row![
+    let action_row = row![
         button(text(refresh_label).size(11))
             .padding([4, 10])
             .width(Length::Shrink)
@@ -525,29 +525,21 @@ fn view_settings<'a>(app: &'a ArcCodeApp, pack: &ThemePackDef) -> Element<'a, Me
                 provider_id: settings_pid.to_string(),
                 force: true,
             }),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-
-    if settings_pid == PROVIDER_AI_STUDIO {
-        action_row = action_row.push(
-            button(text(verify_label).size(11))
-                .padding([4, 10])
-                .width(Length::Shrink)
-                .style(btn_secondary(pack))
-                .on_press(Message::VerifyFreeModels {
-                    provider_id: settings_pid.to_string(),
-                }),
-        );
-    }
-
-    action_row = action_row.push(
+        button(text(verify_label).size(11))
+            .padding([4, 10])
+            .width(Length::Shrink)
+            .style(btn_secondary(pack))
+            .on_press(Message::VerifyFreeModels {
+                provider_id: settings_pid.to_string(),
+            }),
         text(catalog_status)
             .size(11)
             .color(rgb_to_color(pack.ui.text_muted))
             .width(Length::Fill),
-    );
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
 
     let col = column![
         row![

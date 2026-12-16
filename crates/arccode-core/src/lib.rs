@@ -128,6 +128,14 @@ pub enum UiEvent {
         model_id: String,
         reason: String,
     },
+    /// Live runtime failure degraded a model (`Timeout 20s`, `429`, `Solo tools`, `Error`)
+    /// so it moves to the bottom with `✕` and is excluded from `Combo Auto` until refresh.
+    ModelProbeDegraded {
+        provider_id: String,
+        model_id: String,
+        short_tag: String,
+        reason: String,
+    },
     /// Providers that currently have credentials configured (or local availability like Ollama).
     ProviderStatusUpdated { configured_providers: Vec<String> },
     /// Recoverable error surfaced to the UI.

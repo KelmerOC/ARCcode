@@ -9,7 +9,19 @@ use arccode_storage::db::StorageDb;
 use arccode_storage::secrets::InMemorySecretStore;
 use arccode_ui::app::ArcCodeApp;
 
+#[allow(unsafe_code)]
+fn init_default_iced_backend() {
+    if std::env::var_os("ICED_BACKEND").is_none() {
+        // SAFETY: invoked once at process startup before spawning any worker threads or iced runtime.
+        unsafe {
+            std::env::set_var("ICED_BACKEND", "tiny-skia");
+        }
+    }
+}
+
 fn main() -> iced::Result {
+    init_default_iced_backend();
+
     let mut args = std::env::args().skip(1);
     if let Some(arg) = args.next() {
         match arg.as_str() {
