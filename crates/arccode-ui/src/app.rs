@@ -1101,6 +1101,20 @@ impl ArcCodeApp {
     }
 }
 
+/// Truncates a string to at most `max_chars` Unicode scalar values, appending `…` if cut.
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// Formats a [`DiscoveredModel`] for display in selectors (`✓ Gratis`, `✕ <motivo>`, `Solo pago`).
 pub fn format_model_option(m: &DiscoveredModel) -> String {
     let ctx = if m.capabilities.max_context_tokens >= 1_000_000 {
@@ -1111,8 +1125,9 @@ pub fn format_model_option(m: &DiscoveredModel) -> String {
         format!("{}", m.capabilities.max_context_tokens)
     };
     let alias_prefix = if m.is_auto_alias { "★ " } else { "" };
+    let short_id = truncate_chars(&m.model_id, 26);
     if let Some(short_tag) = m.probe_short_tag() {
-        return format!("{alias_prefix}{} · {ctx} · ✕ {short_tag}", m.model_id);
+        return format!("{alias_prefix}{short_id} · {ctx} · ✕ {short_tag}");
     }
     let tier_tag = match m.pricing {
         ModelPricingTier::FreeConfirmed => {
@@ -1131,7 +1146,7 @@ pub fn format_model_option(m: &DiscoveredModel) -> String {
         }
         ModelPricingTier::PaidOnly => "Solo pago",
     };
-    format!("{alias_prefix}{} · {ctx} · {tier_tag}", m.model_id)
+    format!("{alias_prefix}{short_id} · {ctx} · {tier_tag}")
 }
 
 fn runtime_bridge_stream() -> impl Stream<Item = Message> {

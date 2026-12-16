@@ -1569,4 +1569,102 @@ mod tests {
             "secret id leaked: {clean}"
         );
     }
+
+    #[tokio::test]
+    async fn verify_provider_free_models_probes_all_filtered_models_beyond_sixteen() {
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+
+        use arccode_core::model_discovery::{
+            ModelPricingTier, PROVIDER_AI_STUDIO, parse_ai_studio_models,
+        };
+        use arccode_storage::db::StorageDb;
+
+        use crate::discovery::{DiscoveryBoxFuture, ModelDiscoveryFetcher, ProbeBoxFuture};
+        use crate::engine::RuntimeEngine;
+
+        struct TwentyModelsFetcher {
+            probed: Mutex<BTreeSet<String>>,
+        }
+
+        impl ModelDiscoveryFetcher for TwentyModelsFetcher {
+            fn fetch_models<'a>(
+                &'a self,
+                provider_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> DiscoveryBoxFuture<'a> {
+                Box::pin(async move {
+                    if provider_id == PROVIDER_AI_STUDIO {
+                        let mut models = Vec::new();
+                        for i in 1..=20 {
+                            models.push(serde_json::json!({
+                                "name": format!("models/gemini-4-model-{i:02}"),
+                                "displayName": format!("Gemini 4 Model {i:02}"),
+                                "inputTokenLimit": 1_000_000,
+                                "supportedGenerationMethods": ["generateContent"]
+                            }));
+                        }
+                        return Ok(parse_ai_studio_models(&serde_json::json!({
+                            "models": models
+                        })));
+                    }
+                    Ok(Vec::new())
+                })
+            }
+
+            fn probe_model_free_tier<'a>(
+                &'a self,
+                _provider_id: &'a str,
+                model_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> ProbeBoxFuture<'a> {
+                let model = model_id.to_string();
+                Box::pin(async move {
+                    self.probed.lock().expect("lock").insert(model);
+                    arccode_core::model_discovery::ModelProbeStatus::VerifiedFree
+                })
+            }
+        }
+
+        let app_root = TempDirGuard::new("probe_all_20");
+        let paths = AppPaths::from_root(&app_root.path);
+        let db = StorageDb::open_in_memory().expect("mem db");
+        let secrets = Arc::new(InMemorySecretStore::default());
+        let transport: Arc<dyn LlmTransport> = Arc::new(MockTransport::new(vec![]));
+        let fetcher_impl = Arc::new(TwentyModelsFetcher {
+            probed: Mutex::new(BTreeSet::new()),
+        });
+        let fetcher: Arc<dyn ModelDiscoveryFetcher> = fetcher_impl.clone();
+
+        let mut engine =
+            RuntimeEngine::with_components_and_fetcher(paths, db, secrets, transport, fetcher);
+        engine.set_probe_delay_ms(0);
+        let (ev_tx, _ev_rx) = mpsc::channel(64);
+
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("secret.set"),
+                    args: serde_json::json!({
+                        "provider_id": PROVIDER_AI_STUDIO,
+                        "key": "provider.ai_studio",
+                        "value": "AIzaProbeAll20TestKey"
+                    }),
+                },
+                &ev_tx,
+            )
+            .await;
+
+        assert_eq!(fetcher_impl.probed.lock().expect("lock").len(), 20);
+        let snap = engine.snapshot_for(PROVIDER_AI_STUDIO).expect("snapshot");
+        assert_eq!(snap.models.len(), 20);
+        assert!(
+            snap.models
+                .iter()
+                .all(|m| m.verified_free && m.pricing == ModelPricingTier::FreeConfirmed),
+            "every filtered model must be probed without leaving tail models unverified"
+        );
+    }
 }

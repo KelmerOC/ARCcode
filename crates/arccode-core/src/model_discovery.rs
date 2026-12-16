@@ -388,6 +388,7 @@ pub fn classify_model_modality(
     }
 
     let specialized_markers = [
+        "gemini-omni",
         "robotics-",
         "deep-research-",
         "-customtools",
@@ -1754,5 +1755,45 @@ mod tests {
         assert_eq!(sanitized, "Upstream rate limit reached");
         assert!(!sanitized.contains("user_id"));
         assert!(!sanitized.contains('{'));
+    }
+
+    #[test]
+    fn gemini_omni_models_are_classified_as_specialized_and_filtered_out_of_chat_by_default() {
+        let payload = json!({
+            "models": [
+                {
+                    "name": "models/gemini-flash-latest",
+                    "displayName": "Gemini Flash Latest",
+                    "inputTokenLimit": 1048576,
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-omni-1.2-flash",
+                    "displayName": "Gemini Omni 1.2 Flash",
+                    "inputTokenLimit": 1048576,
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ]
+        });
+        let parsed = parse_ai_studio_models(&payload);
+        assert_eq!(parsed.len(), 2);
+        let omni = parsed
+            .iter()
+            .find(|m| m.model_id == "gemini-omni-1.2-flash")
+            .expect("omni model parsed");
+        assert_eq!(omni.modality, ModelModality::RoboticsOrSpecialized);
+
+        let default_visible = filter_models(&parsed, &ModelFilterOptions::default());
+        assert_eq!(default_visible.len(), 1);
+        assert_eq!(default_visible[0].model_id, "gemini-flash-latest");
+
+        let with_non_chat = filter_models(
+            &parsed,
+            &ModelFilterOptions {
+                free_only: true,
+                chat_code_only: false,
+            },
+        );
+        assert_eq!(with_non_chat.len(), 2);
     }
 }

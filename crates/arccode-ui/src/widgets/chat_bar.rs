@@ -108,11 +108,15 @@ pub fn view<'a>(
                 None
             }
         });
-        let model_picker = pick_list(model_options, selected_model, Message::SelectModel)
-            .placeholder("Sin modelos filtrados")
-            .width(Length::Fill)
-            .text_size(12)
-            .padding([6, 10]);
+        let model_picker = container(
+            pick_list(model_options, selected_model, Message::SelectModel)
+                .placeholder("Sin modelos filtrados")
+                .width(Length::Fill)
+                .text_size(12)
+                .padding([6, 10]),
+        )
+        .width(Length::Fill)
+        .clip(true);
         controls = controls.push(model_picker);
         if let Some((glyph, glyph_color)) = status_badge {
             controls = controls.push(

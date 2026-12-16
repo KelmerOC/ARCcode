@@ -344,7 +344,6 @@ impl RuntimeEngine {
                             && m.pricing != ModelPricingTier::PaidOnly
                     })
                     .filter(|m| force_reprobe || !existing_verifs.contains_key(&m.model_id))
-                    .take(16)
                     .map(|m| m.model_id.clone())
                     .collect()
             })
