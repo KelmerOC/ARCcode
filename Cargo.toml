@@ -51,3 +51,6 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Syst
 libc = "0.2.191"
 cpal = "0.18.2"
 nnnoiseless = { version = "0.5.2", default-features = false }
+
+[profile.release]
+strip = true
