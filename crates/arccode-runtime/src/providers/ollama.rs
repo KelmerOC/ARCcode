@@ -1,5 +1,6 @@
 //! Ollama local/offline OpenAI-compatible adapter (`127.0.0.1:11434`).
 
+use arccode_core::model_discovery::DEFAULT_OLLAMA_BASE_URL;
 use arccode_core::traits::ProviderAdapter;
 
 use crate::providers::{LlmRequest, cir_to_openai_messages, with_json_body};
@@ -23,6 +24,13 @@ pub fn build_request(client: &reqwest::Client, request: &LlmRequest) -> reqwest:
         "messages": cir_to_openai_messages(&request.messages),
     });
 
-    let builder = client.post("http://127.0.0.1:11434/v1/chat/completions");
+    let base = request
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_OLLAMA_BASE_URL)
+        .trim_end_matches('/');
+    let builder = client.post(format!("{base}/v1/chat/completions"));
     with_json_body(builder, &payload)
 }

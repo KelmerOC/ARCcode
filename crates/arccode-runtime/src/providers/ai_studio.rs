@@ -31,9 +31,12 @@ pub fn build_request(
             reason: String::from("Missing Google AI Studio API key in OS keyring"),
         })?;
 
+    let clean_model = request
+        .model_id
+        .strip_prefix("models/")
+        .unwrap_or(&request.model_id);
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
-        request.model_id
+        "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:streamGenerateContent?alt=sse"
     );
 
     let contents: Vec<serde_json::Value> = request

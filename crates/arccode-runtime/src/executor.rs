@@ -11,6 +11,7 @@ use arccode_core::context_trim::{
     should_compact,
 };
 use arccode_core::guard::{ContextMeter, ContextUsageSource, TurnRequirements};
+use arccode_core::model_discovery::key_fingerprint;
 use arccode_core::router::{
     CandidateKey, ComboConfig, ComboRouter, FailoverDecision, HttpFailureKind,
 };
@@ -21,6 +22,16 @@ use tokio::time::{Instant, timeout};
 use crate::providers::{LlmRequest, LlmTransport, StreamChunk};
 use crate::secret_redactor::SecretRedactor;
 use crate::tokens::TokenEstimator;
+
+/// Record of a model flagged as `PaidOnly` during execution so the caller can persist it in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaidModelRecord {
+    pub provider_id: String,
+    pub model_id: String,
+    pub key_fingerprint: String,
+    pub reason: String,
+    pub marked_at_ms: i64,
+}
 
 /// Result of executing a turn through [`ComboExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +53,16 @@ pub enum ExecutorError {
     Failed(String),
 }
 
+impl ExecutorError {
+    /// Formats a clean human-readable message without exposing Rust debug enum wrappers.
+    pub fn to_user_message(&self) -> String {
+        match self {
+            Self::Cancelled499 => String::from("Solicitud cancelada por el usuario."),
+            Self::Failed(reason) => reason.clone(),
+        }
+    }
+}
+
 /// Mutable execution dependencies passed to [`execute_combo_turn`].
 pub struct ExecutionContext<'a> {
     pub transport: &'a Arc<dyn LlmTransport>,
@@ -50,6 +71,8 @@ pub struct ExecutionContext<'a> {
     pub session: &'a mut CirSession,
     pub estimator: &'a mut TokenEstimator,
     pub secrets: &'a dyn SecretStore,
+    pub paid_records: Option<&'a mut Vec<PaidModelRecord>>,
+    pub ollama_base_url: Option<&'a str>,
     pub redactor: &'a SecretRedactor,
     pub thread_id: &'a str,
     pub requirements: &'a TurnRequirements,
@@ -58,7 +81,9 @@ pub struct ExecutionContext<'a> {
 }
 
 /// Executes a single assistant turn across a [`ComboConfig`] preserving [`CirSession`].
-pub async fn execute_combo_turn(ctx: ExecutionContext<'_>) -> Result<TurnOutcome, ExecutorError> {
+pub async fn execute_combo_turn(
+    mut ctx: ExecutionContext<'_>,
+) -> Result<TurnOutcome, ExecutorError> {
     let mut tried: Vec<CandidateKey> = Vec::new();
     let mut failovers_used = 0usize;
     let mut last_candidate_label: Option<String> = None;
@@ -69,24 +94,27 @@ pub async fn execute_combo_turn(ctx: ExecutionContext<'_>) -> Result<TurnOutcome
         }
 
         let now_ms = unix_now_ms();
-        let candidate =
-            match ctx
-                .router
-                .select_next_candidate(ctx.combo, ctx.requirements, &tried, now_ms)
-            {
-                Ok(c) => c.clone(),
-                Err(FailoverDecision::FallbackToOllama) => {
-                    return Err(ExecutorError::Failed(String::from(
-                        "All cloud candidates in cooldown; switch to Ollama local or wait cooldown",
-                    )));
-                }
-                Err(FailoverDecision::PauseAndReport { reason }) => {
-                    return Err(ExecutorError::Failed(reason));
-                }
-                Err(other) => {
-                    return Err(ExecutorError::Failed(format!("Routing stopped: {other:?}")));
-                }
-            };
+        let candidate = match ctx.router.select_next_candidate(
+            ctx.combo,
+            ctx.requirements,
+            &tried,
+            now_ms,
+        ) {
+            Ok(c) => c.clone(),
+            Err(FailoverDecision::FallbackToOllama) => {
+                return Err(ExecutorError::Failed(String::from(
+                    "Todos los proveedores en la nube alcanzaron su límite temporal; cambia a Ollama local o espera unos segundos.",
+                )));
+            }
+            Err(FailoverDecision::PauseAndReport { reason }) => {
+                return Err(ExecutorError::Failed(reason));
+            }
+            Err(_) => {
+                return Err(ExecutorError::Failed(String::from(
+                    "No se pudo enrutar la petición con los modelos disponibles.",
+                )));
+            }
+        };
 
         let cand_label = format!("{}/{}", candidate.key.provider_id, candidate.key.model_id);
         if let Some(prev_label) = last_candidate_label.take() {
@@ -97,7 +125,9 @@ pub async fn execute_combo_turn(ctx: ExecutionContext<'_>) -> Result<TurnOutcome
                         thread_id: ctx.thread_id.to_string(),
                         from_candidate: prev_label,
                         to_candidate: cand_label.clone(),
-                        reason: String::from("Automatic combo failover"),
+                        reason: String::from(
+                            "Cambio automático al siguiente modelo gratuito disponible",
+                        ),
                     })
                     .await;
             }
@@ -128,7 +158,10 @@ pub async fn execute_combo_turn(ctx: ExecutionContext<'_>) -> Result<TurnOutcome
             provider_id: candidate.key.provider_id.clone(),
             model_id: candidate.key.model_id.clone(),
             account_id: candidate.key.account_id.clone(),
-            api_key,
+            api_key: api_key.clone(),
+            base_url: (candidate.key.provider_id == "ollama")
+                .then(|| ctx.ollama_base_url.map(str::to_string))
+                .flatten(),
             session_id: ctx.session.session_id.clone(),
             messages: ctx.session.messages.clone(),
             needs_tools: ctx.requirements.needs_tools,
@@ -175,11 +208,33 @@ pub async fn execute_combo_turn(ctx: ExecutionContext<'_>) -> Result<TurnOutcome
             }
             Err((failure, emitted_tokens)) => {
                 ctx.session.discard_partial_stream();
+                let fail_now_ms = unix_now_ms();
+                if let HttpFailureKind::ModelPaidOnlyOrQuotaZero { ref reason, .. } = failure {
+                    let clean_reason = ctx.redactor.redact(reason);
+                    if let Some(out) = ctx.paid_records.as_deref_mut() {
+                        out.push(PaidModelRecord {
+                            provider_id: candidate.key.provider_id.clone(),
+                            model_id: candidate.key.model_id.clone(),
+                            key_fingerprint: key_fingerprint(api_key.as_deref()),
+                            reason: clean_reason.clone(),
+                            marked_at_ms: fail_now_ms as i64,
+                        });
+                    }
+                    if let Some(tx) = ctx.event_tx {
+                        let _ = tx
+                            .send(UiEvent::ModelMarkedPaidOnly {
+                                provider_id: candidate.key.provider_id.clone(),
+                                model_id: candidate.key.model_id.clone(),
+                                reason: clean_reason,
+                            })
+                            .await;
+                    }
+                }
                 let decision = ctx.router.record_failure(
                     ctx.combo,
                     &candidate.key,
                     &failure,
-                    unix_now_ms(),
+                    fail_now_ms,
                     emitted_tokens,
                 );
                 match decision {
@@ -187,6 +242,7 @@ pub async fn execute_combo_turn(ctx: ExecutionContext<'_>) -> Result<TurnOutcome
                         return Err(ExecutorError::Cancelled499);
                     }
                     FailoverDecision::RotateToNext { .. }
+                    | FailoverDecision::SkipModelAndRotate { .. }
                     | FailoverDecision::DisableAccountAndRotate { .. } => {
                         tried.push(candidate.key);
                         last_candidate_label = Some(cand_label);
@@ -199,7 +255,9 @@ pub async fn execute_combo_turn(ctx: ExecutionContext<'_>) -> Result<TurnOutcome
                         return Err(ExecutorError::Failed(ctx.redactor.redact(&reason)));
                     }
                     FailoverDecision::FallbackToOllama => {
-                        return Err(ExecutorError::Failed(String::from("Fallback to Ollama")));
+                        return Err(ExecutorError::Failed(String::from(
+                            "Los modelos en la nube están en pausa; intenta con Ollama local.",
+                        )));
                     }
                 }
             }
@@ -335,6 +393,17 @@ async fn run_single_attempt(
             Ok(StreamChunk::Done) => break,
             Err(failure) => return Err((failure, emitted_tokens)),
         }
+    }
+
+    let has_tool_or_reasoning = session
+        .streaming_buffer
+        .as_ref()
+        .is_some_and(|b| !b.tool_calls.is_empty() || !b.reasoning.trim().is_empty());
+    if final_text.trim().is_empty() && !has_tool_or_reasoning {
+        return Err((
+            HttpFailureKind::TransientUpstream { status: 502 },
+            emitted_tokens,
+        ));
     }
 
     let est_completion = estimator.estimate_text(&final_text);

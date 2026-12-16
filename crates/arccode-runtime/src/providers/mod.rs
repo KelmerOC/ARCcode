@@ -9,6 +9,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use arccode_core::cir::{CirMessage, ContentBlock, Role};
+use arccode_core::model_discovery::{
+    is_model_retired_or_not_found, is_quota_zero_or_paid_only_error,
+};
 use arccode_core::router::HttpFailureKind;
 use reqwest::header::HeaderMap;
 use tokio::sync::mpsc;
@@ -43,6 +46,8 @@ pub struct LlmRequest {
     pub model_id: String,
     pub account_id: String,
     pub api_key: Option<String>,
+    /// Optional custom endpoint override (e.g. Ollama local/remote URL).
+    pub base_url: Option<String>,
     /// Sticky session identifier preserved across failovers (`prompt caching`).
     pub session_id: String,
     pub messages: Vec<CirMessage>,
@@ -191,9 +196,15 @@ async fn dispatch_sse_item(
                 return tx.send(Ok(StreamChunk::Done)).await.is_ok();
             }
             if let Some((code, message)) = inspect_sse_json_error(trimmed) {
-                let _ = tx
-                    .send(Err(HttpFailureKind::EmbeddedErrorIn200 { code, message }))
-                    .await;
+                let failure = if is_quota_zero_or_paid_only_error(200, &message).is_some() {
+                    HttpFailureKind::ModelPaidOnlyOrQuotaZero {
+                        status: 200,
+                        reason: message,
+                    }
+                } else {
+                    HttpFailureKind::EmbeddedErrorIn200 { code, message }
+                };
+                let _ = tx.send(Err(failure)).await;
                 return false;
             }
             let chunks = match kind {
@@ -352,6 +363,16 @@ pub fn classify_http_status(
     retry_after_secs: Option<u64>,
     body: &str,
 ) -> HttpFailureKind {
+    if let Some(reason) = is_quota_zero_or_paid_only_error(status, body) {
+        return HttpFailureKind::ModelPaidOnlyOrQuotaZero { status, reason };
+    }
+    if is_model_retired_or_not_found(status, body) {
+        return HttpFailureKind::ModelRetiredOrNotFound {
+            status,
+            reason: body.chars().take(200).collect(),
+        };
+    }
+
     match status {
         499 => HttpFailureKind::ClientAborted499,
         429 => HttpFailureKind::RateLimited429 { retry_after_secs },

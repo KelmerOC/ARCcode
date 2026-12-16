@@ -6,6 +6,7 @@
 
 pub mod approval;
 pub mod catalog;
+pub mod discovery;
 pub mod engine;
 pub mod executor;
 pub mod platform;
@@ -201,7 +202,7 @@ mod tests {
                 ComboCandidate {
                     key: CandidateKey {
                         provider_id: String::from("ai_studio"),
-                        model_id: String::from("gemini-2.5-flash"),
+                        model_id: String::from("gemini-flash-latest"),
                         account_id: String::from("acc2"),
                     },
                     tier: 2,
@@ -320,6 +321,8 @@ mod tests {
             session: &mut session,
             estimator: &mut estimator,
             secrets: &secrets,
+            paid_records: None,
+            ollama_base_url: None,
             redactor: &redactor,
             thread_id: "t1",
             requirements: &req,
@@ -394,6 +397,8 @@ mod tests {
             session: &mut session,
             estimator: &mut estimator,
             secrets: &secrets,
+            paid_records: None,
+            ollama_base_url: None,
             redactor: &redactor,
             thread_id: "t1",
             requirements: &req,
@@ -444,6 +449,8 @@ mod tests {
             session: &mut session,
             estimator: &mut estimator,
             secrets: &secrets,
+            paid_records: None,
+            ollama_base_url: None,
             redactor: &redactor,
             thread_id: "t1",
             requirements: &req,
@@ -551,8 +558,9 @@ mod tests {
         assert!(proj_entries.is_empty());
 
         let offline = embedded_default_catalog();
-        assert!(offline.models.len() >= 4);
+        assert!(offline.models.is_empty());
         assert!(!offline.default_combos.is_empty());
+        assert!(offline.default_combos[0].candidates.is_empty());
     }
 
     #[tokio::test]
@@ -593,7 +601,7 @@ mod tests {
             "s-evict",
             SessionProfile {
                 provider_id: String::from("ai_studio"),
-                model_id: String::from("gemini-2.5-flash"),
+                model_id: String::from("gemini-flash-latest"),
                 account_id: String::from("default"),
                 work_mode: WorkMode::Build,
                 reasoning_effort: None,
@@ -628,5 +636,476 @@ mod tests {
                 .as_deref(),
             Some("csk-test")
         );
+    }
+
+    #[tokio::test]
+    async fn paid_only_quota_zero_self_heals_in_sqlite_without_disabling_account() {
+        use arccode_core::model_discovery::{
+            ModelPricingTier, PROVIDER_AI_STUDIO, key_fingerprint,
+        };
+        use arccode_storage::db::StorageDb;
+        use arccode_storage::model_cache::{
+            DEFAULT_CACHE_TTL_MS, load_provider_catalog, save_provider_catalog,
+        };
+
+        struct PaidThenFreeTransport {
+            seen_models: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl LlmTransport for PaidThenFreeTransport {
+            fn send_stream<'a>(&'a self, request: &'a LlmRequest) -> StreamBoxFuture<'a> {
+                Box::pin(async move {
+                    self.seen_models
+                        .lock()
+                        .expect("lock")
+                        .push(request.model_id.clone());
+                    if request.model_id == "gemini-4-carbon" {
+                        return Err(crate::providers::classify_http_status(
+                            429,
+                            None,
+                            r#"{"error":{"code":429,"message":"limit: 0 for free tier on gemini-4-carbon"}}"#,
+                        ));
+                    }
+                    let (tx, rx) = mpsc::channel(4);
+                    let _ = tx
+                        .send(Ok(StreamChunk::TextDelta(String::from(
+                            "OK from flash-latest",
+                        ))))
+                        .await;
+                    let _ = tx.send(Ok(StreamChunk::Done)).await;
+                    Ok(rx)
+                })
+            }
+        }
+
+        let db = StorageDb::open_in_memory().expect("sqlite");
+        let initial_models = vec![
+            arccode_core::model_discovery::DiscoveredModel {
+                provider_id: String::from(PROVIDER_AI_STUDIO),
+                model_id: String::from("gemini-4-carbon"),
+                display_name: String::from("Gemini 4 Carbon"),
+                pricing: ModelPricingTier::FreeCandidate,
+                modality: arccode_core::model_discovery::ModelModality::ChatCode,
+                is_auto_alias: false,
+                is_legacy_or_snapshot: false,
+                capabilities: ModelCapabilities {
+                    max_context_tokens: 2_000_000,
+                    effective_tpm_cap: None,
+                    supports_tools: true,
+                    supports_json_schema: true,
+                    supports_vision: true,
+                },
+                max_output_tokens: None,
+                input_cost_per_m: 0.0,
+                output_cost_per_m: 0.0,
+                verified_free: false,
+                paid_override_reason: None,
+            },
+            arccode_core::model_discovery::DiscoveredModel {
+                provider_id: String::from(PROVIDER_AI_STUDIO),
+                model_id: String::from("gemini-flash-latest"),
+                display_name: String::from("Gemini Flash Latest"),
+                pricing: ModelPricingTier::FreeCandidate,
+                modality: arccode_core::model_discovery::ModelModality::ChatCode,
+                is_auto_alias: true,
+                is_legacy_or_snapshot: false,
+                capabilities: ModelCapabilities {
+                    max_context_tokens: 1_000_000,
+                    effective_tpm_cap: None,
+                    supports_tools: true,
+                    supports_json_schema: true,
+                    supports_vision: true,
+                },
+                max_output_tokens: None,
+                input_cost_per_m: 0.0,
+                output_cost_per_m: 0.0,
+                verified_free: false,
+                paid_override_reason: None,
+            },
+        ];
+        save_provider_catalog(
+            &db,
+            PROVIDER_AI_STUDIO,
+            &initial_models,
+            10_000,
+            arccode_core::model_discovery::CatalogSource::Live,
+        )
+        .expect("save cache");
+
+        let secrets = InMemorySecretStore::default();
+        secrets
+            .set_secret("provider.ai_studio", "AIzaFreeKeyTest")
+            .expect("set key");
+
+        let transport_impl = Arc::new(PaidThenFreeTransport {
+            seen_models: std::sync::Mutex::new(Vec::new()),
+        });
+        let transport: Arc<dyn LlmTransport> = transport_impl.clone();
+
+        let combo = ComboConfig {
+            candidates: vec![
+                ComboCandidate {
+                    key: CandidateKey {
+                        provider_id: String::from(PROVIDER_AI_STUDIO),
+                        model_id: String::from("gemini-4-carbon"),
+                        account_id: String::from("default"),
+                    },
+                    tier: 1,
+                    weight: 100,
+                    capabilities: initial_models[0].capabilities.clone(),
+                },
+                ComboCandidate {
+                    key: CandidateKey {
+                        provider_id: String::from(PROVIDER_AI_STUDIO),
+                        model_id: String::from("gemini-flash-latest"),
+                        account_id: String::from("default"),
+                    },
+                    tier: 2,
+                    weight: 90,
+                    capabilities: initial_models[1].capabilities.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut router = ComboRouter::new();
+        let mut session = CirSession::new(
+            "s-heal",
+            SessionProfile {
+                provider_id: String::from(PROVIDER_AI_STUDIO),
+                model_id: String::from("gemini-4-carbon"),
+                account_id: String::from("default"),
+                work_mode: WorkMode::Build,
+                reasoning_effort: None,
+            },
+        );
+        let mut estimator = TokenEstimator::new();
+        let redactor = SecretRedactor::new();
+        let req = TurnRequirements {
+            estimated_prompt_tokens: 10,
+            needs_tools: true,
+            needs_json_schema: false,
+            needs_vision: false,
+        };
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        let mut paid_records = Vec::new();
+        let outcome = execute_combo_turn(ExecutionContext {
+            transport: &transport,
+            router: &mut router,
+            combo: &combo,
+            session: &mut session,
+            estimator: &mut estimator,
+            secrets: &secrets,
+            paid_records: Some(&mut paid_records),
+            ollama_base_url: None,
+            redactor: &redactor,
+            thread_id: "t-heal",
+            requirements: &req,
+            event_tx: Some(&ev_tx),
+            cancel_rx: &mut cancel_rx,
+        })
+        .await
+        .expect("self-heals to gemini-flash-latest on same API key");
+
+        for rec in &paid_records {
+            arccode_storage::model_cache::mark_model_paid_only(
+                &db,
+                &rec.provider_id,
+                &rec.model_id,
+                &rec.key_fingerprint,
+                &rec.reason,
+                rec.marked_at_ms,
+            )
+            .expect("persist paid override");
+        }
+
+        assert_eq!(outcome.model_id, "gemini-flash-latest");
+        assert!(!router.is_account_disabled(PROVIDER_AI_STUDIO, "default"));
+
+        // Second turn skips `gemini-4-carbon` immediately without trying it again.
+        let outcome2 = execute_combo_turn(ExecutionContext {
+            transport: &transport,
+            router: &mut router,
+            combo: &combo,
+            session: &mut session,
+            estimator: &mut estimator,
+            secrets: &secrets,
+            paid_records: None,
+            ollama_base_url: None,
+            redactor: &redactor,
+            thread_id: "t-heal",
+            requirements: &req,
+            event_tx: None,
+            cancel_rx: &mut cancel_rx,
+        })
+        .await
+        .expect("second turn goes directly to gemini-flash-latest");
+        assert_eq!(outcome2.model_id, "gemini-flash-latest");
+
+        let seen = transport_impl.seen_models.lock().expect("lock");
+        assert_eq!(
+            *seen,
+            vec![
+                "gemini-4-carbon",
+                "gemini-flash-latest",
+                "gemini-flash-latest"
+            ]
+        );
+
+        let mut saw_marked_paid_event = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(
+                ev,
+                UiEvent::ModelMarkedPaidOnly { ref model_id, .. } if model_id == "gemini-4-carbon"
+            ) {
+                saw_marked_paid_event = true;
+            }
+        }
+        assert!(saw_marked_paid_event);
+
+        // Persisted in SQLite for that key fingerprint.
+        let fp = key_fingerprint(Some("AIzaFreeKeyTest"));
+        let cached =
+            load_provider_catalog(&db, PROVIDER_AI_STUDIO, &fp, 15_000, DEFAULT_CACHE_TTL_MS)
+                .expect("load")
+                .expect("cached");
+        let carbon = cached
+            .models
+            .iter()
+            .find(|m| m.model_id == "gemini-4-carbon")
+            .expect("carbon");
+        assert_eq!(carbon.pricing, ModelPricingTier::PaidOnly);
+    }
+
+    #[tokio::test]
+    async fn discovery_cascade_uses_live_then_sqlite_cache_with_zero_phantom_models() {
+        use arccode_core::model_discovery::{
+            CatalogSource, DiscoveredModel, ModelModality, ModelPricingTier, PROVIDER_AI_STUDIO,
+            PROVIDER_CEREBRAS, PROVIDER_OLLAMA, PROVIDER_OPENROUTER,
+        };
+        use arccode_storage::db::StorageDb;
+        use arccode_storage::model_cache::DEFAULT_CACHE_TTL_MS;
+
+        use crate::discovery::{
+            DiscoveryBoxFuture, ModelDiscoveryFetcher, resolve_provider_catalog,
+        };
+        use crate::engine::RuntimeEngine;
+
+        struct MockFetcher {
+            calls: AtomicUsize,
+            fail_next: std::sync::atomic::AtomicBool,
+        }
+
+        impl ModelDiscoveryFetcher for MockFetcher {
+            fn fetch_models<'a>(
+                &'a self,
+                provider_id: &'a str,
+                _api_key: Option<&'a str>,
+                _base_url: Option<&'a str>,
+            ) -> DiscoveryBoxFuture<'a> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_next.load(Ordering::SeqCst) {
+                        if provider_id == PROVIDER_OLLAMA {
+                            return Err(String::from("Ollama no detectado en este equipo"));
+                        }
+                        return Err(String::from("offline network error"));
+                    }
+                    Ok(vec![DiscoveredModel {
+                        provider_id: provider_id.to_string(),
+                        model_id: String::from("qwen/qwen3-coder:free"),
+                        display_name: String::from("Qwen 3 Coder Free"),
+                        pricing: ModelPricingTier::FreeConfirmed,
+                        modality: ModelModality::ChatCode,
+                        is_auto_alias: false,
+                        is_legacy_or_snapshot: false,
+                        capabilities: ModelCapabilities {
+                            max_context_tokens: 262_144,
+                            effective_tpm_cap: None,
+                            supports_tools: true,
+                            supports_json_schema: true,
+                            supports_vision: false,
+                        },
+                        max_output_tokens: None,
+                        input_cost_per_m: 0.0,
+                        output_cost_per_m: 0.0,
+                        verified_free: true,
+                        paid_override_reason: None,
+                    }])
+                })
+            }
+        }
+
+        // 1. Empty SQLite + network failure -> Empty (0 phantom models).
+        let empty_db = StorageDb::open_in_memory().expect("db");
+        let offline_fetcher = MockFetcher {
+            calls: AtomicUsize::new(0),
+            fail_next: std::sync::atomic::AtomicBool::new(true),
+        };
+        let empty_snap = resolve_provider_catalog(
+            &empty_db,
+            &offline_fetcher,
+            PROVIDER_OPENROUTER,
+            None,
+            None,
+            1_000,
+            DEFAULT_CACHE_TTL_MS,
+            false,
+        )
+        .await;
+        assert_eq!(empty_snap.source, CatalogSource::Empty);
+        assert!(empty_snap.models.is_empty());
+        assert!(empty_snap.last_error.is_some());
+
+        // 1b. AI Studio & Cerebras without API key -> 0 models + clear Spanish prompt, 0 network calls.
+        let ai_no_key = resolve_provider_catalog(
+            &empty_db,
+            &offline_fetcher,
+            PROVIDER_AI_STUDIO,
+            None,
+            None,
+            1_000,
+            DEFAULT_CACHE_TTL_MS,
+            false,
+        )
+        .await;
+        assert_eq!(ai_no_key.source, CatalogSource::Empty);
+        assert!(ai_no_key.models.is_empty());
+        assert!(
+            ai_no_key
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("API key")
+        );
+
+        let cerebras_no_key = resolve_provider_catalog(
+            &empty_db,
+            &offline_fetcher,
+            PROVIDER_CEREBRAS,
+            None,
+            None,
+            1_000,
+            DEFAULT_CACHE_TTL_MS,
+            false,
+        )
+        .await;
+        assert_eq!(cerebras_no_key.source, CatalogSource::Empty);
+        assert!(cerebras_no_key.models.is_empty());
+
+        // 1c. Unreachable Ollama -> 0 models + "Ollama no detectado en este equipo".
+        let ollama_missing = resolve_provider_catalog(
+            &empty_db,
+            &offline_fetcher,
+            PROVIDER_OLLAMA,
+            None,
+            None,
+            1_000,
+            DEFAULT_CACHE_TTL_MS,
+            false,
+        )
+        .await;
+        assert_eq!(ollama_missing.source, CatalogSource::Empty);
+        assert!(ollama_missing.models.is_empty());
+        assert_eq!(
+            ollama_missing.last_error.as_deref(),
+            Some("Ollama no detectado en este equipo")
+        );
+
+        // 2. Live discovery succeeds and writes SQLite cache.
+        offline_fetcher.fail_next.store(false, Ordering::SeqCst);
+        let live_snap = resolve_provider_catalog(
+            &empty_db,
+            &offline_fetcher,
+            PROVIDER_OPENROUTER,
+            Some("sk-or-test"),
+            None,
+            2_000,
+            DEFAULT_CACHE_TTL_MS,
+            false,
+        )
+        .await;
+        assert_eq!(live_snap.source, CatalogSource::Live);
+        assert_eq!(live_snap.models[0].model_id, "qwen/qwen3-coder:free");
+        let calls_after_live = offline_fetcher.calls.load(Ordering::SeqCst);
+
+        // 3. Within TTL -> returns SqliteCache with ZERO extra network calls.
+        let cached_snap = resolve_provider_catalog(
+            &empty_db,
+            &offline_fetcher,
+            PROVIDER_OPENROUTER,
+            Some("sk-or-test"),
+            None,
+            5_000,
+            DEFAULT_CACHE_TTL_MS,
+            false,
+        )
+        .await;
+        assert_eq!(cached_snap.source, CatalogSource::SqliteCache);
+        assert_eq!(
+            offline_fetcher.calls.load(Ordering::SeqCst),
+            calls_after_live
+        );
+
+        // 4. Stale cache + offline error -> falls back to last SQLite cache of real models.
+        offline_fetcher.fail_next.store(true, Ordering::SeqCst);
+        let stale_offline_snap = resolve_provider_catalog(
+            &empty_db,
+            &offline_fetcher,
+            PROVIDER_OPENROUTER,
+            Some("sk-or-test"),
+            None,
+            2_000 + DEFAULT_CACHE_TTL_MS + 10,
+            DEFAULT_CACHE_TTL_MS,
+            false,
+        )
+        .await;
+        assert_eq!(stale_offline_snap.source, CatalogSource::SqliteCache);
+        assert!(stale_offline_snap.last_error.is_some());
+        assert_eq!(
+            stale_offline_snap.models[0].model_id,
+            "qwen/qwen3-coder:free"
+        );
+
+        // 5. RuntimeEngine without configured keys emits clean Spanish ErrorOccurred (never raw `Failed(...)`).
+        let app_root = TempDirGuard::new("no_keys_engine");
+        let paths = AppPaths::from_root(&app_root.path);
+        let db = StorageDb::open_in_memory().expect("mem db");
+        let secrets = Arc::new(InMemorySecretStore::default());
+        let transport: Arc<dyn LlmTransport> = Arc::new(MockTransport::new(vec![]));
+        let fetcher: Arc<dyn ModelDiscoveryFetcher> = Arc::new(MockFetcher {
+            calls: AtomicUsize::new(0),
+            fail_next: std::sync::atomic::AtomicBool::new(true),
+        });
+        let mut engine =
+            RuntimeEngine::with_components_and_fetcher(paths, db, secrets, transport, fetcher);
+        assert!(engine.catalog().default_combos[0].candidates.is_empty());
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        engine
+            .handle_command(
+                CommandInvocation {
+                    id: CommandId::new("chat.send"),
+                    args: serde_json::json!({
+                        "thread_id": "t1",
+                        "prompt": "hola",
+                        "combo_id": "tier1-free"
+                    }),
+                },
+                &ev_tx,
+            )
+            .await;
+
+        let ev = ev_rx.recv().await.expect("error event emitted immediately");
+        match ev {
+            UiEvent::ErrorOccurred { message, .. } => {
+                assert!(!message.contains("Failed("));
+                assert!(!message.contains("No healthy candidate"));
+                assert!(message.contains("Ajustes"));
+            }
+            other => panic!("expected ErrorOccurred, got {other:?}"),
+        }
     }
 }

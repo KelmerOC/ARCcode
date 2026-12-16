@@ -1,27 +1,45 @@
-//! Single-process `tokio::sync::mpsc` runtime engine (`ADR-005`).
+//! Single-process `tokio::sync::mpsc` runtime engine (`ADR-005`) with live
+//! dynamic model discovery, SQLite cache fallback, and `PaidOnly` self-healing (`ADR-012`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arccode_core::cir::{CirSession, ContentBlock, Role, SessionProfile};
 use arccode_core::commands::WorkMode;
-use arccode_core::guard::TurnRequirements;
-use arccode_core::router::{ComboConfig, ComboRouter};
+use arccode_core::guard::{ModelCapabilities, TurnRequirements};
+use arccode_core::model_discovery::{
+    ALL_TIER1_PROVIDERS, ComboSubstitutionWarning, DEFAULT_OLLAMA_BASE_URL, ModelPricingTier,
+    PROVIDER_AI_STUDIO, PROVIDER_CEREBRAS, PROVIDER_OLLAMA, PROVIDER_OPENROUTER,
+    ProviderCatalogSnapshot, apply_combo_substitutions, check_combo_health, key_fingerprint,
+    missing_key_message, ollama_not_detected_message,
+};
+use arccode_core::router::{CandidateKey, ComboConfig, ComboRouter};
 use arccode_core::{CommandInvocation, UiEvent};
 use arccode_storage::AppPaths;
 use arccode_storage::db::StorageDb;
 use arccode_storage::drafts::save_draft;
+use arccode_storage::model_cache::{
+    DEFAULT_CACHE_TTL_MS, clear_paid_overrides_for_provider, clear_provider_cache,
+    load_paid_overrides_map, mark_model_paid_only,
+};
 use arccode_storage::secrets::{OsKeyringStore, SecretStore};
 use tokio::sync::{mpsc, watch};
 
 use crate::approval::{ApprovalCoordinator, ApprovalDecision};
-use crate::catalog::{CatalogDocument, load_catalog};
-use crate::executor::{ExecutionContext, execute_combo_turn};
+use crate::catalog::{
+    CatalogDocument, build_single_model_combo, load_catalog, sync_catalog_with_snapshots,
+};
+use crate::discovery::{
+    ModelDiscoveryFetcher, ReqwestDiscoveryFetcher, commit_discovered_catalog,
+    load_initial_provider_snapshot, lookup_fresh_or_stale_cache,
+};
+use crate::executor::{ExecutionContext, PaidModelRecord, execute_combo_turn};
 use crate::providers::{LlmTransport, ReqwestLlmTransport};
 use crate::secret_redactor::{RedactedFileLogger, SecretRedactor};
 use crate::tokens::TokenEstimator;
 
-/// Core runtime state driving MVP chat turns, secrets, approvals, and drafts.
+/// Core runtime state driving MVP chat turns, dynamic discovery, secrets, approvals, and drafts.
 pub struct RuntimeEngine {
     paths: AppPaths,
     db: StorageDb,
@@ -33,61 +51,101 @@ pub struct RuntimeEngine {
     logger: Option<RedactedFileLogger>,
     secrets: Arc<dyn SecretStore>,
     transport: Arc<dyn LlmTransport>,
+    fetcher: Arc<dyn ModelDiscoveryFetcher>,
+    provider_snapshots: HashMap<String, ProviderCatalogSnapshot>,
+    ollama_base_url: String,
+    cache_ttl_ms: i64,
     approvals: ApprovalCoordinator,
     cancel_tx: watch::Sender<bool>,
 }
 
 impl RuntimeEngine {
-    /// Initializes the external SQLite store, offline catalog, and OS keyring.
+    /// Initializes the external SQLite store, offline/cached catalogs, and OS keyring.
     pub fn initialize_default() -> Result<Self, String> {
         let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
         let db = StorageDb::open_external(&paths).map_err(|e| e.to_string())?;
-        let catalog = load_catalog(&paths);
-        let redactor = SecretRedactor::new();
-        let logger = RedactedFileLogger::new(&paths, redactor.clone()).ok();
         let secrets: Arc<dyn SecretStore> = Arc::new(OsKeyringStore);
         let transport: Arc<dyn LlmTransport> = Arc::new(ReqwestLlmTransport::new());
-        let (cancel_tx, _) = watch::channel(false);
-
-        Ok(Self {
-            paths,
-            db,
-            catalog,
-            router: ComboRouter::new(),
-            sessions: HashMap::new(),
-            estimator: TokenEstimator::new(),
-            redactor,
-            logger,
-            secrets,
-            transport,
-            approvals: ApprovalCoordinator::new(),
-            cancel_tx,
-        })
+        let fetcher: Arc<dyn ModelDiscoveryFetcher> = Arc::new(ReqwestDiscoveryFetcher::new());
+        Ok(Self::with_components_and_fetcher(
+            paths, db, secrets, transport, fetcher,
+        ))
     }
 
-    /// Creates an isolated engine for headless/smoke tests.
+    /// Creates an isolated engine for headless/smoke tests using the default HTTP discovery fetcher.
     pub fn with_components(
         paths: AppPaths,
         db: StorageDb,
         secrets: Arc<dyn SecretStore>,
         transport: Arc<dyn LlmTransport>,
     ) -> Self {
-        let catalog = load_catalog(&paths);
+        let fetcher: Arc<dyn ModelDiscoveryFetcher> = Arc::new(ReqwestDiscoveryFetcher::new());
+        Self::with_components_and_fetcher(paths, db, secrets, transport, fetcher)
+    }
+
+    /// Creates an isolated engine with an injectable [`ModelDiscoveryFetcher`] for unit tests.
+    pub fn with_components_and_fetcher(
+        paths: AppPaths,
+        db: StorageDb,
+        secrets: Arc<dyn SecretStore>,
+        transport: Arc<dyn LlmTransport>,
+        fetcher: Arc<dyn ModelDiscoveryFetcher>,
+    ) -> Self {
+        let mut catalog = load_catalog(&paths);
         let redactor = SecretRedactor::new();
         let logger = RedactedFileLogger::new(&paths, redactor.clone()).ok();
         let (cancel_tx, _) = watch::channel(false);
+        let mut router = ComboRouter::new();
+        let now_ms = unix_now_ms_i64();
+        let cache_ttl_ms = DEFAULT_CACHE_TTL_MS;
+
+        let mut provider_snapshots = HashMap::new();
+        for provider_id in ALL_TIER1_PROVIDERS {
+            let api_key = secrets
+                .get_secret(&format!("provider.{provider_id}"))
+                .ok()
+                .flatten();
+            if let Some(ref k) = api_key {
+                redactor.register_secret(k);
+            }
+            let snap = load_initial_provider_snapshot(
+                &db,
+                provider_id,
+                api_key.as_deref(),
+                now_ms,
+                cache_ttl_ms,
+            );
+            apply_snapshot_paid_overrides_to_router(
+                &db,
+                &mut router,
+                provider_id,
+                api_key.as_deref(),
+            );
+            provider_snapshots.insert(provider_id.to_string(), snap);
+        }
+
+        let ordered_snaps: Vec<ProviderCatalogSnapshot> = ALL_TIER1_PROVIDERS
+            .iter()
+            .filter_map(|p| provider_snapshots.get(*p).cloned())
+            .collect();
+        let configured = compute_configured_providers(secrets.as_ref(), &provider_snapshots);
+        sync_catalog_with_snapshots(&mut catalog, &ordered_snaps, &configured);
 
         Self {
             paths,
             db,
             catalog,
-            router: ComboRouter::new(),
+            router,
             sessions: HashMap::new(),
             estimator: TokenEstimator::new(),
             redactor,
             logger,
             secrets,
             transport,
+            fetcher,
+            provider_snapshots,
+            ollama_base_url: String::from(DEFAULT_OLLAMA_BASE_URL),
+            cache_ttl_ms,
             approvals: ApprovalCoordinator::new(),
             cancel_tx,
         }
@@ -99,6 +157,125 @@ impl RuntimeEngine {
 
     pub fn paths(&self) -> &AppPaths {
         &self.paths
+    }
+
+    pub fn snapshot_for(&self, provider_id: &str) -> Option<&ProviderCatalogSnapshot> {
+        self.provider_snapshots.get(provider_id)
+    }
+
+    pub fn set_cache_ttl_ms(&mut self, ttl_ms: i64) {
+        self.cache_ttl_ms = ttl_ms.max(0);
+    }
+
+    /// Emits initial cached/offline provider snapshots, key status, and combo health warnings to UI.
+    pub async fn emit_initial_state(&mut self, event_tx: &mpsc::Sender<UiEvent>) {
+        for provider_id in ALL_TIER1_PROVIDERS {
+            if let Some(snap) = self.provider_snapshots.get(provider_id) {
+                let _ = event_tx
+                    .send(UiEvent::CatalogUpdated {
+                        snapshot: snap.clone(),
+                    })
+                    .await;
+            }
+        }
+        let _ = event_tx
+            .send(UiEvent::ProviderStatusUpdated {
+                configured_providers: self.configured_providers_list(),
+            })
+            .await;
+        let warnings = self.collect_combo_warnings();
+        let _ = event_tx
+            .send(UiEvent::ComboHealthWarnings { warnings })
+            .await;
+    }
+
+    fn configured_providers_list(&self) -> Vec<String> {
+        compute_configured_providers(self.secrets.as_ref(), &self.provider_snapshots)
+    }
+
+    fn ordered_snapshots(&self) -> Vec<ProviderCatalogSnapshot> {
+        ALL_TIER1_PROVIDERS
+            .iter()
+            .filter_map(|p| self.provider_snapshots.get(*p).cloned())
+            .collect()
+    }
+
+    fn collect_combo_warnings(&self) -> Vec<ComboSubstitutionWarning> {
+        let snaps = self.ordered_snapshots();
+        let mut warnings = Vec::new();
+        for combo in &self.catalog.default_combos {
+            warnings.extend(check_combo_health(combo, &snaps));
+        }
+        warnings
+    }
+
+    async fn refresh_provider_and_emit(
+        &mut self,
+        provider_id: &str,
+        force_refresh: bool,
+        event_tx: &mpsc::Sender<UiEvent>,
+    ) {
+        if force_refresh {
+            self.router.clear_provider_paid_overrides(provider_id);
+        }
+        let api_key = self
+            .secrets
+            .get_secret(&format!("provider.{provider_id}"))
+            .ok()
+            .flatten();
+        if let Some(ref k) = api_key {
+            self.redactor.register_secret(k);
+        }
+
+        let base_url = (provider_id == PROVIDER_OLLAMA).then(|| self.ollama_base_url.clone());
+        let now_ms = unix_now_ms_i64();
+
+        let mut snapshot = match lookup_fresh_or_stale_cache(
+            &self.db,
+            provider_id,
+            api_key.as_deref(),
+            now_ms,
+            self.cache_ttl_ms,
+            force_refresh,
+        ) {
+            Ok(fresh) => fresh,
+            Err(stale_fallback) => {
+                let fetch_res = self
+                    .fetcher
+                    .fetch_models(provider_id, api_key.as_deref(), base_url.as_deref())
+                    .await;
+                commit_discovered_catalog(
+                    &self.db,
+                    provider_id,
+                    api_key.as_deref(),
+                    now_ms,
+                    self.cache_ttl_ms,
+                    fetch_res,
+                    stale_fallback,
+                )
+            }
+        };
+
+        if let Some(ref err) = snapshot.last_error {
+            snapshot.last_error = Some(self.redactor.redact(err));
+        }
+
+        self.provider_snapshots
+            .insert(provider_id.to_string(), snapshot.clone());
+        let ordered = self.ordered_snapshots();
+        let configured = self.configured_providers_list();
+        sync_catalog_with_snapshots(&mut self.catalog, &ordered, &configured);
+
+        let _ = event_tx.send(UiEvent::CatalogUpdated { snapshot }).await;
+        let _ = event_tx
+            .send(UiEvent::ProviderStatusUpdated {
+                configured_providers: configured,
+            })
+            .await;
+        let warnings = self.collect_combo_warnings();
+        let _ = event_tx
+            .send(UiEvent::ComboHealthWarnings { warnings })
+            .await;
     }
 
     fn log(&self, level: &str, msg: &str) {
@@ -152,19 +329,146 @@ impl RuntimeEngine {
                 let now_ms = cmd.args.get("now_ms").and_then(|v| v.as_i64()).unwrap_or(0);
                 let _ = save_draft(&self.db, thread_id, content, now_ms);
             }
+            "models.refresh" => {
+                if let Some(url) = cmd
+                    .args
+                    .get("ollama_base_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.ollama_base_url = url.to_string();
+                }
+                let force = cmd
+                    .args
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let target = cmd
+                    .args
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("all");
+
+                if target == "all" {
+                    for provider_id in ALL_TIER1_PROVIDERS {
+                        let can_query_without_key =
+                            matches!(provider_id, PROVIDER_OPENROUTER | PROVIDER_OLLAMA);
+                        let has_key = self
+                            .secrets
+                            .get_secret(&format!("provider.{provider_id}"))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|k| !k.trim().is_empty());
+                        if can_query_without_key || has_key {
+                            self.refresh_provider_and_emit(provider_id, force, event_tx)
+                                .await;
+                        }
+                    }
+                } else if ALL_TIER1_PROVIDERS.contains(&target) {
+                    self.refresh_provider_and_emit(target, force, event_tx)
+                        .await;
+                }
+            }
+            "models.refresh_stale" => {
+                for provider_id in ALL_TIER1_PROVIDERS {
+                    let is_stale = self
+                        .provider_snapshots
+                        .get(provider_id)
+                        .is_none_or(|s| s.stale);
+                    if !is_stale {
+                        continue;
+                    }
+                    let can_query_without_key =
+                        matches!(provider_id, PROVIDER_OPENROUTER | PROVIDER_OLLAMA);
+                    let has_key = self
+                        .secrets
+                        .get_secret(&format!("provider.{provider_id}"))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|k| !k.trim().is_empty());
+                    if can_query_without_key || has_key {
+                        self.refresh_provider_and_emit(provider_id, false, event_tx)
+                            .await;
+                    }
+                }
+            }
+            "ollama.set_base_url" => {
+                if let Some(url) = cmd
+                    .args
+                    .get("base_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.ollama_base_url = url.to_string();
+                    self.refresh_provider_and_emit(PROVIDER_OLLAMA, true, event_tx)
+                        .await;
+                }
+            }
+            "combo.apply_substitutions" => {
+                let snaps = self.ordered_snapshots();
+                let warnings = self.collect_combo_warnings();
+                let mut total_replaced = 0usize;
+                for combo in &mut self.catalog.default_combos {
+                    total_replaced += apply_combo_substitutions(combo, &warnings, &snaps);
+                }
+                let remaining = self.collect_combo_warnings();
+                let _ = event_tx
+                    .send(UiEvent::ComboHealthWarnings {
+                        warnings: remaining,
+                    })
+                    .await;
+                let msg = if total_replaced > 0 {
+                    format!(
+                        "Se sustituyeron {total_replaced} modelo(s) retirados o de pago por alternativas gratuitas activas."
+                    )
+                } else {
+                    String::from("Todos los combos ya apuntan a modelos gratuitos activos.")
+                };
+                let _ = event_tx.send(UiEvent::Notice { message: msg }).await;
+            }
             "secret.set" => {
-                if let (Some(key), Some(val)) = (
-                    cmd.args.get("key").and_then(|v| v.as_str()),
-                    cmd.args.get("value").and_then(|v| v.as_str()),
-                ) {
+                let explicit_provider = cmd
+                    .args
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let key_name = cmd
+                    .args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| explicit_provider.as_ref().map(|p| format!("provider.{p}")));
+
+                if let (Some(key), Some(val)) =
+                    (key_name, cmd.args.get("value").and_then(|v| v.as_str()))
+                {
                     self.redactor.register_secret(val);
-                    match self.secrets.set_secret(key, val) {
+                    match self.secrets.set_secret(&key, val) {
                         Ok(()) => {
                             let _ = event_tx
                                 .send(UiEvent::Notice {
-                                    message: format!("Secret stored in OS keyring for `{key}`"),
+                                    message: format!("Clave guardada en llavero del SO ({key})."),
                                 })
                                 .await;
+                            let _ = event_tx
+                                .send(UiEvent::ProviderStatusUpdated {
+                                    configured_providers: self.configured_providers_list(),
+                                })
+                                .await;
+
+                            let provider_id = explicit_provider
+                                .or_else(|| key.strip_prefix("provider.").map(str::to_string));
+                            if let Some(pid) = provider_id
+                                && ALL_TIER1_PROVIDERS.contains(&pid.as_str())
+                            {
+                                let _ = clear_provider_cache(&self.db, &pid);
+                                let _ = clear_paid_overrides_for_provider(&self.db, &pid, None);
+                                self.refresh_provider_and_emit(&pid, true, event_tx).await;
+                            }
                         }
                         Err(err) => {
                             let _ = event_tx
@@ -241,19 +545,19 @@ impl RuntimeEngine {
                 let _ = self.cancel_tx.send(false);
                 let mut cancel_rx = self.cancel_tx.subscribe();
 
-                let combo_id = cmd
-                    .args
-                    .get("combo_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tier1-free");
-                let combo = self
-                    .catalog
-                    .default_combos
-                    .iter()
-                    .find(|c| c.id == combo_id)
-                    .cloned()
-                    .unwrap_or_else(ComboConfig::default);
-
+                let combo = match self.validate_and_resolve_combo_for_chat(&cmd.args) {
+                    Ok(c) => c,
+                    Err(user_msg) => {
+                        self.log("WARN", &user_msg);
+                        let _ = event_tx
+                            .send(UiEvent::ErrorOccurred {
+                                thread_id: Some(thread_id),
+                                message: user_msg,
+                            })
+                            .await;
+                        return;
+                    }
+                };
                 let est_tokens = self.estimator.estimate_text(&prompt);
                 let session = ensure_session_in(&mut self.sessions, &self.db, &thread_id);
                 session.push_message(
@@ -273,6 +577,7 @@ impl RuntimeEngine {
                     needs_vision: false,
                 };
 
+                let mut paid_records: Vec<PaidModelRecord> = Vec::new();
                 let result = execute_combo_turn(ExecutionContext {
                     transport: &self.transport,
                     router: &mut self.router,
@@ -280,6 +585,8 @@ impl RuntimeEngine {
                     session,
                     estimator: &mut self.estimator,
                     secrets: self.secrets.as_ref(),
+                    paid_records: Some(&mut paid_records),
+                    ollama_base_url: Some(&self.ollama_base_url),
                     redactor: &self.redactor,
                     thread_id: &thread_id,
                     requirements: &req,
@@ -287,6 +594,20 @@ impl RuntimeEngine {
                     cancel_rx: &mut cancel_rx,
                 })
                 .await;
+
+                for rec in paid_records {
+                    let _ = mark_model_paid_only(
+                        &self.db,
+                        &rec.provider_id,
+                        &rec.model_id,
+                        &rec.key_fingerprint,
+                        &rec.reason,
+                        rec.marked_at_ms,
+                    );
+                }
+
+                // Re-sync snapshots from SQLite in case execution marked any model PaidOnly.
+                self.sync_paid_overrides_from_db(event_tx).await;
 
                 match result {
                     Ok(outcome) => {
@@ -300,7 +621,7 @@ impl RuntimeEngine {
                             .await;
                     }
                     Err(err) => {
-                        let msg = self.redactor.redact(&format!("{err:?}"));
+                        let msg = self.redactor.redact(&err.to_user_message());
                         self.log("ERROR", &msg);
                         let _ = event_tx
                             .send(UiEvent::ErrorOccurred {
@@ -312,6 +633,204 @@ impl RuntimeEngine {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn validate_and_resolve_combo_for_chat(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<ComboConfig, String> {
+        let explicit_provider = args
+            .get("provider_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_model = args
+            .get("model_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(provider_id) = explicit_provider
+            && provider_id != "tier1-free"
+        {
+            if provider_id == PROVIDER_OLLAMA {
+                let has_local_models = self
+                    .provider_snapshots
+                    .get(PROVIDER_OLLAMA)
+                    .is_some_and(|s| !s.models.is_empty());
+                if !has_local_models {
+                    return Err(format!(
+                        "{}. Instálalo o descarga un modelo en este equipo.",
+                        ollama_not_detected_message(true)
+                    ));
+                }
+            } else {
+                let has_key = self
+                    .secrets
+                    .get_secret(&format!("provider.{provider_id}"))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|k| !k.trim().is_empty());
+                if !has_key {
+                    return Err(format!(
+                        "{}. Agrégala en Ajustes (⚙) antes de enviar mensajes.",
+                        missing_key_message(provider_id, true)
+                    ));
+                }
+            }
+
+            let model_id = explicit_model.ok_or_else(|| {
+                String::from(
+                    "No hay ningún modelo seleccionado para este proveedor. Pulsa Actualizar (↻) o revisa los filtros en Ajustes.",
+                )
+            })?;
+            let caps = self.lookup_model_caps(provider_id, model_id);
+            return Ok(build_single_model_combo(provider_id, model_id, caps));
+        }
+
+        let combo_id = args
+            .get("combo_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tier1-free");
+
+        if let Some((provider_id, model_id)) = combo_id.split_once('/')
+            && ALL_TIER1_PROVIDERS.contains(&provider_id)
+        {
+            let caps = self.lookup_model_caps(provider_id, model_id);
+            return Ok(build_single_model_combo(provider_id, model_id, caps));
+        }
+
+        let combo = self
+            .catalog
+            .default_combos
+            .iter()
+            .find(|c| c.id == combo_id)
+            .cloned()
+            .unwrap_or_default();
+
+        if combo.candidates.is_empty() {
+            return Err(String::from(
+                "No hay ningún proveedor configurado con modelos reales disponibles. Abre Ajustes (⚙) e ingresa una API key (Google AI Studio, OpenRouter o Cerebras) o inicia Ollama.",
+            ));
+        }
+
+        Ok(combo)
+    }
+
+    fn lookup_model_caps(&self, provider_id: &str, model_id: &str) -> ModelCapabilities {
+        self.provider_snapshots
+            .get(provider_id)
+            .and_then(|s| s.models.iter().find(|m| m.model_id == model_id))
+            .map(|m| m.capabilities.clone())
+            .unwrap_or(ModelCapabilities {
+                max_context_tokens: 128_000,
+                effective_tpm_cap: None,
+                supports_tools: true,
+                supports_json_schema: true,
+                supports_vision: false,
+            })
+    }
+
+    async fn sync_paid_overrides_from_db(&mut self, event_tx: &mpsc::Sender<UiEvent>) {
+        let mut any_changed = false;
+        let now_ms = unix_now_ms_i64();
+
+        for provider_id in ALL_TIER1_PROVIDERS {
+            let api_key = self
+                .secrets
+                .get_secret(&format!("provider.{provider_id}"))
+                .ok()
+                .flatten();
+            let fp = key_fingerprint(api_key.as_deref());
+            let Ok(overrides) = load_paid_overrides_map(&self.db, provider_id, &fp) else {
+                continue;
+            };
+            if overrides.is_empty() {
+                continue;
+            }
+            if let Some(snap) = self.provider_snapshots.get_mut(provider_id) {
+                let mut snap_changed = false;
+                for model in &mut snap.models {
+                    if let Some(reason) = overrides.get(&model.model_id)
+                        && model.pricing != ModelPricingTier::PaidOnly
+                    {
+                        model.pricing = ModelPricingTier::PaidOnly;
+                        model.verified_free = false;
+                        model.paid_override_reason = Some(reason.clone());
+                        snap_changed = true;
+                    }
+                }
+                if snap_changed {
+                    snap.updated_at_ms = snap.updated_at_ms.max(now_ms);
+                    any_changed = true;
+                    let _ = event_tx
+                        .send(UiEvent::CatalogUpdated {
+                            snapshot: snap.clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+
+        if any_changed {
+            let ordered = self.ordered_snapshots();
+            let configured = self.configured_providers_list();
+            sync_catalog_with_snapshots(&mut self.catalog, &ordered, &configured);
+            let warnings = self.collect_combo_warnings();
+            let _ = event_tx
+                .send(UiEvent::ComboHealthWarnings { warnings })
+                .await;
+        }
+    }
+}
+
+fn compute_configured_providers(
+    secrets: &dyn SecretStore,
+    snapshots: &HashMap<String, ProviderCatalogSnapshot>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for provider_id in [PROVIDER_AI_STUDIO, PROVIDER_OPENROUTER, PROVIDER_CEREBRAS] {
+        if secrets
+            .get_secret(&format!("provider.{provider_id}"))
+            .ok()
+            .flatten()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            out.push(provider_id.to_string());
+        }
+    }
+    if snapshots
+        .get(PROVIDER_OLLAMA)
+        .is_some_and(|s| !s.models.is_empty())
+    {
+        out.push(String::from(PROVIDER_OLLAMA));
+    }
+    out
+}
+
+fn apply_snapshot_paid_overrides_to_router(
+    db: &StorageDb,
+    router: &mut ComboRouter,
+    provider_id: &str,
+    api_key: Option<&str>,
+) {
+    let fp = key_fingerprint(api_key);
+    let account_id = if provider_id == PROVIDER_OLLAMA {
+        "local"
+    } else {
+        "default"
+    };
+    if let Ok(overrides) = load_paid_overrides_map(db, provider_id, &fp) {
+        for (model_id, reason) in overrides {
+            router.mark_model_paid_only(
+                CandidateKey {
+                    provider_id: provider_id.to_string(),
+                    model_id,
+                    account_id: account_id.to_string(),
+                },
+                reason,
+            );
         }
     }
 }
@@ -327,11 +846,18 @@ fn ensure_session_in<'a>(
             format!("sess-{thread_id}"),
             SessionProfile {
                 provider_id: String::from("ai_studio"),
-                model_id: String::from("gemini-2.5-flash"),
+                model_id: String::from("gemini-flash-latest"),
                 account_id: String::from("default"),
                 work_mode: WorkMode::Build,
                 reasoning_effort: None,
             },
         )
     })
+}
+
+fn unix_now_ms_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
