@@ -7,12 +7,119 @@ use chrono::Utc;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_PROBE_CONCURRENCY: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbePolicy {
+    pub max_concurrency: usize,
+    pub min_interval: Duration,
+}
+
+pub fn probe_policy_for(spec: &ProviderSpec) -> ProbePolicy {
+    if spec.rps_limit == Some(1) {
+        return ProbePolicy {
+            max_concurrency: 1,
+            min_interval: Duration::from_millis(1050),
+        };
+    }
+    match spec.id {
+        "google" => ProbePolicy {
+            max_concurrency: 2,
+            min_interval: Duration::from_millis(350),
+        },
+        "openrouter" => ProbePolicy {
+            max_concurrency: 1,
+            min_interval: Duration::from_millis(650),
+        },
+        "cerebras" => ProbePolicy {
+            max_concurrency: 2,
+            min_interval: Duration::from_millis(250),
+        },
+        "groq" => ProbePolicy {
+            max_concurrency: 2,
+            min_interval: Duration::from_millis(350),
+        },
+        "nvidia-nim" => ProbePolicy {
+            max_concurrency: 1,
+            min_interval: Duration::from_millis(450),
+        },
+        "sambanova" => ProbePolicy {
+            max_concurrency: 1,
+            min_interval: Duration::from_millis(650),
+        },
+        "ollama" => ProbePolicy {
+            max_concurrency: 1,
+            min_interval: Duration::from_millis(50),
+        },
+        _ => ProbePolicy {
+            max_concurrency: 2,
+            min_interval: Duration::from_millis(300),
+        },
+    }
+}
+
+struct ProviderProbeLimiter {
+    semaphore: Arc<Semaphore>,
+    next_slot: tokio::sync::Mutex<Instant>,
+    min_interval: Duration,
+}
+
+impl ProviderProbeLimiter {
+    fn new(policy: ProbePolicy) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(policy.max_concurrency.max(1))),
+            next_slot: tokio::sync::Mutex::new(Instant::now()),
+            min_interval: policy.min_interval,
+        }
+    }
+
+    async fn acquire(&self, enforce_pace: bool) -> OwnedSemaphorePermit {
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("probe semaphore");
+        if enforce_pace && !self.min_interval.is_zero() {
+            let mut next = self.next_slot.lock().await;
+            let now = Instant::now();
+            if *next > now {
+                tokio::time::sleep(*next - now).await;
+            }
+            *next = Instant::now() + self.min_interval;
+        }
+        permit
+    }
+}
+
+fn limiter_for_provider(spec: &'static ProviderSpec) -> Arc<ProviderProbeLimiter> {
+    static LIMITERS: OnceLock<Mutex<BTreeMap<&'static str, Arc<ProviderProbeLimiter>>>> =
+        OnceLock::new();
+    let registry = LIMITERS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = registry.lock().expect("limiter registry lock");
+    guard
+        .entry(spec.id)
+        .or_insert_with(|| Arc::new(ProviderProbeLimiter::new(probe_policy_for(spec))))
+        .clone()
+}
+
+fn should_enforce_pace(spec: &ProviderSpec, overrides: &EndpointOverrides) -> bool {
+    if std::env::var("ARCCODE_TEST_ENFORCE_PACE").as_deref() == Ok("1") {
+        return true;
+    }
+    if overrides.chat_url.is_some() {
+        return false;
+    }
+    let env_key = format!(
+        "ARCCODE_TEST_{}_CHAT_URL",
+        spec.id.to_ascii_uppercase().replace('-', "_")
+    );
+    std::env::var_os(&env_key).is_none()
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct CatalogModelMeta {
@@ -277,19 +384,25 @@ pub async fn probe_key_models(
         };
     }
 
+    let limiter = limiter_for_provider(spec);
+    let enforce_pace = should_enforce_pace(spec, overrides);
+
     // Probe the first candidate sequentially to fail fast on 401/403 invalid API keys.
     let first = &discovered[0];
-    let first_res = probe_single_model(
-        client,
-        spec,
-        api_key,
-        first,
-        catalog_meta.get(&first.id),
-        timeout,
-        overrides,
-        redactor,
-    )
-    .await;
+    let first_res = {
+        let _permit = limiter.acquire(enforce_pace).await;
+        probe_single_model(
+            client,
+            spec,
+            api_key,
+            first,
+            catalog_meta.get(&first.id),
+            timeout,
+            overrides,
+            redactor,
+        )
+        .await
+    };
 
     if first_res.status == ModelProbeStatus::AuthError {
         let mut results = vec![first_res];
@@ -318,30 +431,16 @@ pub async fn probe_key_models(
     }
 
     let mut results = vec![first_res];
-    let concurrency = if spec.rps_limit == Some(1) {
-        1
-    } else {
-        MAX_PROBE_CONCURRENCY
-    };
-    let sem = Arc::new(Semaphore::new(concurrency));
     let mut handles = Vec::new();
     for model in discovered.iter().skip(1).cloned() {
-        let permit_sem = sem.clone();
+        let limiter = limiter.clone();
         let client = client.clone();
         let meta = catalog_meta.get(&model.id).cloned();
         let overrides = overrides.clone();
         let key_owned = api_key.map(str::to_owned);
-        let pace_delay = if spec.rps_limit == Some(1) {
-            Some(Duration::from_millis(1050))
-        } else {
-            None
-        };
         let known_secrets: Vec<String> = key_owned.iter().cloned().collect();
         handles.push(tokio::spawn(async move {
-            let _permit = permit_sem.acquire_owned().await.expect("semaphore");
-            if let Some(d) = pace_delay {
-                tokio::time::sleep(d).await;
-            }
+            let _permit = limiter.acquire(enforce_pace).await;
             let local_redactor = SecretRedactor::new();
             for s in &known_secrets {
                 local_redactor.register(s);
@@ -374,5 +473,113 @@ pub async fn probe_key_models(
         key_valid: !any_auth_error,
         error: any_auth_error.then(|| "Clave API rechazada (HTTP 401/403).".to_owned()),
         models: results,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::find_provider;
+    use axum::{Router, extract::State, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn provider_probe_policies_bound_free_tier_concurrency() {
+        assert_eq!(probe_policy_for(find_provider("openrouter").unwrap()).max_concurrency, 1);
+        assert_eq!(probe_policy_for(find_provider("mistral").unwrap()).max_concurrency, 1);
+        assert_eq!(probe_policy_for(find_provider("nvidia-nim").unwrap()).max_concurrency, 1);
+        assert_eq!(probe_policy_for(find_provider("sambanova").unwrap()).max_concurrency, 1);
+        assert_eq!(probe_policy_for(find_provider("ollama").unwrap()).max_concurrency, 1);
+        assert_eq!(probe_policy_for(find_provider("google").unwrap()).max_concurrency, 2);
+        assert_eq!(probe_policy_for(find_provider("cerebras").unwrap()).max_concurrency, 2);
+        assert_eq!(probe_policy_for(find_provider("groq").unwrap()).max_concurrency, 2);
+    }
+
+    #[derive(Clone, Default)]
+    struct MockCounter {
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+    }
+
+    async fn spawn_concurrency_mock() -> (String, MockCounter) {
+        let counter = MockCounter::default();
+        let app = Router::new()
+            .route(
+                "/chat",
+                post(|State(st): State<MockCounter>| async move {
+                    let cur = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    st.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    st.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "id": "ok",
+                        "choices": [{ "message": { "role": "assistant", "content": "pong" } }]
+                    }))
+                }),
+            )
+            .with_state(counter.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{}/chat", addr.port()), counter)
+    }
+
+    #[tokio::test]
+    async fn concurrent_key_probes_respect_provider_concurrency_cap() {
+        for prov_id in ["openrouter", "google"] {
+            let spec = find_provider(prov_id).unwrap();
+            let policy = probe_policy_for(spec);
+            let (chat_url, counter) = spawn_concurrency_mock().await;
+            let client = Client::new();
+            let discovered: Vec<DiscoveredModel> = (0..6)
+                .map(|i| DiscoveredModel {
+                    id: format!("m-{i}"),
+                    name: format!("Model {i}"),
+                })
+                .collect();
+            let overrides = EndpointOverrides {
+                models_url: None,
+                chat_url: Some(chat_url),
+            };
+            let meta = BTreeMap::new();
+            let favs = BTreeSet::new();
+            let redactor = SecretRedactor::new();
+
+            let (out1, out2) = tokio::join!(
+                probe_key_models(
+                    &client,
+                    spec,
+                    Some("k1"),
+                    &discovered,
+                    &meta,
+                    &favs,
+                    Duration::from_secs(5),
+                    &overrides,
+                    &redactor,
+                ),
+                probe_key_models(
+                    &client,
+                    spec,
+                    Some("k2"),
+                    &discovered,
+                    &meta,
+                    &favs,
+                    Duration::from_secs(5),
+                    &overrides,
+                    &redactor,
+                )
+            );
+            assert!(out1.key_valid && out1.models.iter().all(|m| m.status.is_green()));
+            assert!(out2.key_valid && out2.models.iter().all(|m| m.status.is_green()));
+            let observed = counter.max_in_flight.load(Ordering::SeqCst);
+            assert!(
+                observed <= policy.max_concurrency,
+                "provider {prov_id} exceeded max_concurrency {}: observed {observed}",
+                policy.max_concurrency
+            );
+        }
     }
 }
