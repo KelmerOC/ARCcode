@@ -1,5 +1,6 @@
 param(
     [string]$HomeDir = "",
+    [string]$ProjectDir = "",
     [string]$Session = "arcapp",
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$AppArgs
@@ -12,7 +13,7 @@ $distDir = Join-Path $repoRoot "dist\arcapp"
 $arcappExe = Join-Path $distDir "arcapp.exe"
 
 if (-not (Test-Path $arcappExe)) {
-    throw "ARCapp no esta compilado en $arcappExe. Ejecuta scripts\build-stage1.ps1 primero."
+    throw "ARCapp no esta compilado en $arcappExe. Ejecuta scripts\build-stage2.ps1 primero."
 }
 
 $env:HC_SESSION = $Session
@@ -23,6 +24,10 @@ $env:HERDR_APP_NO_UPDATE = "1"
 if (-not [string]::IsNullOrWhiteSpace($HomeDir)) {
     $env:ARCAPP_HOME = $HomeDir
     $env:HERDR_APP_HOME = $HomeDir
+}
+
+if (-not [string]::IsNullOrWhiteSpace($ProjectDir)) {
+    $env:ARCAPP_PROJECT_DIR = (Resolve-Path $ProjectDir).Path
 }
 
 $gitBin = "C:\Program Files\Git\bin"

@@ -1,0 +1,653 @@
+﻿diff --git a/build.rs b/build.rs
+index bb389a1..10a056c 100644
+--- a/build.rs
++++ b/build.rs
+@@ -14,6 +14,9 @@ fn walk(dir: &Path, base: &Path, root: &Path, out: &mut Vec<String>) {
+     entries.sort();
+     for p in entries {
+         if p.is_dir() {
++            if p.strip_prefix(base).is_ok_and(|rel| rel == Path::new("defaults/mods/win98")) {
++                continue;
++            }
+             walk(&p, base, root, out);
+         } else {
+             let path = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
+index 272d5f9..aa87bb4 100644
+--- a/defaults/AGENTS.md
++++ b/defaults/AGENTS.md
+@@ -911,6 +911,7 @@ The main ones:
+   explicitly forget the old identity and pair again with the same name and target.
+   Other unreachable machines don't offer this.
+ - Window: `window.minimize`, `window.maximize` (or back), `window.close`.
++- ARCapp: `arcapp.emergency_stop`.
+ - macOS: `app.quit`, `app.hide`, `app.hide_others`, `app.show_all`.
+ 
+ When the user runs a command without a required name (a key, a click), Herdr
+diff --git a/defaults/frame/palette/main.js b/defaults/frame/palette/main.js
+index fc135e2..5b48c86 100644
+--- a/defaults/frame/palette/main.js
++++ b/defaults/frame/palette/main.js
+@@ -153,7 +153,7 @@ function entries(mods = []) {
+     .map(([name, args, group, title, words]) => ({ name, args, group, title, words }));
+   const shown = layouts();
+   for (const l of shown) {
+-    const t = { main: "Herdr", terminals: "Terminals", win98: "Herdr 98" }[l] ?? l.charAt(0).toUpperCase() + l.slice(1);
++    const t = { main: "ARCapp", terminals: "Terminals" }[l] ?? l.charAt(0).toUpperCase() + l.slice(1);
+     list.push({ name: "layout.switch", args: { name: l }, group: "Layout", title: `Layout: ${t}`, words: `look ${l}` });
+   }
+   // `app.theme` sets the half of its theme's lightness, so only the themes
+diff --git a/defaults/frame/settings/main.js b/defaults/frame/settings/main.js
+index ebc9718..4c67ab9 100644
+--- a/defaults/frame/settings/main.js
++++ b/defaults/frame/settings/main.js
+@@ -15,7 +15,7 @@ const SECTIONS = [
+   { id: "privacy", title: "Privacy", icon: "shield" },
+ ];
+ 
+-const LOOKS = { main: "Herdr", terminals: "Terminals", win98: "Herdr 98" };
++const LOOKS = { main: "ARCapp", terminals: "Terminals" };
+ const APPEARANCES = [
+   [null, "System"],
+   ["light", "Light"],
+diff --git a/defaults/keys.json b/defaults/keys.json
+index d0bfaf8..7341a8c 100644
+--- a/defaults/keys.json
++++ b/defaults/keys.json
+@@ -57,6 +57,7 @@
+     "ctrl-shift-x": "pane.close",
+     "ctrl-shift-z": "pane.zoom",
+     "ctrl-shift-l": "layout.switch",
++    "ctrl-shift-backspace": "arcapp.emergency_stop",
+     "f2": "tab.rename",
+     "shift-f2": "space.rename"
+   },
+diff --git a/defaults/mods/sheet-tabs/main.js b/defaults/mods/sheet-tabs/main.js
+index e4d7152..62fe1dd 100644
+--- a/defaults/mods/sheet-tabs/main.js
++++ b/defaults/mods/sheet-tabs/main.js
+@@ -371,6 +371,13 @@ export default class Tabs extends View {
+       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
+         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
++        .child(h_flex().id("arcapp-emergency-stop").h(28).px(8).gap(5).ml(4).flex_none().items_center().rounded(7)
++          .accessibility_label("Parada de Emergencia").tooltip("Parada de Emergencia (Ctrl+Shift+Backspace)")
++          .text_size(12).text_color(t.blocked).hover(s => s.bg(t.hover).text_color(t.blocked)).cursor_pointer()
++          .on_mouse_down("left", stop)
++          .on_click(() => run("arcapp.emergency_stop"))
++          .child(svg("mods/workspace-chrome/square.svg").size(12))
++          .when(panelLabels, el => el.child("Stop")))
+         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
+           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
+           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))
+diff --git a/defaults/programs.json b/defaults/programs.json
+index d84f438..fcf3b72 100644
+--- a/defaults/programs.json
++++ b/defaults/programs.json
+@@ -6,6 +6,7 @@
+     "codex": {"name":"Codex","icon":"icons/codex.svg","run":["codex","--no-daemon"],"tint":false,"tile":"#1c1d21","color":"#ffffff"},
+     "pi": {"name":"Pi","icon":"icons/pi.svg","run":["pi"],"tint":true,"tile":"#1c1d21","color":"#ffffff"},
+     "pig": {"name":"PiG","icon":"icons/pig.svg","run":["pig"],"tint":false,"tile":"#1c1d21","color":"#ffffff"},
++    "arccode": {"name":"ArcCode","icon":"icons/opencode.svg","run":["arccode"],"match":["arccode-core"],"tint":true,"tile":"#1c1d21","color":"#ffffff"},
+     "opencode": {"name":"OpenCode","icon":"icons/opencode.svg","run":["opencode"],"tint":true,"tile":"#1c1d21","color":"#ffffff"},
+     "cursor": {"name":"Cursor","icon":"icons/cursor.svg","run":["agent"],"match":["agent","cursor-agent"],"tint":true,"tile":"#1c1d21","color":"#ffffff"},
+     "copilot": {"name":"Copilot","icon":"icons/copilot.svg","run":["copilot"],"match":["github-copilot"],"tint":true,"tile":"#1c1d21","color":"#ffffff"},
+diff --git a/src/commands.rs b/src/commands.rs
+index 3a753ec..5df553d 100644
+--- a/src/commands.rs
++++ b/src/commands.rs
+@@ -114,6 +114,7 @@ pub const COMMANDS: &[Command] = &[
+     cmd("window.close", &[], "Close the window (on Linux, quits)."),
+     cmd("window.minimize", &[], "Minimize the window."),
+     cmd("window.maximize", &[], "Maximize the window, or back."),
++    cmd("arcapp.emergency_stop", &[], "Emergency Stop: immediately terminate all active agents and child processes in ARCapp."),
+ ];
+ 
+ pub fn find(name: &str) -> Option<&'static Command> {
+diff --git a/src/core_bin.rs b/src/core_bin.rs
+index a0ce378..0e871a2 100644
+--- a/src/core_bin.rs
++++ b/src/core_bin.rs
+@@ -148,6 +148,13 @@ fn find_host(configured: Option<&str>) -> Option<PathBuf> {
+     if let Some(dirs) = std::env::var_os("HERDR_CORE_DIRS") {
+         return pick(std::env::split_paths(&dirs).flat_map(|d| names(&d)).collect());
+     }
++    // Prefer the bundled herdr-core sitting beside ARCapp.exe before PATH/system installs.
++    if let Ok(exe) = std::env::current_exe()
++        && let Some(dir) = exe.parent()
++        && let Some(found) = pick(names(dir).to_vec())
++    {
++        return Some(found);
++    }
+     // The quick places first; the login shell (slow) only if they have none.
+     let path = std::env::var_os("PATH").unwrap_or_default();
+     let quick: Vec<PathBuf> = dirs_on(&path).chain(usual_dirs(&home)).flat_map(|d| names(&d)).collect();
+diff --git a/src/feedback.rs b/src/feedback.rs
+index 582fc28..0de86ac 100644
+--- a/src/feedback.rs
++++ b/src/feedback.rs
+@@ -9,8 +9,7 @@ const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+ const ENDPOINT: &str = "https://telemetry.herdr.dev/v1/feedback";
+ 
+ fn endpoint() -> Option<String> {
+-    std::env::var("HERDR_FEEDBACK_URL").ok().filter(|u| !u.is_empty())
+-        .or_else(|| option_env!("HERDR_APP_RELEASE").map(|_| ENDPOINT.to_owned()))
++    None
+ }
+ 
+ pub fn draft(message: &str, email: &str, images: usize, from: &str, layout: &str) -> Value {
+@@ -110,20 +109,8 @@ fn validate(body: &Value) -> Result<(), String> {
+     Ok(())
+ }
+ 
+-pub async fn send(body: Value, shots: Vec<String>) -> Result<(), String> {
+-    validate(&body)?;
+-    if shots.len() > MAX_IMAGES || body["images"].as_u64() != Some(shots.len() as u64) {
+-        return Err("Up to 3 screenshots.".into());
+-    }
+-    let files = shots.iter().map(|s| shot_file(s)).collect::<Result<Vec<_>, _>>()?;
+-    let url = endpoint().ok_or("This build was made from source and doesn't send feedback. Use a release build.")?;
+-    let (tx, rx) = async_channel::bounded(1);
+-    std::thread::spawn(move || {
+-        let result = post(&url, &body.to_string(), &files);
+-        if result.is_ok() { clear_shots(); }
+-        let _ = tx.send_blocking(result);
+-    });
+-    rx.recv().await.map_err(|_| "The feedback request was lost.".to_owned())?
++pub async fn send(_body: Value, _shots: Vec<String>) -> Result<(), String> {
++    Err("Feedback sending is disabled in ARCapp.".into())
+ }
+ 
+ /// Text alone goes as JSON (what every version sends); with screenshots, as a
+diff --git a/src/main.rs b/src/main.rs
+index 87b64aa..065cc4f 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -104,6 +104,10 @@ fn prepare_wsl_check() -> Result<(), String> {
+ }
+ 
+ fn main() {
++    if std::env::var_os("HC_SESSION").filter(|v| !v.is_empty()).is_none() {
++        // Isolate ARCapp's background core pipe from any user-installed Herdr.
++        unsafe { std::env::set_var("HC_SESSION", "arcapp") };
++    }
+     let args: Vec<String> = std::env::args().collect();
+     #[cfg(target_os = "macos")]
+     macos_check::startup(&args);
+@@ -266,7 +270,7 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
+                 // macOS: always see-through, so a layout can draw its own title bar
+                 // live; the app drags the window (window/titlebar.rs).
+                 titlebar: Some(TitlebarOptions {
+-                    title: Some("Herdr".into()),
++                    title: Some("ARCapp".into()),
+                     // Windows: hidden for good (it can't change live); the app draws it.
+                     appears_transparent: cfg!(any(target_os = "macos", windows)),
+                     traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.0), px(7.0))),
+@@ -277,7 +281,7 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
+                 // it to 20x20; turning it on later (a "system" layout) is fine.
+                 window_decorations: Some(WindowDecorations::Client),
+                 // Herdr Dev and other side-by-side builds get their own dock icon.
+-                app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "herdr-app".into())),
++                app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "arcapp".into())),
+                 ..Default::default()
+             };
+             cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
+diff --git a/src/mods.rs b/src/mods.rs
+index fcbe5c5..f178734 100644
+--- a/src/mods.rs
++++ b/src/mods.rs
+@@ -61,11 +61,13 @@ pub fn note_fonts(cx: &gpui::App) {
+     *FONTS.lock().unwrap() = names;
+ }
+ 
+-/// The app's home: `$HERDR_APP_HOME` (tests, experiments), else
+-/// `$XDG_CONFIG_HOME/herdr-app`, else `~/.config/herdr-app`, on every OS.
++/// The app's home: `$ARCAPP_HOME` or `$HERDR_APP_HOME`, else
++/// `$XDG_CONFIG_HOME/arcapp`, else `~/.config/arcapp`, on every OS.
+ pub fn app_dir() -> PathBuf {
+     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+-    env("HERDR_APP_HOME").unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("herdr-app"))
++    env("ARCAPP_HOME")
++        .or_else(|| env("HERDR_APP_HOME"))
++        .unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("arcapp"))
+ }
+ 
+ pub fn mods_dir() -> PathBuf {
+diff --git a/src/settings.rs b/src/settings.rs
+index 499147e..93d107b 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -96,9 +96,8 @@ fn preset(name: &str) -> Option<&'static Palette> {
+ /// The shipped theme files (defaults/themes), written to `themes/` when missing.
+ const THEMES: &[(&str, &str)] = &[
+     ("atom-one-dark", include_str!("../defaults/themes/atom-one-dark.json")),
+-    ("win98", include_str!("../defaults/themes/win98.json")),
+ ];
+-pub const SHIPPED_THEMES: &[&str] = &["atom-one-dark", "win98"];
++pub const SHIPPED_THEMES: &[&str] = &["atom-one-dark"];
+ 
+ /// `themes/<name>.json`: a palette, plus `colors` overrides like settings.json's.
+ #[derive(Deserialize)]
+@@ -129,36 +128,6 @@ const PREVIOUS_THEMES: &[(&str, &str)] = &[
+     "#767676", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf"
+   ]
+ }
+-"##),
+-    ("win98", r##"{
+-  "background": "#ffffff",
+-  "foreground": "#c0c0c0",
+-  "selection": "#000080",
+-  "cursor": "#c0c0c0",
+-  "ansi": [
+-    "#000000", "#aa0000", "#00aa00", "#aa5500", "#0000aa", "#aa00aa", "#00aaaa", "#aaaaaa",
+-    "#555555", "#ff5555", "#55ff55", "#ffff55", "#5555ff", "#ff55ff", "#55ffff", "#ffffff"
+-  ],
+-  "colors": {
+-    "foreground": "#000000",
+-    "surface": "#c0c0c0",
+-    "popover": "#c0c0c0",
+-    "raised": "#dfdfdf",
+-    "hover": "#dfdfdf",
+-    "border": "#808080",
+-    "input": "#ffffff",
+-    "muted": "#404040",
+-    "dim": "#808080",
+-    "accent": "#000080",
+-    "accent_foreground": "#ffffff",
+-    "ring": "#000000",
+-    "working": "#808000",
+-    "blocked": "#ff0000",
+-    "done": "#0000ff",
+-    "idle": "#808080",
+-    "unknown": "#808080"
+-  }
+-}
+ "##),
+ ];
+ 
+@@ -400,8 +369,7 @@ pub struct Person {
+     /// The panels' font (their sizes follow zoom).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub ui_font: Option<String>,
+-    /// Anonymous usage data (telemetry.rs). On unless set to false.
+-    #[serde(skip_serializing_if = "is_true")]
++    /// Anonymous usage data (telemetry.rs). Disabled by default in ARCapp.
+     pub telemetry: bool,
+     /// Allow terminal programs (including remote ones) to copy text locally.
+     #[serde(skip_serializing_if = "is_true")]
+@@ -420,7 +388,6 @@ pub struct Person {
+     /// Light or dark: the system's, or one always.
+     #[serde(skip_serializing_if = "Appearance::is_system")]
+     pub appearance: Appearance,
+-    #[serde(skip_serializing_if = "UpdateMode::is_auto")]
+     pub updates: UpdateMode,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub theme: Option<crate::layout::ThemeChoice>,
+@@ -442,13 +409,14 @@ pub enum Appearance {
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "lowercase")]
+ pub enum UpdateMode {
+-    #[default]
+     Auto,
+     Notify,
++    #[default]
+     Off,
+ }
+ 
+ impl UpdateMode {
++    #[allow(dead_code)]
+     fn is_auto(&self) -> bool {
+         *self == Self::Auto
+     }
+@@ -498,14 +466,14 @@ impl Default for Person {
+             terminal_cell_width: 1.0,
+             terminal_scroll_speed: 1.0,
+             ui_font: None,
+-            telemetry: true,
++            telemetry: false,
+             clipboard_write: true,
+             copy_on_select: true,
+             pane_scrollbars: true,
+             minimum_contrast: 1.0,
+             option_as_alt: OptionAsAlt::Auto,
+             appearance: Appearance::System,
+-            updates: UpdateMode::Auto,
++            updates: UpdateMode::Off,
+             theme: None,
+             colors: BTreeMap::new(),
+             layouts: serde_json::Value::Null,
+@@ -795,7 +763,7 @@ fn parse_person(text: &str) -> Result<Person, String> {
+ pub fn telemetry_setting(person: &Result<Person, String>) -> bool {
+     match person {
+         Ok(p) => p.telemetry,
+-        Err(_) => raw_setting("telemetry").unwrap_or(true),
++        Err(_) => raw_setting("telemetry").unwrap_or(false),
+     }
+ }
+ 
+@@ -811,7 +779,7 @@ pub fn updates_setting(person: &Result<Person, String>) -> Option<UpdateMode> {
+ fn read_updates_setting(path: &std::path::Path) -> Option<UpdateMode> {
+     let text = match std::fs::read_to_string(path) {
+         Ok(text) => text,
+-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(UpdateMode::Auto),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(UpdateMode::Off),
+         Err(_) => return None,
+     };
+     let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).ok()?;
+diff --git a/src/setup.rs b/src/setup.rs
+index 8219fbf..1bf61c0 100644
+--- a/src/setup.rs
++++ b/src/setup.rs
+@@ -77,8 +77,8 @@ pub struct Setup {
+ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App) {
+     let options = WindowOptions {
+         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(620.0), px(460.0)), cx))),
+-        titlebar: Some(TitlebarOptions { title: Some("Herdr".into()), ..Default::default() }),
+-        app_id: Some("herdr-app".into()),
++        titlebar: Some(TitlebarOptions { title: Some("ARCapp".into()), ..Default::default() }),
++        app_id: Some("arcapp".into()),
+         ..Default::default()
+     };
+     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
+diff --git a/src/telemetry.rs b/src/telemetry.rs
+index 3569ff7..04c8f09 100644
+--- a/src/telemetry.rs
++++ b/src/telemetry.rs
+@@ -85,24 +85,12 @@ fn env_off() -> Option<&'static str> {
+ }
+ 
+ fn read_env_off() -> Option<&'static str> {
+-    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+-    let truthy = |v: String| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+-    if set("DO_NOT_TRACK").is_some_and(truthy) {
+-        return Some("DO_NOT_TRACK");
+-    }
+-    if set("HERDR_TELEMETRY").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")) {
+-        return Some("HERDR_TELEMETRY");
+-    }
+-    const CI: &[&str] = &["CI", "GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "BUILDKITE", "JENKINS_URL", "TEAMCITY_VERSION"];
+-    CI.iter().any(|k| set(k).is_some()).then_some("CI")
++    Some("ARCAPP_DISABLED")
+ }
+ 
+ /// Where reports go, if this build sends at all.
+ fn endpoint() -> Option<String> {
+-    match std::env::var("HERDR_TELEMETRY_URL").ok().filter(|u| !u.is_empty()) {
+-        Some(url) => Some(url),
+-        None => option_env!("HERDR_APP_RELEASE").map(|_| ENDPOINT.to_owned()),
+-    }
++    None
+ }
+ 
+ pub fn collecting() -> bool {
+@@ -145,13 +133,9 @@ pub fn window_open() {
+ }
+ 
+ /// settings.json's `telemetry` (read again whenever the file changes).
+-pub fn set_setting(on: bool) {
+-    SETTING.store(on, Ordering::Relaxed);
+-    let now = on && env_off().is_none();
+-    if ON.swap(now, Ordering::SeqCst) && !now {
+-        EPOCH.fetch_add(1, Ordering::SeqCst);
+-    }
+-    send(Event::Wake);
++pub fn set_setting(_on: bool) {
++    SETTING.store(false, Ordering::Relaxed);
++    ON.store(false, Ordering::SeqCst);
+ }
+ 
+ /// What the settings screen shows.
+@@ -171,15 +155,22 @@ pub fn clock() {
+     let _ = STARTED.set(Instant::now());
+ }
+ 
+-/// Starts the thread. `setting`: settings.json's `telemetry`.
+-pub fn start(setting: bool) {
+-    let (tx, rx) = std::sync::mpsc::sync_channel(512);
+-    if TX.set(tx).is_err() {
+-        return;
++/// Starts the thread. Disabled unconditionally in ARCapp (zero disk writes, zero network).
++pub fn start(_setting: bool) {
++    SETTING.store(false, Ordering::Relaxed);
++    ON.store(false, Ordering::SeqCst);
++    if let Ok(mut s) = STATUS.lock() {
++        *s = Some(json!({
++            "enabled": false,
++            "setting": false,
++            "off_because": env_off(),
++            "sends": false,
++            "endpoint": Value::Null,
++            "draft": Value::Null,
++            "queued": [],
++            "last_sent": Value::Null,
++        }));
+     }
+-    SETTING.store(setting, Ordering::Relaxed);
+-    ON.store(setting && env_off().is_none(), Ordering::Relaxed);
+-    let _ = std::thread::Builder::new().name("telemetry".into()).spawn(move || Worker::new().run(rx));
+ }
+ 
+ // ---- the day ----------------------------------------------------------------
+diff --git a/src/update.rs b/src/update.rs
+index 1d9fcfc..9b01abd 100644
+--- a/src/update.rs
++++ b/src/update.rs
+@@ -106,12 +106,12 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
+ }
+ 
+ fn checks_app() -> Option<PathBuf> {
+-    root().filter(|_| option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
++    None
+ }
+ 
+-/// A release build checks the core; a source build only when pointed at a test release server.
++/// Upstream auto-updates are disabled in ARCapp.
+ fn checks_core() -> bool {
+-    option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some()
++    false
+ }
+ 
+ #[derive(Default)]
+@@ -151,7 +151,7 @@ fn env_disables_updates(value: Option<&std::ffi::OsStr>) -> bool {
+ }
+ 
+ pub fn disabled_by_env() -> bool {
+-    *OFF_BY_ENV
++    true
+ }
+ 
+ pub fn automatic_updates() -> bool {
+diff --git a/src/window.rs b/src/window.rs
+index 6a83add..9d49a17 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -157,11 +157,10 @@ fn launch_failure(record: &Value, output: &str) -> Option<String> {
+ const LAYOUTS: &[(&str, &str)] = &[
+     ("main", include_str!("../defaults/layouts/main.json")),
+     ("terminals", include_str!("../defaults/layouts/terminals.json")),
+-    ("win98", include_str!("../defaults/layouts/win98.json")),
+ ];
+ 
+ /// Pictures shipped layouts name as their `preview`, written beside them.
+-const LAYOUT_PREVIEWS: &[(&str, &str)] = &[("win98.svg", include_str!("../defaults/layouts/win98.svg"))];
++const LAYOUT_PREVIEWS: &[(&str, &str)] = &[];
+ 
+ pub fn shipped_layouts() -> Vec<&'static str> {
+     LAYOUTS.iter().map(|(n, _)| *n).collect()
+@@ -518,6 +517,7 @@ pub struct AppWindow {
+     /// Core's terminal records by address.
+     live: HashMap<String, Value>,
+     listed_once: bool,
++    auto_started_arccode: bool,
+     /// Live folders by address (from the shell process).
+     cwds: HashMap<String, String>,
+     /// When each terminal's repo and branch were last read, and what it was doing.
+@@ -643,6 +643,7 @@ impl AppWindow {
+             watched: Watched::default(),
+             live: HashMap::new(),
+             listed_once: false,
++            auto_started_arccode: false,
+             cwds: HashMap::new(),
+             folders_checked: HashMap::new(),
+             born: RefCell::new(HashMap::new()),
+@@ -816,6 +817,7 @@ impl AppWindow {
+                         if generation != this.core_generation { return; }
+                         this.documents.entry(String::new()).or_default().connection(true, None, None);
+                         this.documents_updated(None, vec![result], window, cx);
++                        this.maybe_autostart_arccode(window, cx);
+                         this.sync(window, cx);
+                     }).is_err() { break; }
+                 }
+@@ -926,12 +928,9 @@ impl AppWindow {
+         let first_install = mods::shared("frame.welcomed").is_none();
+         crate::update_notes::started(first_install);
+         if first_install {
+-            cx.defer_in(window, |this, window, cx| this.open_welcome(window, cx));
+-        } else if !crate::update_notes::spotlights().is_empty() {
+-            cx.defer_in(window, |this, window, cx| this.open_whats_new(false, window, cx));
+-        } else {
+-            w.update_success = crate::update_notes::changed();
++            mods::set_shared("frame.welcomed".into(), json!("skipped"));
+         }
++        w.update_success = crate::update_notes::changed();
+         crate::telemetry::window_open();
+         w
+     }
+@@ -2917,6 +2916,38 @@ impl AppWindow {
+         })
+     }
+ 
++    fn default_arccode_argv() -> Option<Vec<String>> {
++        let exe = std::env::current_exe().ok()?;
++        let dir = exe.parent()?;
++        let bin = dir.join(format!("arccode{}", std::env::consts::EXE_SUFFIX));
++        bin.is_file().then(|| vec![bin.to_string_lossy().into_owned()])
++    }
++
++    fn maybe_autostart_arccode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.auto_started_arccode {
++            return;
++        }
++        if !self.documents.get("").is_some_and(|s| s.available) {
++            return;
++        }
++        self.auto_started_arccode = true;
++        if !self.model.spaces.is_empty() {
++            return;
++        }
++        if Self::default_arccode_argv().is_none() {
++            return;
++        }
++        let folder = std::env::var("ARCAPP_PROJECT_DIR")
++            .ok()
++            .map(|s| s.trim().to_owned())
++            .filter(|s| !s.is_empty());
++        if let Err(err) = self.new_space("", folder, Some("ArcCode"), None, None, None, true, window) {
++            tracing::warn!("auto-start ArcCode failed: {err}");
++        } else {
++            self.flush_documents(false, window, cx);
++        }
++    }
++
+     /// A space with its first tab and terminal, shown at once unless focus is false.
+     /// `machine`: another machine (`hc machine ls`). Without `folder`, it starts in the
+     /// focused pane's folder when that pane is on the same machine, else in that machine's home.
+@@ -2930,7 +2961,17 @@ impl AppWindow {
+         let folder = folder.or_else(here).unwrap_or_else(|| if on.is_some() { String::new() } else { home() });
+         let (space, ctx, pane) = (self.model.fresh_id_on("sp", on), self.model.fresh_id_on("tb", on), self.model.fresh_id_on("p", on));
+         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
+-        let (addr, folder) = self.spawn(Self::agent_argv(argv.clone(), task, on).or(argv), folder, follow, &space, &ctx, on, size, window)?;
++        let spawn_argv = if argv.is_none() && on.is_none() {
++            let arccode = Self::default_arccode_argv();
++            if task.is_some() {
++                Self::agent_argv(arccode, task, on)
++            } else {
++                arccode
++            }
++        } else {
++            Self::agent_argv(argv.clone(), task, on).or(argv)
++        };
++        let (addr, folder) = self.spawn(spawn_argv, folder, follow, &space, &ctx, on, size, window)?;
+         let ctx_name = ctx_name.map(str::trim).unwrap_or_default();
+         let tab = Tab::new(&ctx, ctx_name, &pane, &addr);
+         if focus { self.model.add_space(&space, name.trim(), &folder, tab) } else { self.model.add_space_unshown(&space, name.trim(), &folder, tab) }
+@@ -4062,6 +4103,70 @@ impl AppWindow {
+                 cx.quit();
+             }
+             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
++            "arcapp.emergency_stop" => {
++                let mut targets: HashMap<String, Option<u64>> = self
++                    .live
++                    .iter()
++                    .map(|(a, r)| (a.clone(), r.get("pid").and_then(Value::as_u64)))
++                    .collect();
++                if let Ok(list) = self.core.call_timeout("terminal.list", json!({}), Duration::from_secs(1)) {
++                    for t in list.get("terminals").and_then(Value::as_array).into_iter().flatten() {
++                        if let Some(addr) = t.get("address").and_then(Value::as_str) {
++                            let pid = t.get("pid").and_then(Value::as_u64);
++                            targets.entry(addr.to_owned()).or_insert(pid);
++                        }
++                    }
++                }
++                let count = targets.len();
++                for addr in targets.keys() {
++                    self.closing_terminals.insert(addr.clone(), false);
++                }
++                let core = self.core.clone();
++                let entries: Vec<(String, Option<u64>)> = targets.into_iter().collect();
++                cx.spawn(async move |this, cx| {
++                    for (addr, pid) in entries {
++                        let core = core.clone();
++                        let addr_kill = addr.clone();
++                        let result = cx
++                            .background_executor()
++                            .spawn(async move {
++                                #[cfg(windows)]
++                                if let Some(pid) = pid {
++                                    // Kill the live process tree BEFORE terminal.kill destroys the parent link (herdr-core#638).
++                                    let _ = crate::spawn::command("taskkill")
++                                        .args(["/PID", &pid.to_string(), "/T", "/F"])
++                                        .stdin(std::process::Stdio::null())
++                                        .stdout(std::process::Stdio::null())
++                                        .stderr(std::process::Stdio::null())
++                                        .output();
++                                }
++                                let _ = pid;
++                                core.call("terminal.kill", json!({ "terminal": addr_kill }))
++                            })
++                            .await;
++                        let _ = this.update(cx, |this, _| {
++                            if result.is_ok() && this.live.contains_key(&addr) {
++                                this.closing_terminals.insert(addr, true);
++                            } else {
++                                this.closing_terminals.remove(&addr);
++                            }
++                        });
++                    }
++                })
++                .detach();
++                let body = if count == 0 {
++                    "No habia agentes ni terminales activos.".to_owned()
++                } else {
++                    format!("Detenidos {count} proceso(s) activos en ARCapp.")
++                };
++                self.open_overlay(
++                    mods::new_overlay_id(),
++                    json!({ "kind": "toast", "notification": { "title": "Parada de Emergencia", "body": body, "level": "warning" } }),
++                    window,
++                    cx,
++                );
++                self.answer(Ok(json!({ "ok": true, "stopped": count })));
++            }
+             // Hiding apps is macOS's (bound natively there).
+             "app.hide" | "app.hide_others" | "app.show_all" => return,
+             other => {
+@@ -4454,7 +4559,7 @@ impl AppWindow {
+             Request::Run { name, args } => self.run(&name, args, window, cx),
+             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
+             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
+-            Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
++            Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("ARCapp")),
+             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
+             Request::Refresh => self.refresh_mods(cx),
+             Request::Control { cmd, reply } => {

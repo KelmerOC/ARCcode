@@ -17,3 +17,4 @@ Desktop.ini
 .local-tools/
 upstream/
 dist/
+tools/*/target/

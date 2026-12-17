@@ -1,6 +1,6 @@
 # Plan Maestro de ARCapp y ArcCode (Windows)
 
-> **Estado actual:** **Plan aprobado — Preparación de Etapa 1 en curso** (instalación de `D:\VSBuildTools` por el usuario + Zig `0.16.0` portátil en `.local-tools\zig-0.16.0` y repositorios oficiales clonados en `upstream/`, **sin compilar todavía**). Este documento recoge la arquitectura, las decisiones aprobadas, las etapas comprobables y los riesgos preventivos.
+> **Estado actual:** **Etapa 1 y Etapa 2 completadas y verificadas en Windows** (`ARCapp` sobre Herdr Gen 2 + `ArcCode` aislado sobre OpenCode `v2.5.1` con arranque directo, `/undo` aislado y Parada de Emergencia). Pendiente revisión visual del usuario antes de iniciar la **Etapa 3**.
 
 ---
 
