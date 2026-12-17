@@ -247,6 +247,7 @@ async fn run_proxy_turn(
         redactor: &state.redactor,
         thread_id: "proxy",
         requirements: &req,
+        tools: &[],
         event_tx: None,
         cancel_rx: &mut cancel_rx,
     })

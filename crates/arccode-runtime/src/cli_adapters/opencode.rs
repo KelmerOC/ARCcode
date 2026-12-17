@@ -92,7 +92,7 @@ impl OpenCodeCliAdapter {
             pause_behavior_label: String::from("Attach directo PTY (Shift+Esc para salir)"),
             worktree_revert_supported: true,
             auth_isolation_note: String::from(
-                "Proxy axum 127.0.0.1 (OPENAI_BASE_URL / ANTHROPIC_BASE_URL) con credenciales acotadas; ~/.ssh y ~/.aws bloqueados.",
+                "Entorno real del usuario preservado (~/.config/opencode y ~/.local/share/opencode); proxy local solo opt-in con token efímero.",
             ),
         }
     }

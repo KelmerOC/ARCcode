@@ -30,11 +30,19 @@ pub fn build_request(
             reason: String::from("Missing Cerebras API key in OS keyring"),
         })?;
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "model": request.model_id,
         "stream": true,
         "messages": cir_to_openai_messages(&request.messages),
     });
+    if !request.tools.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            String::from("tools"),
+            serde_json::Value::Array(request.tools.clone()),
+        );
+    }
 
     let builder = client
         .post("https://api.cerebras.ai/v1/chat/completions")

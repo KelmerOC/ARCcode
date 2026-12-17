@@ -51,6 +51,7 @@ pub struct LlmRequest {
     /// Sticky session identifier preserved across failovers (`prompt caching`).
     pub session_id: String,
     pub messages: Vec<CirMessage>,
+    pub tools: Vec<serde_json::Value>,
     pub needs_tools: bool,
     pub needs_json_schema: bool,
 }
@@ -150,20 +151,24 @@ impl LlmTransport for ReqwestLlmTransport {
             let (tx, rx) = mpsc::channel(64);
             tokio::spawn(async move {
                 let mut parser = SseParser::new();
+                let mut tool_acc = OpenAiToolAccumulator::default();
                 loop {
                     match resp.chunk().await {
                         Ok(Some(bytes)) => {
                             for item in parser.push_bytes(&bytes) {
-                                if !dispatch_sse_item(kind, item, &tx).await {
+                                if !dispatch_sse_item(kind, item, &mut tool_acc, &tx).await {
                                     return;
                                 }
                             }
                         }
                         Ok(None) => {
                             for item in parser.finish() {
-                                if !dispatch_sse_item(kind, item, &tx).await {
+                                if !dispatch_sse_item(kind, item, &mut tool_acc, &tx).await {
                                     return;
                                 }
+                            }
+                            if !tool_acc.flush(&tx).await {
+                                return;
                             }
                             let _ = tx.send(Ok(StreamChunk::Done)).await;
                             return;
@@ -183,9 +188,85 @@ impl LlmTransport for ReqwestLlmTransport {
     }
 }
 
+#[derive(Default)]
+struct OpenAiToolAccumulator {
+    pending: std::collections::BTreeMap<usize, (String, String, String)>,
+}
+
+impl OpenAiToolAccumulator {
+    fn feed(&mut self, data: &str) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+            return;
+        };
+        let Some(tool_calls) = val
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|f| f.get("delta"))
+            .and_then(|d| d.get("tool_calls"))
+            .and_then(|t| t.as_array())
+        else {
+            return;
+        };
+        for (pos, tc) in tool_calls.iter().enumerate() {
+            let idx = tc
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(pos);
+            let entry = self
+                .pending
+                .entry(idx)
+                .or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
+            if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                && !id.is_empty()
+            {
+                entry.0 = id.to_string();
+            }
+            if let Some(func) = tc.get("function") {
+                if let Some(name) = func.get("name").and_then(|v| v.as_str())
+                    && !name.is_empty()
+                {
+                    entry.1.push_str(name);
+                }
+                if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                    entry.2.push_str(args);
+                }
+            }
+        }
+    }
+
+    async fn flush(&mut self, tx: &mpsc::Sender<Result<StreamChunk, HttpFailureKind>>) -> bool {
+        let entries = std::mem::take(&mut self.pending);
+        for (_, (id, name, args_json)) in entries {
+            if name.is_empty() {
+                continue;
+            }
+            let normalized_args = if args_json.trim().is_empty() {
+                String::from("{}")
+            } else {
+                args_json
+            };
+            if tx
+                .send(Ok(StreamChunk::ToolCall {
+                    id,
+                    name,
+                    args_json: normalized_args,
+                }))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 async fn dispatch_sse_item(
     kind: ProviderKind,
     item: SseItem,
+    tool_acc: &mut OpenAiToolAccumulator,
     tx: &mpsc::Sender<Result<StreamChunk, HttpFailureKind>>,
 ) -> bool {
     match item {
@@ -193,6 +274,9 @@ async fn dispatch_sse_item(
         SseItem::Event { data, .. } => {
             let trimmed = data.trim();
             if trimmed == "[DONE]" {
+                if !tool_acc.flush(tx).await {
+                    return false;
+                }
                 return tx.send(Ok(StreamChunk::Done)).await.is_ok();
             }
             if let Some((code, message)) = inspect_sse_json_error(trimmed) {
@@ -207,10 +291,16 @@ async fn dispatch_sse_item(
                 let _ = tx.send(Err(failure)).await;
                 return false;
             }
+            if matches!(
+                kind,
+                ProviderKind::OpenRouter | ProviderKind::Cerebras | ProviderKind::Ollama
+            ) {
+                tool_acc.feed(trimmed);
+            }
             let chunks = match kind {
                 ProviderKind::AiStudio => ai_studio::parse_sse_data(trimmed),
                 ProviderKind::OpenRouter | ProviderKind::Cerebras | ProviderKind::Ollama => {
-                    parse_openai_sse_data(trimmed, kind == ProviderKind::Cerebras)
+                    parse_openai_sse_data_streaming(trimmed)
                 }
             };
             for chunk in chunks {
@@ -221,6 +311,43 @@ async fn dispatch_sse_item(
             true
         }
     }
+}
+
+fn parse_openai_sse_data_streaming(data: &str) -> Vec<Result<StreamChunk, HttpFailureKind>> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(usage) = val.get("usage")
+        && let (Some(pt), Some(ct)) = (
+            usage.get("prompt_tokens").and_then(|v| v.as_u64()),
+            usage.get("completion_tokens").and_then(|v| v.as_u64()),
+        )
+    {
+        out.push(Ok(StreamChunk::Usage {
+            prompt_tokens: pt as usize,
+            completion_tokens: ct as usize,
+        }));
+    }
+    if let Some(choices) = val.get("choices").and_then(|v| v.as_array())
+        && let Some(first) = choices.first()
+        && let Some(delta) = first.get("delta")
+    {
+        if let Some(reasoning) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(|v| v.as_str())
+            && !reasoning.is_empty()
+        {
+            out.push(Ok(StreamChunk::ReasoningDelta(reasoning.to_string())));
+        }
+        if let Some(content) = delta.get("content").and_then(|v| v.as_str())
+            && !content.is_empty()
+        {
+            out.push(Ok(StreamChunk::TextDelta(content.to_string())));
+        }
+    }
+    out
 }
 
 /// Attaches a JSON body serialized via `serde_json` without requiring `reqwest/json`.
@@ -234,37 +361,98 @@ pub fn with_json_body(
         .body(body)
 }
 
-/// Converts CIR messages into OpenAI-compatible JSON message array.
+/// Converts CIR messages into OpenAI-compatible JSON message array (preserving tool calls/results).
 pub fn cir_to_openai_messages(messages: &[CirMessage]) -> Vec<serde_json::Value> {
-    messages
-        .iter()
-        .map(|msg| {
-            let role = match msg.role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                Role::Tool => "tool",
+    let mut out = Vec::new();
+    for msg in messages {
+        if msg.role == Role::Tool {
+            let mut emitted_tool_result = false;
+            for b in &msg.blocks {
+                if let ContentBlock::ToolResult {
+                    call_id,
+                    content,
+                    evicted,
+                    ..
+                } = b
+                {
+                    emitted_tool_result = true;
+                    let text = if *evicted {
+                        "[resultado anterior compactado]".to_string()
+                    } else {
+                        content.clone()
+                    };
+                    out.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": text,
+                    }));
+                }
+            }
+            if emitted_tool_result {
+                continue;
+            }
+        }
+
+        let role = match msg.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        };
+        let text_joined: String = msg
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::ToolResult {
+                    content,
+                    evicted: false,
+                    ..
+                } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let tool_calls: Vec<serde_json::Value> = msg
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolCall {
+                    id,
+                    name,
+                    args_json,
+                } => Some(serde_json::json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": args_json,
+                    }
+                })),
+                _ => None,
+            })
+            .collect();
+
+        if msg.role == Role::Assistant && !tool_calls.is_empty() {
+            let content_val = if text_joined.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(text_joined)
             };
-            let text_joined: String = msg
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    ContentBlock::ToolResult {
-                        content,
-                        evicted: false,
-                        ..
-                    } => Some(content.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            serde_json::json!({
+            out.push(serde_json::json!({
+                "role": "assistant",
+                "content": content_val,
+                "tool_calls": tool_calls,
+            }));
+        } else {
+            out.push(serde_json::json!({
                 "role": role,
                 "content": text_joined,
-            })
-        })
-        .collect()
+            }));
+        }
+    }
+    out
 }
 
 /// Parses OpenAI/OpenRouter/Cerebras/Ollama SSE JSON payloads into [`StreamChunk`]s.

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arccode_core::UiEvent;
+use arccode_core::agent_loop::ToolCallRecord;
 use arccode_core::cir::CirSession;
 use arccode_core::context_trim::{
     CompactionPolicy, apply_compaction_with_real_eviction, precompute_compaction_summary,
@@ -53,6 +54,7 @@ pub struct TurnOutcome {
     pub provider_id: String,
     pub model_id: String,
     pub final_text: String,
+    pub tool_calls: Vec<ToolCallRecord>,
     pub failovers_used: usize,
     pub usage_source: ContextUsageSource,
     pub total_tokens: usize,
@@ -91,6 +93,7 @@ pub struct ExecutionContext<'a> {
     pub redactor: &'a SecretRedactor,
     pub thread_id: &'a str,
     pub requirements: &'a TurnRequirements,
+    pub tools: &'a [serde_json::Value],
     pub event_tx: Option<&'a mpsc::Sender<UiEvent>>,
     pub cancel_rx: &'a mut watch::Receiver<bool>,
 }
@@ -180,6 +183,7 @@ pub async fn execute_combo_turn(
                 .flatten(),
             session_id: ctx.session.session_id.clone(),
             messages: ctx.session.messages.clone(),
+            tools: ctx.tools.to_vec(),
             needs_tools: ctx.requirements.needs_tools,
             needs_json_schema: ctx.requirements.needs_json_schema,
         };
@@ -198,7 +202,7 @@ pub async fn execute_combo_turn(
         .await;
 
         match attempt_res {
-            Ok((final_text, usage_source, total_tokens)) => {
+            Ok((final_text, tool_calls, usage_source, total_tokens)) => {
                 ctx.router.record_success(&candidate.key);
                 if let Some(tx) = ctx.event_tx {
                     let _ = tx
@@ -217,6 +221,7 @@ pub async fn execute_combo_turn(
                     provider_id: candidate.key.provider_id,
                     model_id: candidate.key.model_id,
                     final_text,
+                    tool_calls,
                     failovers_used,
                     usage_source,
                     total_tokens,
@@ -327,7 +332,7 @@ async fn run_single_attempt(
     thread_id: &str,
     event_tx: Option<&mpsc::Sender<UiEvent>>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(String, ContextUsageSource, usize), (HttpFailureKind, usize)> {
+) -> Result<(String, Vec<ToolCallRecord>, ContextUsageSource, usize), (HttpFailureKind, usize)> {
     let ttft_dur = Duration::from_millis(timeouts.ttft_ms.max(10));
     let idle_dur = Duration::from_millis(timeouts.chunk_idle_ms.max(10));
     let req_deadline = Instant::now() + Duration::from_millis(timeouts.request_ms.max(20));
@@ -350,6 +355,7 @@ async fn run_single_attempt(
 
     let mut emitted_tokens = 0usize;
     let mut final_text = String::new();
+    let mut collected_tools: Vec<ToolCallRecord> = Vec::new();
     let mut actual_total_tokens: Option<usize> = None;
     let mut got_first_content = false;
 
@@ -431,6 +437,11 @@ async fn run_single_attempt(
             }) => {
                 got_first_content = true;
                 if !session.is_tool_call_completed(&id) {
+                    collected_tools.push(ToolCallRecord {
+                        id: id.clone(),
+                        name: name.clone(),
+                        args_json: args_json.clone(),
+                    });
                     session.push_stream_tool_call(id, name, args_json);
                 }
             }
@@ -471,7 +482,7 @@ async fn run_single_attempt(
         ),
     };
 
-    Ok((final_text, usage_source, total_tokens))
+    Ok((final_text, collected_tools, usage_source, total_tokens))
 }
 
 fn classify_runtime_degradation(

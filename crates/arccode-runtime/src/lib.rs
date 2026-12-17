@@ -10,7 +10,9 @@ pub mod cli_adapters;
 pub mod discovery;
 pub mod engine;
 pub mod executor;
+pub mod herdr_bridge;
 pub mod mediator;
+pub mod native_agent;
 pub mod platform;
 pub mod providers;
 pub mod proxy_axum;
@@ -331,6 +333,7 @@ mod tests {
             redactor: &redactor,
             thread_id: "t1",
             requirements: &req,
+            tools: &[],
             event_tx: Some(&ev_tx),
             cancel_rx: &mut cancel_rx,
         })
@@ -408,6 +411,7 @@ mod tests {
             redactor: &redactor,
             thread_id: "t1",
             requirements: &req,
+            tools: &[],
             event_tx: None,
             cancel_rx: &mut cancel_rx,
         })
@@ -461,6 +465,7 @@ mod tests {
             redactor: &redactor,
             thread_id: "t1",
             requirements: &req,
+            tools: &[],
             event_tx: None,
             cancel_rx: &mut cancel_rx,
         })
@@ -813,6 +818,7 @@ mod tests {
             redactor: &redactor,
             thread_id: "t-heal",
             requirements: &req,
+            tools: &[],
             event_tx: Some(&ev_tx),
             cancel_rx: &mut cancel_rx,
         })
@@ -848,6 +854,7 @@ mod tests {
             redactor: &redactor,
             thread_id: "t-heal",
             requirements: &req,
+            tools: &[],
             event_tx: None,
             cancel_rx: &mut cancel_rx,
         })
@@ -2686,5 +2693,380 @@ mod tests {
         assert_eq!(resized.cols, 120);
         assert_eq!(resized.rows, 40);
         pty.kill();
+    }
+
+    struct ScriptedToolTransport {
+        calls: AtomicUsize,
+        responses: Vec<Vec<StreamChunk>>,
+    }
+
+    impl ScriptedToolTransport {
+        fn new(responses: Vec<Vec<StreamChunk>>) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                responses,
+            }
+        }
+    }
+
+    impl LlmTransport for ScriptedToolTransport {
+        fn send_stream<'a>(&'a self, _request: &'a LlmRequest) -> StreamBoxFuture<'a> {
+            Box::pin(async move {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let chunks = self.responses.get(idx).cloned().unwrap_or_else(|| {
+                    vec![
+                        StreamChunk::TextDelta(String::from("Done.")),
+                        StreamChunk::Done,
+                    ]
+                });
+                let (tx, rx) = mpsc::channel(16);
+                for c in chunks {
+                    let _ = tx.send(Ok(c)).await;
+                }
+                Ok(rx)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn native_agent_plan_read_only_vs_build_safe_edit_pwsh_and_undo() {
+        use crate::native_agent::{NativeAgentContext, run_native_agent_turn};
+        use arccode_core::cir::{CirSession, ContentBlock, Role, SessionProfile};
+        use arccode_core::commands::{ExecutionMode, WorkMode};
+        use arccode_core::sandbox::UndoRedoStack;
+        use arccode_storage::AppPaths;
+        use arccode_storage::db::StorageDb;
+        use arccode_storage::secrets::InMemorySecretStore;
+        use arccode_storage::shadow_git::ShadowGitRepo;
+        use std::sync::Mutex as StdMutex;
+
+        let proj = TempDirGuard::new("native_agent_proj");
+        let app_dir = TempDirGuard::new("native_agent_app");
+        let target_file = proj.path.join("note.txt");
+        fs::write(&target_file, "hello\nworld\n").expect("write initial note.txt");
+
+        let paths = AppPaths {
+            config_dir: app_dir.path.join("config"),
+            data_local_dir: app_dir.path.join("data"),
+            cache_dir: app_dir.path.join("cache"),
+        };
+        let db = Arc::new(StdMutex::new(StorageDb::open_in_memory().expect("db")));
+        let secrets = InMemorySecretStore::default();
+        let redactor = SecretRedactor::new();
+        let combo = test_combo();
+
+        // 1. Plan mode MUST block mutating `edit_file` without altering disk.
+        let plan_transport: Arc<dyn LlmTransport> = Arc::new(ScriptedToolTransport::new(vec![
+            vec![
+                StreamChunk::ToolCall {
+                    id: String::from("c_plan_edit"),
+                    name: String::from("edit_file"),
+                    args_json: serde_json::json!({
+                        "path": "note.txt",
+                        "old_text": "world",
+                        "new_text": "hacked"
+                    })
+                    .to_string(),
+                },
+                StreamChunk::Done,
+            ],
+            vec![
+                StreamChunk::TextDelta(String::from("Plan mode blocked edit cleanly.")),
+                StreamChunk::Done,
+            ],
+        ]));
+        let mut router = ComboRouter::new();
+        let mut session = CirSession::new(
+            "sess-native-test",
+            SessionProfile {
+                provider_id: String::from("cerebras"),
+                model_id: String::from("qwen-3-32b"),
+                account_id: String::from("acc1"),
+                work_mode: WorkMode::Plan,
+                reasoning_effort: None,
+            },
+        );
+        session.push_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: String::from("Edit note.txt"),
+            }],
+            4,
+            false,
+        );
+        let mut estimator = TokenEstimator::new();
+        let approvals = Arc::new(StdMutex::new(ApprovalCoordinator::new()));
+        let mut undo_stack = UndoRedoStack::default();
+        let mut paid = Vec::new();
+        let mut degraded = Vec::new();
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        let plan_out = run_native_agent_turn(NativeAgentContext {
+            paths: &paths,
+            db: &db,
+            project_dir: &proj.path,
+            thread_id: "t-plan",
+            work_mode: WorkMode::Plan,
+            execution_mode: ExecutionMode::Safe,
+            max_steps: Some(5),
+            transport: &plan_transport,
+            router: &mut router,
+            combo: &combo,
+            session: &mut session,
+            estimator: &mut estimator,
+            secrets: &secrets,
+            ollama_base_url: None,
+            redactor: &redactor,
+            approvals: &approvals,
+            undo_stack: &mut undo_stack,
+            paid_records: &mut paid,
+            degraded_records: &mut degraded,
+            event_tx: None,
+            step_tx: None,
+            cancel_rx: &mut cancel_rx,
+        })
+        .await
+        .expect("plan turn finishes");
+        assert!(plan_out.final_text.contains("Plan mode blocked"));
+        assert_eq!(
+            fs::read_to_string(&target_file).expect("read note"),
+            "hello\nworld\n"
+        );
+
+        // 2. Build + Safe mode: approval -> edit_file -> run_command -> final text -> /undo restores.
+        let build_transport: Arc<dyn LlmTransport> = Arc::new(ScriptedToolTransport::new(vec![
+            vec![
+                StreamChunk::ToolCall {
+                    id: String::from("c_build_edit"),
+                    name: String::from("edit_file"),
+                    args_json: serde_json::json!({
+                        "path": "note.txt",
+                        "old_text": "world",
+                        "new_text": "arccode_phase2"
+                    })
+                    .to_string(),
+                },
+                StreamChunk::Done,
+            ],
+            vec![
+                StreamChunk::ToolCall {
+                    id: String::from("c_build_cmd"),
+                    name: String::from("run_command"),
+                    args_json: serde_json::json!({
+                        "command": "Write-Output 'SHELL_INHERIT_OK'"
+                    })
+                    .to_string(),
+                },
+                StreamChunk::Done,
+            ],
+            vec![
+                StreamChunk::TextDelta(String::from("Edit and command completed.")),
+                StreamChunk::Done,
+            ],
+        ]));
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let approvals_bg = Arc::clone(&approvals);
+        let approver = tokio::spawn(async move {
+            let mut approved_count = 0usize;
+            while let Some(ev) = ev_rx.recv().await {
+                if let UiEvent::ApprovalRequested { request_id, .. } = ev {
+                    tokio::time::sleep(Duration::from_millis(270)).await;
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .expect("clock")
+                        .as_millis() as u64;
+                    let mut guard = approvals_bg.lock().expect("lock");
+                    guard
+                        .decide(
+                            &request_id,
+                            ApprovalDecision {
+                                approved: true,
+                                reason: None,
+                            },
+                            now_ms,
+                        )
+                        .expect("approve action");
+                    approved_count += 1;
+                    if approved_count >= 2 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let build_out = run_native_agent_turn(NativeAgentContext {
+            paths: &paths,
+            db: &db,
+            project_dir: &proj.path,
+            thread_id: "t-build",
+            work_mode: WorkMode::Build,
+            execution_mode: ExecutionMode::Safe,
+            max_steps: Some(6),
+            transport: &build_transport,
+            router: &mut router,
+            combo: &combo,
+            session: &mut session,
+            estimator: &mut estimator,
+            secrets: &secrets,
+            ollama_base_url: None,
+            redactor: &redactor,
+            approvals: &approvals,
+            undo_stack: &mut undo_stack,
+            paid_records: &mut paid,
+            degraded_records: &mut degraded,
+            event_tx: Some(&ev_tx),
+            step_tx: None,
+            cancel_rx: &mut cancel_rx,
+        })
+        .await
+        .expect("build turn succeeds");
+        drop(ev_tx);
+        let _ = approver.await;
+
+        assert_eq!(build_out.tool_calls_executed, 2);
+        assert_eq!(
+            fs::read_to_string(&target_file).expect("read edited note"),
+            "hello\narccode_phase2\n"
+        );
+        assert!(
+            session
+                .messages
+                .iter()
+                .any(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content.contains("SHELL_INHERIT_OK")))),
+            "pwsh command output must be fed back into CIR"
+        );
+
+        // /undo restores pre-turn checkpoint atomically
+        let undo_entry = undo_stack.undo().expect("undo entry exists");
+        let shadow = ShadowGitRepo::init_external(&proj.path, &paths).expect("shadow");
+        shadow
+            .restore_checkpoint(&undo_entry.commit_oid)
+            .expect("restore checkpoint");
+        assert_eq!(
+            fs::read_to_string(&target_file).expect("read restored note"),
+            "hello\nworld\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_discovery_includes_all_four_and_herdr_bridge_cleans_only_session_labels() {
+        use crate::cli_adapters::discover_all_cli_adapters;
+        use crate::herdr_bridge::{HerdrBridge, HerdrBridgeConfig, SpawnAgentRequest};
+        use crate::mediator::ResourceMediator;
+        use arccode_core::agent_loop::OrchestratedAgentKind;
+        use arccode_storage::AppPaths;
+        use arccode_storage::db::StorageDb;
+        use std::sync::Mutex as StdMutex;
+
+        let all = discover_all_cli_adapters();
+        let ids: Vec<&str> = all.iter().map(|a| a.cli_id.as_str()).collect();
+        assert_eq!(ids, vec!["opencode", "claude", "codex", "gemini"]);
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root")
+            .to_path_buf();
+        let Some(mut cfg) = HerdrBridgeConfig::discover(Some(&repo_root), "arccode-f2-sess-test")
+        else {
+            return;
+        };
+        cfg.hc_session = Some(String::from("arccode-f2-test"));
+        let bridge = HerdrBridge::new(cfg);
+
+        let app_dir = TempDirGuard::new("herdr_bridge_app");
+        let proj_dir = TempDirGuard::new("herdr_bridge_proj");
+        let paths = AppPaths {
+            config_dir: app_dir.path.join("config"),
+            data_local_dir: app_dir.path.join("data"),
+            cache_dir: app_dir.path.join("cache"),
+        };
+        let db = Arc::new(StdMutex::new(StorageDb::open_in_memory().expect("db")));
+        let mediator = ResourceMediator::new(paths, db, 2);
+
+        let handle = bridge
+            .spawn_agent(
+                &SpawnAgentRequest {
+                    agent_id: String::from("f2-pwsh-worker"),
+                    kind: OrchestratedAgentKind::Native,
+                    project_dir: proj_dir.path.clone(),
+                    initial_prompt: None,
+                    isolate_worktree: false,
+                    use_arccode_proxy: false,
+                    proxy_base_url: None,
+                    proxy_session_token: None,
+                },
+                &mediator,
+            )
+            .await
+            .expect("spawn herdr terminal");
+        let tid = handle.record.terminal_id.expect("terminal id");
+
+        // Wait up to ~10s for pwsh real $PROFILE prompt before verified multiline send
+        for _ in 0..65 {
+            let scr = bridge.read_screen(&tid, 30).unwrap_or_default();
+            if scr.contains("╰─❯") || scr.contains("PS ") || scr.contains("Escribe  ayuda") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        bridge
+            .send_prompt_verified(
+                &tid,
+                "# herdr multiline send\nWrite-Output ('HERDR_BRIDGE' + '_F2_OK')",
+            )
+            .expect("send multiline verified");
+
+        let mut saw_marker = false;
+        let mut last_scr = String::new();
+        for _ in 0..40 {
+            let scr = bridge.read_screen(&tid, 40).unwrap_or_default();
+            if scr.contains("HERDR_BRIDGE_F2_OK") {
+                saw_marker = true;
+                break;
+            }
+            last_scr = scr;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert!(
+            saw_marker,
+            "prompt output should appear inside herdr-core terminal; screen was:\n{last_scr}"
+        );
+
+        // Spawn an unrelated terminal belonging to another session and ensure cleanup ignores it.
+        let other_out = std::process::Command::new(&bridge.config.hc_binary)
+            .args([
+                "run",
+                "--bg",
+                "--json",
+                "--label",
+                "arccode_session=foreign-session",
+                "cmd",
+                "/c",
+                "ping -n 10 127.0.0.1 >nul",
+            ])
+            .env("HC_SESSION", "arccode-f2-test")
+            .output()
+            .expect("spawn foreign terminal");
+        assert!(other_out.status.success());
+
+        let killed = bridge.cleanup_session_agents().expect("cleanup session");
+        assert_eq!(killed, 1);
+
+        let foreign_check = std::process::Command::new(&bridge.config.hc_binary)
+            .args(["ls", "--label", "arccode_session=foreign-session", "--json"])
+            .env("HC_SESSION", "arccode-f2-test")
+            .output()
+            .expect("check foreign terminal");
+        let foreign_stdout = String::from_utf8_lossy(&foreign_check.stdout);
+        assert!(
+            foreign_stdout.contains("\"state\":\"live\""),
+            "foreign session terminal must stay untouched: {foreign_stdout}"
+        );
+
+        let _ = std::process::Command::new(&bridge.config.hc_binary)
+            .args(["server", "stop", "--json"])
+            .env("HC_SESSION", "arccode-f2-test")
+            .output();
     }
 }

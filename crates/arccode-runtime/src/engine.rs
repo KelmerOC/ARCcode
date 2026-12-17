@@ -932,16 +932,25 @@ impl RuntimeEngine {
                 if force_restart && let Some(old_pty) = self.active_ptys.remove(&pane_id) {
                     kill_pty_fast(old_pty);
                 }
-                if let Err(err) = self.ensure_proxy_started().await {
-                    let _ = event_tx
-                        .send(UiEvent::ErrorOccurred {
-                            thread_id: None,
-                            message: err,
-                        })
-                        .await;
-                    return;
-                }
-                let proxy_url = self.proxy_server.as_ref().map(|p| p.base_url.clone());
+                let use_arccode_proxy = cmd
+                    .args
+                    .get("use_arccode_proxy")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let proxy_url = if use_arccode_proxy {
+                    if let Err(err) = self.ensure_proxy_started().await {
+                        let _ = event_tx
+                            .send(UiEvent::ErrorOccurred {
+                                thread_id: None,
+                                message: err,
+                            })
+                            .await;
+                        return;
+                    }
+                    self.proxy_server.as_ref().map(|p| p.base_url.clone())
+                } else {
+                    None
+                };
                 let wt_dir = self.effective_project_dir();
                 let home = std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
@@ -1485,6 +1494,7 @@ impl RuntimeEngine {
                     redactor: &self.redactor,
                     thread_id: &thread_id,
                     requirements: &req,
+                    tools: &[],
                     event_tx: Some(event_tx),
                     cancel_rx: &mut cancel_rx,
                 })
