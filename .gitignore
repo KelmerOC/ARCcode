@@ -1,8 +1,3 @@
-# Rust build artifacts
-/target/
-**/*.rs.bk
-*.pdb
-
 # OS files
 .DS_Store
 Thumbs.db
@@ -14,9 +9,6 @@ Desktop.ini
 *.swp
 *.swo
 
-# Logs and backups
+# Logs & temp
 *.log
 *.bak
-
-# Isolated local vendor binaries & runtime state (Phase 1+ Herdr)
-/.local-vendor/

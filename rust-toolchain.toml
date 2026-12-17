@@ -1,7 +1,0 @@
-[toolchain]
-# MSRV 1.91+ requerido por notify = "9.0.0" (ADR-002 / ADR-003).
-# El MSRV exacto se hace cumplir con `rust-version = "1.91"` en Cargo.toml
-# y el job dedicado `msrv` (Rust 1.91.0) en .github/workflows/ci.yml.
-channel = "stable"
-components = ["rustfmt", "clippy"]
-profile = "minimal"
