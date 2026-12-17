@@ -6,6 +6,7 @@
 //! dependencies. All crates depend inward on these contracts.
 
 pub mod agent_detect;
+pub mod agent_loop;
 pub mod cir;
 pub mod commands;
 pub mod context_trim;

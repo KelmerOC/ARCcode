@@ -57,6 +57,27 @@ pub enum ExecutionMode {
     Turbo,
 }
 
+/// UI complexity level exposed by ARCcode AGY (`Simplified` vs `Engineering`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiExperienceMode {
+    /// Everyday calm interface with summary cards and plain-language labels.
+    #[default]
+    Simplified,
+    /// Full engineering interface with diffs, terminals, and multi-agent controls.
+    Engineering,
+}
+
+impl UiExperienceMode {
+    /// Toggles between `Simplified` and `Engineering`.
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Simplified => Self::Engineering,
+            Self::Engineering => Self::Simplified,
+        }
+    }
+}
+
 /// Logical grouping for commands in palette and quick-help views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
