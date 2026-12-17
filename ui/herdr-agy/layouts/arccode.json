@@ -1,0 +1,85 @@
+{
+  "id": "root",
+  "type": "column",
+  "title": "ARCcode",
+  "titlebar": "none",
+  "theme": {
+    "light": "arccode-light",
+    "dark": "arccode-dark"
+  },
+  "movable": true,
+  "divider": {
+    "width": 1,
+    "color": "border"
+  },
+  "children": [
+    {
+      "id": "agy_topbar",
+      "type": "block",
+      "size": { "px": 44 },
+      "window_drag": true,
+      "content": { "mod": "arccode-topbar" }
+    },
+    {
+      "id": "agy_body",
+      "type": "row",
+      "size": { "weight": 1 },
+      "divider": {
+        "width": 1,
+        "color": "border"
+      },
+      "children": [
+        {
+          "id": "agy_sidebar",
+          "type": "block",
+          "size": { "px": 272 },
+          "content": { "mod": "arccode-sidebar" }
+        },
+        {
+          "id": "agy_chat",
+          "type": "block",
+          "size": { "weight": 1 },
+          "content": { "mod": "arccode-chat" }
+        },
+        {
+          "id": "agy_right",
+          "type": "column",
+          "size": { "px": 420 },
+          "divider": {
+            "width": 1,
+            "color": "border"
+          },
+          "children": [
+            {
+              "id": "agy_inspector",
+              "type": "block",
+              "size": { "weight": 1 },
+              "content": { "mod": "arccode-inspector" }
+            },
+            {
+              "id": "agy_terminal",
+              "type": "block",
+              "size": { "weight": 1 },
+              "content": {
+                "tab": "active",
+                "pane": {
+                  "gap": 4,
+                  "radius": 6,
+                  "background": "surface",
+                  "border": { "width": 1, "color": "border" },
+                  "focus": { "width": 1, "color": "accent" }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "agy_statusbar",
+      "type": "block",
+      "size": { "px": 26 },
+      "content": { "mod": "arccode-statusbar" }
+    }
+  ]
+}
