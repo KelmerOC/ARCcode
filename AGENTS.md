@@ -9,19 +9,20 @@
 ## Mapa del repositorio
 - `docs/plan-arcapp.md` — Plan maestro aprobado (Etapas 1–8).
 - `docs/research/` — Fichas factuales verificadas (solo lectura; no modificar).
-- `patches/` — Parches reproducibles sobre `upstream/herdr-app` (`herdr-app-stage1.patch`, `herdr-app-stage2.patch`).
-- `scripts/` — Compilación y lanzamiento (`build-stage1.ps1`, `build-stage2.ps1`, `run-arcapp.ps1`).
-- `tools/arccode-launcher/` — Wrapper nativo en Rust (`arccode.exe`) que aísla `OPENCODE_CONFIG_DIR` y `XDG_*` dentro de `<ARCAPP_HOME>\arccode\`.
+- `patches/` — Parches reproducibles sobre `upstream/herdr-app` (`herdr-app-stage1.patch`, `herdr-app-stage2.patch`, `herdr-app-stage3.patch`).
+- `scripts/` — Compilación y lanzamiento (`build-stage1.ps1`, `build-stage2.ps1`, `build-stage3.ps1`, `run-arcapp.ps1`).
+- `tools/arccode-launcher/` — Wrapper nativo en Rust (`arccode.exe`) que aísla `OPENCODE_CONFIG_DIR` y `XDG_*` dentro de `<ARCAPP_HOME>\arccode\` y arranca `arccode-router.exe` silenciosamente.
+- `tools/arccode-router/` — Servicio nativo en Rust (`arccode-router.exe`): llavero seguro Windows Credential Manager, sonda rápida de 20 s, refresco por proveedor (`models.dev` + `opencode.json`) y enrutador Revólver.
 - `upstream/` *(ignorado en git)* — Clones oficiales fijados (`herdr-core v0.1.23`, `herdr-app v0.1.21`, `opencode v2.5.1`).
 - `.local-tools/` *(ignorado en git)* — Herramientas portátiles (`zig-0.16.0`, `bun 1.4.5`).
-- `dist/arcapp/` *(ignorado en git)* — Paquete autocontenido Windows x64 (`arcapp.exe`, `herdr-core.exe`, `arccode.exe`, `arccode-core.exe`, `conpty\`).
+- `dist/arcapp/` *(ignorado en git)* — Paquete autocontenido Windows x64 (`arcapp.exe`, `herdr-core.exe`, `arccode.exe`, `arccode-core.exe`, `arccode-router.exe`, `conpty\`).
 
 ## Toolchain y comandos en Windows
 - **Visual Studio 2022 Build Tools:** `D:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat` (Windows SDK `10.0.26100.0`).
 - **libclang (bindgen):** `LIBCLANG_PATH=D:\VSBuildTools\VC\Tools\Llvm\x64\bin`
 - **Rust / Zig / Bun / sh:** `rustc 1.96.1` (`x86_64-pc-windows-msvc`), `.local-tools\zig-0.16.0\zig.exe`, `.local-tools\bun\bun.exe`, `C:\Program Files\Git\bin\sh.exe`.
-- **Compilar todo (Etapa 2):**
-  `powershell -NoProfile -ExecutionPolicy Bypass -File d:\Test-repos\LlmCode\scripts\build-stage2.ps1`
+- **Compilar todo (Etapa 3):**
+  `powershell -NoProfile -ExecutionPolicy Bypass -File d:\Test-repos\LlmCode\scripts\build-stage3.ps1 -StopRunning`
 - **Abrir ARCapp + ArcCode:**
   `powershell -NoProfile -ExecutionPolicy Bypass -File d:\Test-repos\LlmCode\scripts\run-arcapp.ps1`
   *(Opcionales: `-ProjectDir <ruta>`, `-HomeDir <ruta>`, `-Session <nombre>`).*

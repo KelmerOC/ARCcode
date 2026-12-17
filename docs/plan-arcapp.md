@@ -1,6 +1,6 @@
 # Plan Maestro de ARCapp y ArcCode (Windows)
 
-> **Estado actual:** **Etapa 1 y Etapa 2 completadas y verificadas en Windows** (`ARCapp` sobre Herdr Gen 2 + `ArcCode` aislado sobre OpenCode `v2.5.1` con arranque directo, `/undo` aislado y Parada de Emergencia). Pendiente revisión visual del usuario antes de iniciar la **Etapa 3**.
+> **Estado actual:** **Etapas 1, 2 y 3 completadas y verificadas en Windows** (`ARCapp` sobre Herdr Gen 2 + `ArcCode` aislado sobre OpenCode `v2.5.1` + llavero seguro Windows Credential Manager, sonda rápida de 20 s, refresco por proveedor y motor Revólver). Pendiente revisión del usuario antes de iniciar la **Etapa 4**.
 
 ---
 

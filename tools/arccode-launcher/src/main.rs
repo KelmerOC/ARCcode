@@ -1,7 +1,17 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn non_empty_env(name: &str) -> Option<PathBuf> {
     env::var_os(name)
@@ -27,6 +37,178 @@ fn resolve_arcapp_home() -> PathBuf {
                 .unwrap_or_else(|| home_dir().join(".config"))
                 .join("arcapp")
         })
+}
+
+fn fnv1a_hex(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn local_token_target(arcapp_home: &Path) -> String {
+    let canonical = arcapp_home.to_string_lossy().to_ascii_lowercase();
+    let scope = fnv1a_hex(canonical.as_bytes());
+    format!("ARCapp/ArcCode/{scope}/router/local-token")
+}
+
+#[cfg(windows)]
+fn read_win32_credential(target: &str) -> Option<String> {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    struct FILETIME {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct CREDENTIALW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: FILETIME,
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn CredReadW(
+            target_name: *const u16,
+            cred_type: u32,
+            flags: u32,
+            credential: *mut *mut CREDENTIALW,
+        ) -> i32;
+        fn CredFree(buffer: *const c_void);
+    }
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    let target_w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
+    let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) };
+    if ok == 0 || ptr.is_null() {
+        return None;
+    }
+    let out = unsafe {
+        let cred = &*ptr;
+        if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+            None
+        } else {
+            let bytes = std::slice::from_raw_parts(
+                cred.credential_blob,
+                cred.credential_blob_size as usize,
+            );
+            String::from_utf8(bytes.to_vec()).ok()
+        }
+    };
+    unsafe { CredFree(ptr as *const c_void) };
+    out.filter(|s| !s.trim().is_empty())
+}
+
+#[cfg(not(windows))]
+fn read_win32_credential(_target: &str) -> Option<String> {
+    None
+}
+
+fn parse_runtime_port(runtime_file: &Path) -> Option<u16> {
+    let text = fs::read_to_string(runtime_file).ok()?;
+    let key_pos = text.find("\"port\"")?;
+    let after_key = &text[key_pos + "\"port\"".len()..];
+    let colon = after_key.find(':')?;
+    let digits: String = after_key[colon + 1..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u16>().ok()
+}
+
+fn health_check(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    resp.contains("200 OK") && resp.contains("\"ok\"")
+}
+
+fn ensure_router_running(bin_dir: &Path, arcapp_home: &Path) -> Option<(String, String)> {
+    let router_bin = bin_dir.join(if cfg!(windows) {
+        "arccode-router.exe"
+    } else {
+        "arccode-router"
+    });
+    if !router_bin.is_file() {
+        return None;
+    }
+
+    let router_dir = arcapp_home.join("arccode").join("router");
+    let runtime_file = router_dir.join("runtime.json");
+    let token_target = local_token_target(arcapp_home);
+
+    if let Some(port) = parse_runtime_port(&runtime_file)
+        && health_check(port)
+        && let Some(token) = read_win32_credential(&token_target)
+    {
+        return Some((format!("http://127.0.0.1:{port}/v1"), token));
+    }
+
+    let mut cmd = Command::new(&router_bin);
+    cmd.arg("serve")
+        .env("ARCAPP_HOME", arcapp_home)
+        .env("HERDR_APP_HOME", arcapp_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    if let Err(err) = cmd.spawn() {
+        eprintln!("arccode: no se pudo iniciar arccode-router en segundo plano: {err}");
+        return None;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Some(port) = parse_runtime_port(&runtime_file)
+            && health_check(port)
+            && let Some(token) = read_win32_credential(&token_target)
+        {
+            return Some((format!("http://127.0.0.1:{port}/v1"), token));
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+
+    eprintln!("arccode: arccode-router tardo demasiado en responder; continuando sin enrutador.");
+    None
+}
+
+fn should_skip_router_bootstrap(args: &[std::ffi::OsString]) -> bool {
+    matches!(
+        args.first().and_then(|s| s.to_str()),
+        Some("--version" | "-v" | "version" | "--help" | "-h")
+    )
 }
 
 fn main() -> ExitCode {
@@ -69,8 +251,15 @@ fn main() -> ExitCode {
         }
     }
 
+    let pass_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let router_env = if should_skip_router_bootstrap(&pass_args) {
+        None
+    } else {
+        ensure_router_running(bin_dir, &arcapp_home)
+    };
+
     let mut cmd = Command::new(&core_bin);
-    cmd.args(env::args_os().skip(1))
+    cmd.args(&pass_args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -81,14 +270,16 @@ fn main() -> ExitCode {
         .env("XDG_STATE_HOME", &xdg_state)
         .env("DO_NOT_TRACK", "1");
 
+    if let Some((router_url, router_token)) = router_env {
+        cmd.env("ARCCODE_ROUTER_URL", router_url)
+            .env("ARCCODE_ROUTER_TOKEN", router_token);
+    }
+
     // Ensure OPENCODE_CONFIG from an outer user shell cannot leak into ArcCode.
     cmd.env_remove("OPENCODE_CONFIG");
 
     match cmd.status() {
         Ok(status) => {
-            #[cfg(windows)]
-            let code = status.code().unwrap_or(1) as u8;
-            #[cfg(not(windows))]
             let code = status.code().unwrap_or(1) as u8;
             ExitCode::from(code)
         }

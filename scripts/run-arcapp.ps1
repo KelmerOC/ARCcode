@@ -13,7 +13,7 @@ $distDir = Join-Path $repoRoot "dist\arcapp"
 $arcappExe = Join-Path $distDir "arcapp.exe"
 
 if (-not (Test-Path $arcappExe)) {
-    throw "ARCapp no esta compilado en $arcappExe. Ejecuta scripts\build-stage2.ps1 primero."
+    throw "ARCapp no esta compilado en $arcappExe. Ejecuta scripts\build-stage3.ps1 primero."
 }
 
 $env:HC_SESSION = $Session
