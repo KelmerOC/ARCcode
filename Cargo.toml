@@ -6,6 +6,7 @@ members = [
     "crates/arccode-storage",
     "crates/arccode-voice",
     "crates/arccode-ui",
+    "crates/arccode-daemon",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ arccode-runtime = { path = "crates/arccode-runtime" }
 arccode-storage = { path = "crates/arccode-storage" }
 arccode-voice = { path = "crates/arccode-voice" }
 arccode-ui = { path = "crates/arccode-ui" }
+arccode-daemon = { path = "crates/arccode-daemon" }
 
 # Closed dependency allowlist from DECISIONS.md (ADR-003)
 iced = { version = "0.14.0", features = ["canvas", "wgpu", "tiny-skia", "tokio"] }

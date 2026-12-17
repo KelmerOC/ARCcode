@@ -195,6 +195,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "arccode-daemon"
+version = "0.2.0-sandbox-pty"
+dependencies = [
+ "arccode-core",
+ "arccode-runtime",
+ "arccode-storage",
+ "axum",
+ "directories",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "arccode-runtime"
 version = "0.2.0-sandbox-pty"
 dependencies = [
