@@ -1,4 +1,5 @@
 {
   "name": "arccode-sidebar",
-  "description": "Navegación de conversaciones, claves API seguras con sonda 20s y herramientas locales detectadas."
+  "place": "none",
+  "description": "Barra lateral limpia de ARCcode: proyectos, conversaciones y botón discreto de Ajustes."
 }

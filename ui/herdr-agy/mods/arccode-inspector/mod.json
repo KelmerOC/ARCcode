@@ -1,4 +1,6 @@
 {
   "name": "arccode-inspector",
-  "description": "Revisión de cambios con deshacer atómico, orquestación multi-agente en vivo y acceso rápido a terminal."
+  "place": "none",
+  "focusable": true,
+  "description": "Panel plano de ingeniería: agentes paralelos, cambios con deshacer y terminal."
 }

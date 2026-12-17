@@ -3,6 +3,7 @@ import { h_flex } from "gpui-base";
 import {
   appHome,
   checking,
+  openOverlay,
   pickFolder,
   readTextFile,
   run,
@@ -78,20 +79,18 @@ export default class ArccodeTopbar extends View {
     });
   }
 
-  pill(id, label, active, onClick, t, extraBg) {
+  ghostPill(id, label, active, onClick, t) {
     return div()
       .id(id)
       .px(10)
-      .py(4)
-      .rounded(6)
+      .py(5)
+      .rounded(8)
       .text_size(12)
       .font_medium()
       .cursor_pointer()
-      .bg(extraBg || (active ? t.selected : t.raised))
-      .border(1)
-      .border_color(active ? t.accent : t.border)
-      .text_color(extraBg ? t.solid_foreground : active ? t.foreground : t.muted)
-      .hover((s) => s.bg(extraBg ? t.blocked : t.hover))
+      .bg(active ? t.selected : t.background)
+      .text_color(active ? t.foreground : t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click(onClick)
       .child(label);
   }
@@ -108,39 +107,43 @@ export default class ArccodeTopbar extends View {
     const projectName = s ? s.project_name : "ARCcode";
     const branch = s ? s.git_branch : "main";
     const exp = s ? s.experience_mode : "simplified";
-    const workMode = s ? s.work_mode : "build";
-    const execMode = s ? s.execution_mode : "safe";
-    const modelLabel = s?.active_model ? s.active_model : "Sin modelo verificado";
-    const darkTheme = shared("arccode.theme_mode") !== "light";
+    const hasActiveWork = Boolean(s?.busy) || (s?.agents?.length || 0) > 0;
 
     return h_flex()
       .size_full()
-      .bg(t.chrome)
-      .px(12)
-      .gap(8)
+      .bg(t.background)
+      .px(16)
       .items_center()
       .justify_between()
       .child(
         h_flex()
-          .gap(8)
+          .gap(10)
           .items_center()
           .child(
-            div()
-              .px(8)
-              .py(3)
-              .rounded(6)
-              .bg(t.solid)
-              .text_color(t.solid_foreground)
-              .text_size(12)
-              .font_semibold()
-              .child("ARCcode")
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(div().w(7).h(7).rounded(4).bg(t.accent))
+              .child(
+                div()
+                  .text_size(13)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child("ARCcode")
+              )
           )
+          .child(div().text_size(12).text_color(t.dim).child("/"))
           .child(
-            this.pill(
-              "btn-project",
-              projectName + " · " + branch,
-              false,
-              (_e, cx) => {
+            div()
+              .id("btn-top-project")
+              .px(8)
+              .py(4)
+              .rounded(7)
+              .text_size(12)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => {
                 if (checking()) return;
                 cx.spawn(async (cx) => {
                   const chosen = await pickFolder({ prompt: "Elegir proyecto" });
@@ -148,24 +151,8 @@ export default class ArccodeTopbar extends View {
                     this.postApi(cx, "/api/project", { path: chosen });
                   }
                 });
-              },
-              t,
-              null
-            )
-          )
-          .child(
-            div()
-              .px(8)
-              .py(4)
-              .rounded(6)
-              .bg(t.surface)
-              .border(1)
-              .border_color(t.border)
-              .text_size(12)
-              .text_color(t.muted)
-              .max_w(220)
-              .truncate()
-              .child(modelLabel)
+              })
+              .child(projectName + " · " + branch)
           )
       )
       .child(
@@ -173,9 +160,9 @@ export default class ArccodeTopbar extends View {
           .gap(6)
           .items_center()
           .child(
-            this.pill(
+            this.ghostPill(
               "btn-experience",
-              exp === "engineering" ? "Modo Ingeniería" : "Modo Simplificado",
+              exp === "engineering" ? "Ingeniería" : "Simplificado",
               exp === "engineering",
               (_e, cx) => {
                 const next = exp === "engineering" ? "simplified" : "engineering";
@@ -186,68 +173,45 @@ export default class ArccodeTopbar extends View {
                 }
                 this.postApi(cx, "/api/preferences", { experience_mode: next });
               },
-              t,
-              null
+              t
             )
           )
           .child(
-            this.pill(
-              "btn-workmode",
-              workMode === "plan" ? "Solo Planificar" : "Construir",
-              workMode === "plan",
-              (_e, cx) => {
-                const next = workMode === "plan" ? "build" : "plan";
-                this.postApi(cx, "/api/preferences", { work_mode: next });
-              },
-              t,
-              null
-            )
-          )
-          .child(
-            this.pill(
-              "btn-execmode",
-              execMode === "turbo" ? "Automático" : "Modo Seguro",
-              execMode === "safe",
-              (_e, cx) => {
-                const next = execMode === "turbo" ? "safe" : "turbo";
-                this.postApi(cx, "/api/preferences", { execution_mode: next });
-              },
-              t,
-              null
-            )
-          )
-          .child(
-            this.pill(
-              "btn-theme",
-              darkTheme ? "Oscuro" : "Claro",
+            this.ghostPill(
+              "btn-top-settings",
+              "Ajustes",
               false,
               () => {
-                const nextMode = darkTheme ? "light" : "dark";
-                setShared("arccode.theme_mode", nextMode);
-                run("app.theme", {
-                  name: nextMode === "light" ? "arccode-light" : "arccode-dark",
+                if (checking()) return;
+                openOverlay({
+                  mod: "arccode-settings",
+                  kind: "dialog",
+                  width: 640,
+                  height: 520,
+                  frame: "none",
                 });
               },
-              t,
-              null
+              t
             )
           )
           .child(
             div()
               .id("btn-emergency-stop")
               .px(10)
-              .py(4)
-              .rounded(6)
-              .bg("#dc2626")
-              .text_color("#ffffff")
+              .py(5)
+              .rounded(8)
               .text_size(12)
-              .font_semibold()
+              .font_medium()
               .cursor_pointer()
-              .hover((s) => s.bg("#b91c1c"))
+              .bg(hasActiveWork ? "#DC2626" : t.raised)
+              .text_color(hasActiveWork ? "#FFFFFF" : t.dim)
+              .hover((st) =>
+                st.bg(hasActiveWork ? "#B91C1C" : t.hover).text_color(hasActiveWork ? "#FFFFFF" : t.muted)
+              )
               .on_click((_e, cx) => {
                 this.postApi(cx, "/api/emergency-stop", {});
               })
-              .child("Parada de Emergencia")
+              .child(hasActiveWork ? "Parada de Emergencia" : "Detener")
           )
       );
   }

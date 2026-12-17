@@ -1,0 +1,7 @@
+{
+  "name": "arccode-settings",
+  "place": "none",
+  "focusable": true,
+  "overlay": { "width": 640, "height": 520 },
+  "description": "Modal limpio y plano de Ajustes: claves API seguras, verificación 20s, herramientas locales y apariencia."
+}

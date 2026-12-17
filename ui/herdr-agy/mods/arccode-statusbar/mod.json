@@ -1,4 +1,5 @@
 {
   "name": "arccode-statusbar",
-  "description": "Barra inferior serena de estado: proyecto, contexto, seguridad y estado del daemon."
+  "place": "none",
+  "description": "Barra inferior mínima de estado del motor y contexto."
 }

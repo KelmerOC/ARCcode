@@ -1,6 +1,17 @@
 import { View, div } from "gpui-kit";
-import { Input, InputState, h_flex, v_flex } from "gpui-base";
-import { appHome, checking, readTextFile, setShared, shared, theme, window } from "herdr";
+import { h_flex, v_flex } from "gpui-base";
+import {
+  appHome,
+  checking,
+  openOverlay,
+  pickFolder,
+  readTextFile,
+  run,
+  setShared,
+  shared,
+  theme,
+  window,
+} from "herdr";
 
 async function readSession() {
   try {
@@ -16,24 +27,12 @@ export default class ArccodeSidebar extends View {
   init(_props, cx) {
     this.state = null;
     this.lastRev = "";
-    this.selectedProvider = "openrouter";
-    this.showKeys = true;
-    this.keyInput = InputState.new({ placeholder: "Pegar clave API..." });
-    this.keyInput.set_masked(true);
-    this.keyInput.on("submit", (_ev, cx) => this.saveKey(cx));
-
     if (checking()) return;
     this.refresh(cx);
     cx.timer.every(2000, (cx) => {
       if (checking() || window()?.visible === false) return;
       this.refresh(cx);
     });
-  }
-
-  async close(_cx) {
-    if (this.keyInput) {
-      this.keyInput.release();
-    }
   }
 
   refresh(cx) {
@@ -74,16 +73,6 @@ export default class ArccodeSidebar extends View {
     });
   }
 
-  saveKey(cx) {
-    const val = (this.keyInput.value() || "").trim();
-    if (!val) return;
-    this.keyInput.set_value("");
-    this.keyInput.blur();
-    this.callApi(cx, "POST", "/api/providers/" + this.selectedProvider + "/key", {
-      api_key: val,
-    });
-  }
-
   render(cx) {
     const rev = shared("arccode.rev") || "";
     if (!checking() && rev !== this.lastRev) {
@@ -93,281 +82,159 @@ export default class ArccodeSidebar extends View {
 
     const t = theme();
     const s = this.state;
+    const projectName = s ? s.project_name : "Proyecto";
     const threads = s?.threads || [
       { id: "default", title: "Conversación principal", work_mode: "build" },
     ];
     const activeTid = s?.active_thread_id || "default";
-    const providers = s?.providers || [];
-    const activeProv = providers.find((p) => p.provider_id === this.selectedProvider);
-    const clis = s?.installed_clis || [];
+    const verifiedTotal = (s?.providers || []).reduce(
+      (acc, p) => acc + (p.verified_free_count || 0),
+      0
+    );
+    const darkTheme = shared("arccode.theme_mode") !== "light";
 
     return v_flex()
       .size_full()
       .bg(t.chrome)
-      .p(10)
-      .gap(10)
-      .overflow_y_scrollbar()
+      .p(12)
+      .gap(14)
       .child(
-        h_flex()
-          .justify_between()
-          .items_center()
-          .child(div().text_size(12).font_semibold().text_color(t.muted).child("CONVERSACIONES"))
-          .child(
-            div()
-              .id("btn-new-thread")
-              .px(8)
-              .py(3)
-              .rounded(5)
-              .bg(t.solid)
-              .text_color(t.solid_foreground)
-              .text_size(11)
-              .font_medium()
-              .cursor_pointer()
-              .on_click((_e, cx) => this.callApi(cx, "POST", "/api/threads", {}))
-              .child("+ Nueva")
-          )
+        div()
+          .id("btn-new-thread")
+          .w_full()
+          .px(12)
+          .py(9)
+          .rounded(10)
+          .bg(t.raised)
+          .hover((st) => st.bg(t.hover))
+          .text_size(12)
+          .font_medium()
+          .text_color(t.foreground)
+          .cursor_pointer()
+          .on_click((_e, cx) => this.callApi(cx, "POST", "/api/threads", {}))
+          .child("+  Nueva conversación")
       )
       .child(
         v_flex()
-          .gap(4)
-          .children(
-            threads.map((th) =>
-              h_flex()
-                .id("th-" + th.id)
-                .px(8)
-                .py(6)
-                .rounded(6)
-                .bg(th.id === activeTid ? t.selected : t.surface)
-                .border(1)
-                .border_color(th.id === activeTid ? t.accent : t.border)
-                .cursor_pointer()
-                .justify_between()
-                .on_click((_e, cx) =>
-                  this.callApi(cx, "POST", "/api/threads/" + th.id + "/select", {})
-                )
-                .child(
-                  div()
-                    .text_size(12)
-                    .text_color(th.id === activeTid ? t.foreground : t.muted)
-                    .truncate()
-                    .child(th.title)
-                )
-                .child(
-                  div()
-                    .text_size(10)
-                    .text_color(t.dim)
-                    .child(th.work_mode === "plan" ? "Plan" : "Build")
-                )
-            )
-          )
-      )
-      .child(
-        v_flex()
+          .flex_1()
           .gap(6)
-          .p(8)
-          .rounded(8)
-          .bg(t.surface)
-          .border(1)
-          .border_color(t.border)
+          .overflow_y_scrollbar()
           .child(
             h_flex()
+              .id("btn-side-project")
+              .px(10)
+              .py(4)
+              .rounded(7)
               .justify_between()
               .items_center()
-              .child(
-                div().text_size(12).font_semibold().text_color(t.foreground).child("Proveedores Gratis")
-              )
+              .cursor_pointer()
+              .hover((st) => st.bg(t.hover))
+              .on_click((_e, cx) => {
+                if (checking()) return;
+                cx.spawn(async (cx) => {
+                  const chosen = await pickFolder({ prompt: "Cambiar carpeta de proyecto" });
+                  if (chosen) {
+                    this.callApi(cx, "POST", "/api/project", { path: chosen });
+                  }
+                });
+              })
               .child(
                 div()
-                  .id("toggle-keys")
                   .text_size(11)
-                  .text_color(t.accent)
-                  .cursor_pointer()
-                  .on_click((_e, cx) => {
-                    this.showKeys = !this.showKeys;
-                    cx.notify();
-                  })
-                  .child(this.showKeys ? "Ocultar" : "Abrir")
+                  .font_semibold()
+                  .text_color(t.dim)
+                  .truncate()
+                  .child(projectName.toUpperCase())
               )
+              .child(div().text_size(11).text_color(t.dim).child("Cambiar"))
           )
-          .when(this.showKeys, (col) =>
-            col
-              .child(
-                h_flex()
-                  .gap(4)
-                  .flex_wrap()
-                  .children(
-                    (providers.length
-                      ? providers
-                      : [
-                          { provider_id: "openrouter", display_name: "OpenRouter", has_key: false },
-                          { provider_id: "ai_studio", display_name: "AI Studio", has_key: false },
-                          { provider_id: "cerebras", display_name: "Cerebras", has_key: false },
-                          { provider_id: "ollama", display_name: "Ollama", has_key: true },
-                        ]
-                    ).map((p) => {
-                      const sel = p.provider_id === this.selectedProvider;
-                      return div()
-                        .id("prov-" + p.provider_id)
-                        .px(7)
-                        .py(3)
-                        .rounded(5)
-                        .text_size(11)
-                        .cursor_pointer()
-                        .bg(sel ? t.selected : t.raised)
-                        .border(1)
-                        .border_color(sel ? t.accent : t.border)
-                        .text_color(sel ? t.foreground : t.muted)
-                        .on_click((_e, cx) => {
-                          this.selectedProvider = p.provider_id;
-                          cx.notify();
-                        })
-                        .child((p.has_key ? "● " : "○ ") + p.display_name);
-                    })
-                  )
-              )
-              .when(this.selectedProvider !== "ollama", (box) =>
-                box
-                  .child(
-                    div()
-                      .bg(t.input)
-                      .border(1)
-                      .border_color(t.border)
-                      .rounded(6)
-                      .p(2)
-                      .child(Input.new(this.keyInput))
-                  )
-                  .child(
-                    h_flex()
-                      .gap(6)
-                      .child(
-                        div()
-                          .id("btn-save-key")
-                          .flex_1()
-                          .px(8)
-                          .py(5)
-                          .rounded(6)
-                          .bg(t.solid)
-                          .text_color(t.solid_foreground)
-                          .text_size(11)
-                          .font_medium()
-                          .cursor_pointer()
-                          .on_click((_e, cx) => this.saveKey(cx))
-                          .child("Guardar en llavero")
-                      )
-                      .child(
-                        div()
-                          .id("btn-del-key")
-                          .px(8)
-                          .py(5)
-                          .rounded(6)
-                          .bg(t.raised)
-                          .border(1)
-                          .border_color(t.border)
-                          .text_color(t.muted)
-                          .text_size(11)
-                          .cursor_pointer()
-                          .on_click((_e, cx) =>
-                            this.callApi(
-                              cx,
-                              "DELETE",
-                              "/api/providers/" + this.selectedProvider + "/key"
-                            )
-                          )
-                          .child("Quitar")
-                      )
-                  )
-              )
-              .child(
-                h_flex()
-                  .gap(6)
-                  .items_center()
-                  .child(
-                    div()
-                      .id("btn-verify-20s")
-                      .flex_1()
-                      .px(8)
-                      .py(5)
-                      .rounded(6)
-                      .bg(t.raised)
-                      .border(1)
-                      .border_color(t.border)
-                      .text_color(t.foreground)
-                      .text_size(11)
-                      .font_medium()
-                      .cursor_pointer()
-                      .on_click((_e, cx) =>
-                        this.callApi(
-                          cx,
-                          "POST",
-                          "/api/providers/" + this.selectedProvider + "/verify",
-                          {}
-                        )
-                      )
-                      .child(
-                        activeProv?.verification?.in_progress
-                          ? "Verificando (" +
-                              activeProv.verification.checked +
-                              "/" +
-                              activeProv.verification.total +
-                              ")..."
-                          : "Verificar gratis (20s)"
-                      )
-                  )
-              )
-              .when(Boolean(activeProv), (info) =>
-                info.child(
-                  v_flex()
-                    .gap(2)
+          .child(
+            v_flex()
+              .gap(3)
+              .children(
+                threads.map((th) => {
+                  const active = th.id === activeTid;
+                  return h_flex()
+                    .id("th-" + th.id)
+                    .px(10)
+                    .py(8)
+                    .rounded(9)
+                    .bg(active ? t.selected : t.chrome)
+                    .hover((st) => st.bg(active ? t.selected : t.hover))
+                    .cursor_pointer()
+                    .justify_between()
+                    .items_center()
+                    .on_click((_e, cx) =>
+                      this.callApi(cx, "POST", "/api/threads/" + th.id + "/select", {})
+                    )
                     .child(
                       div()
-                        .text_size(11)
-                        .text_color(t.done)
-                        .child(
-                          "✓ " +
-                            activeProv.verified_free_count +
-                            " activos · ✕ " +
-                            activeProv.degraded_count +
-                            " fallo · " +
-                            activeProv.paid_count +
-                            " de pago ocultos"
-                        )
+                        .text_size(12)
+                        .text_color(active ? t.foreground : t.muted)
+                        .truncate()
+                        .child(th.title)
                     )
-                    .when(Boolean(activeProv.last_error), (errCol) =>
-                      errCol.child(
-                        div().text_size(11).text_color(t.blocked).child(activeProv.last_error)
-                      )
-                    )
-                )
+                    .when(th.work_mode === "plan", (row) =>
+                      row.child(div().text_size(10).text_color(t.dim).child("Plan"))
+                    );
+                })
               )
           )
       )
       .child(
-        v_flex()
-          .gap(4)
-          .p(8)
-          .rounded(8)
-          .bg(t.surface)
-          .border(1)
-          .border_color(t.border)
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(
+            h_flex()
+              .id("btn-open-settings")
+              .flex_1()
+              .px(10)
+              .py(8)
+              .rounded(9)
+              .bg(t.chrome)
+              .hover((st) => st.bg(t.hover))
+              .gap(8)
+              .items_center()
+              .cursor_pointer()
+              .on_click(() => {
+                if (checking()) return;
+                openOverlay({
+                  mod: "arccode-settings",
+                  kind: "dialog",
+                  width: 640,
+                  height: 520,
+                  frame: "none",
+                });
+              })
+              .child(
+                div()
+                  .w(7)
+                  .h(7)
+                  .rounded(4)
+                  .bg(verifiedTotal > 0 ? t.done : t.accent)
+              )
+              .child(div().text_size(12).text_color(t.muted).child("Ajustes"))
+          )
           .child(
             div()
+              .id("btn-side-theme")
+              .px(9)
+              .py(8)
+              .rounded(9)
+              .bg(t.chrome)
+              .hover((st) => st.bg(t.hover))
               .text_size(11)
-              .font_semibold()
-              .text_color(t.muted)
-              .child("HERRAMIENTAS LOCALES")
-          )
-          .children(
-            clis.map((c) =>
-              h_flex()
-                .justify_between()
-                .text_size(11)
-                .child(div().text_color(c.available ? t.foreground : t.dim).child(c.cli_id))
-                .child(
-                  div()
-                    .text_color(c.available ? t.done : t.dim)
-                    .child(c.available ? "Listo" : "No instalado")
-                )
-            )
+              .text_color(t.dim)
+              .cursor_pointer()
+              .on_click(() => {
+                const nextMode = darkTheme ? "light" : "dark";
+                setShared("arccode.theme_mode", nextMode);
+                run("app.theme", {
+                  name: nextMode === "light" ? "arccode-light" : "arccode-dark",
+                });
+              })
+              .child(darkTheme ? "Claro" : "Oscuro")
           )
       );
   }

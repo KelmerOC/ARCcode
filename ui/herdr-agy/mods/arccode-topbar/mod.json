@@ -1,4 +1,5 @@
 {
   "name": "arccode-topbar",
-  "description": "Barra superior serena de ARCcode: proyecto, rama, experiencia, modos y parada de emergencia."
+  "place": "none",
+  "description": "Barra superior serena de ARCcode: proyecto, rama, experiencia y parada discreta."
 }

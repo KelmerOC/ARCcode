@@ -18,7 +18,7 @@ export default class ArccodeStatusbar extends View {
     this.lastRev = "";
     if (checking()) return;
     this.refresh(cx);
-    cx.timer.every(2000, (cx) => {
+    cx.timer.every(2200, (cx) => {
       if (checking() || window()?.visible === false) return;
       this.refresh(cx);
     });
@@ -52,12 +52,12 @@ export default class ArccodeStatusbar extends View {
     const connected = Boolean(s);
     const tokens = s ? s.context_tokens_est : 0;
     const maxTokens = s ? s.context_tokens_max : 128000;
-    const notice = s?.notice || "Listo en entorno aislado sin telemetría";
+    const notice = s?.notice || "";
 
     return h_flex()
       .size_full()
-      .bg(t.chrome)
-      .px(12)
+      .bg(t.background)
+      .px(16)
       .items_center()
       .justify_between()
       .text_size(11)
@@ -67,19 +67,20 @@ export default class ArccodeStatusbar extends View {
           .items_center()
           .child(
             div()
-              .text_color(connected ? t.done : t.blocked)
-              .child(connected ? "● Motor local activo" : "● Conectando...")
+              .text_color(connected ? t.done : t.dim)
+              .child(connected ? "● Motor activo" : "○ Conectando...")
           )
-          .child(div().text_color(t.muted).truncate().max_w(460).child(notice))
+          .when(Boolean(notice), (row) =>
+            row.child(div().text_color(t.muted).truncate().max_w(460).child(notice))
+          )
       )
       .child(
         h_flex()
-          .gap(12)
+          .gap(14)
           .items_center()
           .text_color(t.dim)
-          .child(div().child("Contexto: " + tokens + " / " + maxTokens + " tokens"))
-          .child(div().child("Llavero protegido"))
-          .child(div().child("Telemetría: desactivada"))
+          .child(div().child("Contexto: " + tokens + " / " + maxTokens))
+          .child(div().child("Llavero seguro"))
       );
   }
 }

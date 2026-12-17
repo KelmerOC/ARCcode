@@ -159,6 +159,27 @@ pub fn prepare_herdr_home(
     }
     write_json_pretty(&shared_path, &serde_json::Value::Object(shared_obj))?;
 
+    // 2b. Suppress Herdr's "Updated to 0.1.21 | What changed" first-run toast.
+    let update_notes_path = herdr_home.join("update-notes.json");
+    let mut notes_obj = read_json_object(&update_notes_path);
+    notes_obj.insert(
+        String::from("last_run"),
+        serde_json::Value::String(String::from("0.1.21")),
+    );
+    let mut presented = notes_obj
+        .get("presented")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if !presented.iter().any(|v| v.as_str() == Some("0.1.21")) {
+        presented.push(serde_json::Value::String(String::from("0.1.21")));
+    }
+    notes_obj.insert(
+        String::from("presented"),
+        serde_json::Value::Array(presented),
+    );
+    write_json_pretty(&update_notes_path, &serde_json::Value::Object(notes_obj))?;
+
     // 3. Sync ARCcode AGY layouts, themes, and mods if present.
     if ui_source_dir.is_dir() {
         for sub in ["layouts", "themes", "mods"] {

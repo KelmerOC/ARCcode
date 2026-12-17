@@ -243,6 +243,12 @@ mod tests {
         assert_eq!(shared["frame.welcomed"], serde_json::json!("finished"));
         assert_eq!(shared["layout"], serde_json::json!("arccode"));
 
+        let notes: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(herdr_home.join("update-notes.json")).expect("read notes"),
+        )
+        .expect("parse notes");
+        assert_eq!(notes["last_run"], serde_json::json!("0.1.21"));
+
         let session_raw =
             fs::read_to_string(herdr_home.join("arccode-session.json")).expect("read session");
         assert!(session_raw.contains("tok-session-only"));

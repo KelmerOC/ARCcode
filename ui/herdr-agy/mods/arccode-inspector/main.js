@@ -21,7 +21,7 @@ export default class ArccodeInspector extends View {
     this.hunks = [];
     this.useProxy = false;
     this.agentPromptInput = InputState.new({
-      placeholder: "Enviar mensaje al primer agente activo...",
+      placeholder: "Enviar mensaje al agente activo...",
     });
     this.agentPromptInput.on("submit", (_ev, cx) => this.sendToFirstAgent(cx));
 
@@ -108,14 +108,13 @@ export default class ArccodeInspector extends View {
     return div()
       .id(id)
       .px(10)
-      .py(4)
-      .rounded(6)
+      .py(5)
+      .rounded(8)
       .text_size(11)
       .font_medium()
       .cursor_pointer()
-      .bg(active ? t.selected : t.raised)
-      .border(1)
-      .border_color(active ? t.accent : t.border)
+      .bg(active ? t.selected : t.chrome)
+      .hover((st) => st.bg(active ? t.selected : t.hover))
       .text_color(active ? t.foreground : t.muted)
       .on_click((_e, cx) => {
         this.tab = key;
@@ -139,33 +138,28 @@ export default class ArccodeInspector extends View {
 
     return v_flex()
       .size_full()
-      .bg(t.surface)
-      .p(10)
-      .gap(8)
+      .bg(t.chrome)
+      .p(12)
+      .gap(10)
       .child(
         h_flex()
-          .justify_between()
-          .items_center()
-          .child(
-            h_flex()
-              .gap(6)
-              .child(this.tabBtn("tab-agents", "Agentes (" + agents.length + ")", "agents", t))
-              .child(this.tabBtn("tab-diffs", "Cambios (" + diffs.length + ")", "diffs", t))
-              .child(this.tabBtn("tab-term", "Terminal", "terminal", t))
-          )
+          .gap(6)
+          .child(this.tabBtn("tab-agents", "Agentes (" + agents.length + ")", "agents", t))
+          .child(this.tabBtn("tab-diffs", "Cambios (" + diffs.length + ")", "diffs", t))
+          .child(this.tabBtn("tab-term", "Terminal", "terminal", t))
       )
       .when(this.tab === "agents", (col) =>
         col
           .child(
             h_flex()
-              .gap(4)
+              .gap(6)
               .flex_wrap()
               .child(
                 div()
                   .id("spawn-native")
-                  .px(8)
-                  .py(4)
-                  .rounded(6)
+                  .px(10)
+                  .py(6)
+                  .rounded(8)
                   .bg(t.solid)
                   .text_color(t.solid_foreground)
                   .text_size(11)
@@ -178,18 +172,17 @@ export default class ArccodeInspector extends View {
                       use_arccode_proxy: this.useProxy,
                     })
                   )
-                  .child("+ PowerShell / ARCcode")
+                  .child("+ PowerShell")
               )
               .children(
                 clis.map((cli) =>
                   div()
                     .id("spawn-" + cli.cli_id)
-                    .px(8)
-                    .py(4)
-                    .rounded(6)
+                    .px(10)
+                    .py(6)
+                    .rounded(8)
                     .bg(t.raised)
-                    .border(1)
-                    .border_color(t.border)
+                    .hover((st) => st.bg(t.hover))
                     .text_color(t.foreground)
                     .text_size(11)
                     .cursor_pointer()
@@ -207,12 +200,10 @@ export default class ArccodeInspector extends View {
           .child(
             div()
               .id("toggle-proxy-opt")
-              .px(8)
-              .py(3)
-              .rounded(5)
-              .bg(this.useProxy ? t.selected : t.chrome)
-              .border(1)
-              .border_color(this.useProxy ? t.accent : t.border)
+              .px(10)
+              .py(5)
+              .rounded(8)
+              .bg(this.useProxy ? t.selected : t.surface)
               .text_size(11)
               .text_color(t.muted)
               .cursor_pointer()
@@ -222,8 +213,8 @@ export default class ArccodeInspector extends View {
               })
               .child(
                 this.useProxy
-                  ? "Proxy ARCcode: activado bajo demanda (token efímero)"
-                  : "Entorno propio del usuario intacto (recomendado)"
+                  ? "Proxy ARCcode activo bajo demanda"
+                  : "Tu entorno local intacto (recomendado)"
               )
           )
           .child(
@@ -236,12 +227,10 @@ export default class ArccodeInspector extends View {
                   ? agents.map((ag) =>
                       v_flex()
                         .id("ag-" + ag.record.agent_id)
-                        .p(8)
+                        .p(10)
                         .gap(4)
-                        .rounded(6)
-                        .bg(t.chrome)
-                        .border(1)
-                        .border_color(t.border)
+                        .rounded(9)
+                        .bg(t.surface)
                         .child(
                           h_flex()
                             .justify_between()
@@ -251,18 +240,19 @@ export default class ArccodeInspector extends View {
                                 .text_size(12)
                                 .font_semibold()
                                 .text_color(t.foreground)
-                                .child(ag.record.display_name + " (" + ag.record.state + ")")
+                                .child(ag.record.display_name + " · " + ag.record.state)
                             )
                             .child(
                               h_flex()
-                                .gap(4)
+                                .gap(6)
                                 .child(
                                   div()
                                     .id("pause-" + ag.record.agent_id)
-                                    .px(6)
-                                    .py(2)
-                                    .rounded(4)
+                                    .px(8)
+                                    .py(3)
+                                    .rounded(6)
                                     .bg(t.raised)
+                                    .hover((st) => st.bg(t.hover))
                                     .text_size(10)
                                     .text_color(t.muted)
                                     .cursor_pointer()
@@ -278,12 +268,12 @@ export default class ArccodeInspector extends View {
                                 .child(
                                   div()
                                     .id("cancel-" + ag.record.agent_id)
-                                    .px(6)
-                                    .py(2)
-                                    .rounded(4)
-                                    .bg("#dc2626")
+                                    .px(8)
+                                    .py(3)
+                                    .rounded(6)
+                                    .bg("#DC2626")
                                     .text_size(10)
-                                    .text_color("#ffffff")
+                                    .text_color("#FFFFFF")
                                     .cursor_pointer()
                                     .on_click((_e, cx) =>
                                       this.postApi(
@@ -306,11 +296,10 @@ export default class ArccodeInspector extends View {
                     )
                   : [
                       div()
+                        .p(8)
                         .text_size(11)
                         .text_color(t.muted)
-                        .child(
-                          "Aún no hay agentes paralelos lanzados en esta sesión. Usa los botones superiores para iniciar uno en Herdr."
-                        ),
+                        .child("Sin agentes paralelos en curso en esta sesión."),
                     ]
               )
           )
@@ -318,16 +307,20 @@ export default class ArccodeInspector extends View {
             box.child(
               h_flex()
                 .gap(6)
+                .p(6)
+                .rounded(10)
+                .bg(t.surface)
                 .child(div().flex_1().child(Input.new(this.agentPromptInput)))
                 .child(
                   div()
                     .id("btn-send-agent")
-                    .px(8)
-                    .py(5)
-                    .rounded(6)
+                    .px(10)
+                    .py(6)
+                    .rounded(8)
                     .bg(t.solid)
                     .text_color(t.solid_foreground)
                     .text_size(11)
+                    .font_medium()
                     .cursor_pointer()
                     .on_click((_e, cx) => this.sendToFirstAgent(cx))
                     .child("Enviar")
@@ -344,28 +337,26 @@ export default class ArccodeInspector extends View {
                 div()
                   .id("btn-undo")
                   .px(10)
-                  .py(5)
-                  .rounded(6)
-                  .bg(s?.can_undo ? t.raised : t.chrome)
-                  .border(1)
-                  .border_color(t.border)
+                  .py(6)
+                  .rounded(8)
+                  .bg(t.raised)
+                  .hover((st) => st.bg(t.hover))
                   .text_size(11)
                   .text_color(s?.can_undo ? t.foreground : t.dim)
                   .cursor_pointer()
                   .on_click((_e, cx) => {
                     if (s?.can_undo) this.postApi(cx, "/api/undo", {});
                   })
-                  .child("↶ Deshacer turno")
+                  .child("↶ Deshacer")
               )
               .child(
                 div()
                   .id("btn-redo")
                   .px(10)
-                  .py(5)
-                  .rounded(6)
-                  .bg(s?.can_redo ? t.raised : t.chrome)
-                  .border(1)
-                  .border_color(t.border)
+                  .py(6)
+                  .rounded(8)
+                  .bg(t.raised)
+                  .hover((st) => st.bg(t.hover))
                   .text_size(11)
                   .text_color(s?.can_redo ? t.foreground : t.dim)
                   .cursor_pointer()
@@ -385,9 +376,11 @@ export default class ArccodeInspector extends View {
                   ? diffs.map((d, idx) =>
                       h_flex()
                         .id("diff-" + idx)
-                        .p(6)
-                        .rounded(5)
-                        .bg(this.selectedFile === d.path ? t.selected : t.chrome)
+                        .px(10)
+                        .py(7)
+                        .rounded(8)
+                        .bg(this.selectedFile === d.path ? t.selected : t.surface)
+                        .hover((st) => st.bg(t.hover))
                         .justify_between()
                         .cursor_pointer()
                         .on_click((_e, cx) => this.loadHunks(cx, d.path))
@@ -401,21 +394,20 @@ export default class ArccodeInspector extends View {
                     )
                   : [
                       div()
+                        .p(8)
                         .text_size(11)
                         .text_color(t.muted)
-                        .child("Sin archivos modificados respecto al último punto seguro."),
+                        .child("Sin cambios respecto al último punto seguro."),
                     ]
               )
           )
           .when(this.hunks.length > 0, (hcol) =>
             hcol.child(
               v_flex()
-                .p(6)
+                .p(8)
                 .gap(4)
-                .rounded(6)
-                .bg(t.chrome)
-                .border(1)
-                .border_color(t.border)
+                .rounded(8)
+                .bg(t.surface)
                 .children(
                   this.hunks.slice(0, 3).map((h) =>
                     div().text_size(10).text_color(t.muted).truncate().child(h.header)
@@ -427,24 +419,22 @@ export default class ArccodeInspector extends View {
       .when(this.tab === "terminal", (col) =>
         col.child(
           v_flex()
-            .gap(8)
-            .p(8)
-            .rounded(6)
-            .bg(t.chrome)
-            .border(1)
-            .border_color(t.border)
+            .gap(10)
+            .p(12)
+            .rounded(10)
+            .bg(t.surface)
             .child(
               div()
                 .text_size(12)
-                .text_color(t.foreground)
-                .child("Terminal rápida integrada debajo (herdr-core / PowerShell).")
+                .text_color(t.muted)
+                .child("Terminal rápida integrada en PowerShell.")
             )
             .child(
               div()
                 .id("btn-open-shell-tab")
-                .px(10)
-                .py(6)
-                .rounded(6)
+                .px(12)
+                .py(7)
+                .rounded(8)
                 .bg(t.solid)
                 .text_color(t.solid_foreground)
                 .text_size(11)
@@ -453,7 +443,7 @@ export default class ArccodeInspector extends View {
                 .on_click(() => {
                   run("tab.new", { folder: s?.project_dir || undefined });
                 })
-                .child("Abrir pestaña de PowerShell aquí")
+                .child("Abrir PowerShell aquí")
             )
         )
       );
