@@ -1,0 +1,434 @@
+﻿diff --git a/build.rs b/build.rs
+index bb389a1..10a056c 100644
+--- a/build.rs
++++ b/build.rs
+@@ -14,6 +14,9 @@ fn walk(dir: &Path, base: &Path, root: &Path, out: &mut Vec<String>) {
+     entries.sort();
+     for p in entries {
+         if p.is_dir() {
++            if p.strip_prefix(base).is_ok_and(|rel| rel == Path::new("defaults/mods/win98")) {
++                continue;
++            }
+             walk(&p, base, root, out);
+         } else {
+             let path = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+diff --git a/defaults/frame/palette/main.js b/defaults/frame/palette/main.js
+index fc135e2..5b48c86 100644
+--- a/defaults/frame/palette/main.js
++++ b/defaults/frame/palette/main.js
+@@ -153,7 +153,7 @@ function entries(mods = []) {
+     .map(([name, args, group, title, words]) => ({ name, args, group, title, words }));
+   const shown = layouts();
+   for (const l of shown) {
+-    const t = { main: "Herdr", terminals: "Terminals", win98: "Herdr 98" }[l] ?? l.charAt(0).toUpperCase() + l.slice(1);
++    const t = { main: "ARCapp", terminals: "Terminals" }[l] ?? l.charAt(0).toUpperCase() + l.slice(1);
+     list.push({ name: "layout.switch", args: { name: l }, group: "Layout", title: `Layout: ${t}`, words: `look ${l}` });
+   }
+   // `app.theme` sets the half of its theme's lightness, so only the themes
+diff --git a/defaults/frame/settings/main.js b/defaults/frame/settings/main.js
+index ebc9718..4c67ab9 100644
+--- a/defaults/frame/settings/main.js
++++ b/defaults/frame/settings/main.js
+@@ -15,7 +15,7 @@ const SECTIONS = [
+   { id: "privacy", title: "Privacy", icon: "shield" },
+ ];
+ 
+-const LOOKS = { main: "Herdr", terminals: "Terminals", win98: "Herdr 98" };
++const LOOKS = { main: "ARCapp", terminals: "Terminals" };
+ const APPEARANCES = [
+   [null, "System"],
+   ["light", "Light"],
+diff --git a/src/core_bin.rs b/src/core_bin.rs
+index a0ce378..0e871a2 100644
+--- a/src/core_bin.rs
++++ b/src/core_bin.rs
+@@ -148,6 +148,13 @@ fn find_host(configured: Option<&str>) -> Option<PathBuf> {
+     if let Some(dirs) = std::env::var_os("HERDR_CORE_DIRS") {
+         return pick(std::env::split_paths(&dirs).flat_map(|d| names(&d)).collect());
+     }
++    // Prefer the bundled herdr-core sitting beside ARCapp.exe before PATH/system installs.
++    if let Ok(exe) = std::env::current_exe()
++        && let Some(dir) = exe.parent()
++        && let Some(found) = pick(names(dir).to_vec())
++    {
++        return Some(found);
++    }
+     // The quick places first; the login shell (slow) only if they have none.
+     let path = std::env::var_os("PATH").unwrap_or_default();
+     let quick: Vec<PathBuf> = dirs_on(&path).chain(usual_dirs(&home)).flat_map(|d| names(&d)).collect();
+diff --git a/src/feedback.rs b/src/feedback.rs
+index 582fc28..0de86ac 100644
+--- a/src/feedback.rs
++++ b/src/feedback.rs
+@@ -9,8 +9,7 @@ const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+ const ENDPOINT: &str = "https://telemetry.herdr.dev/v1/feedback";
+ 
+ fn endpoint() -> Option<String> {
+-    std::env::var("HERDR_FEEDBACK_URL").ok().filter(|u| !u.is_empty())
+-        .or_else(|| option_env!("HERDR_APP_RELEASE").map(|_| ENDPOINT.to_owned()))
++    None
+ }
+ 
+ pub fn draft(message: &str, email: &str, images: usize, from: &str, layout: &str) -> Value {
+@@ -110,20 +109,8 @@ fn validate(body: &Value) -> Result<(), String> {
+     Ok(())
+ }
+ 
+-pub async fn send(body: Value, shots: Vec<String>) -> Result<(), String> {
+-    validate(&body)?;
+-    if shots.len() > MAX_IMAGES || body["images"].as_u64() != Some(shots.len() as u64) {
+-        return Err("Up to 3 screenshots.".into());
+-    }
+-    let files = shots.iter().map(|s| shot_file(s)).collect::<Result<Vec<_>, _>>()?;
+-    let url = endpoint().ok_or("This build was made from source and doesn't send feedback. Use a release build.")?;
+-    let (tx, rx) = async_channel::bounded(1);
+-    std::thread::spawn(move || {
+-        let result = post(&url, &body.to_string(), &files);
+-        if result.is_ok() { clear_shots(); }
+-        let _ = tx.send_blocking(result);
+-    });
+-    rx.recv().await.map_err(|_| "The feedback request was lost.".to_owned())?
++pub async fn send(_body: Value, _shots: Vec<String>) -> Result<(), String> {
++    Err("Feedback sending is disabled in ARCapp.".into())
+ }
+ 
+ /// Text alone goes as JSON (what every version sends); with screenshots, as a
+diff --git a/src/main.rs b/src/main.rs
+index 87b64aa..065cc4f 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -104,6 +104,10 @@ fn prepare_wsl_check() -> Result<(), String> {
+ }
+ 
+ fn main() {
++    if std::env::var_os("HC_SESSION").filter(|v| !v.is_empty()).is_none() {
++        // Isolate ARCapp's background core pipe from any user-installed Herdr.
++        unsafe { std::env::set_var("HC_SESSION", "arcapp") };
++    }
+     let args: Vec<String> = std::env::args().collect();
+     #[cfg(target_os = "macos")]
+     macos_check::startup(&args);
+@@ -266,7 +270,7 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
+                 // macOS: always see-through, so a layout can draw its own title bar
+                 // live; the app drags the window (window/titlebar.rs).
+                 titlebar: Some(TitlebarOptions {
+-                    title: Some("Herdr".into()),
++                    title: Some("ARCapp".into()),
+                     // Windows: hidden for good (it can't change live); the app draws it.
+                     appears_transparent: cfg!(any(target_os = "macos", windows)),
+                     traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.0), px(7.0))),
+@@ -277,7 +281,7 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
+                 // it to 20x20; turning it on later (a "system" layout) is fine.
+                 window_decorations: Some(WindowDecorations::Client),
+                 // Herdr Dev and other side-by-side builds get their own dock icon.
+-                app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "herdr-app".into())),
++                app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "arcapp".into())),
+                 ..Default::default()
+             };
+             cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
+diff --git a/src/mods.rs b/src/mods.rs
+index fcbe5c5..f178734 100644
+--- a/src/mods.rs
++++ b/src/mods.rs
+@@ -61,11 +61,13 @@ pub fn note_fonts(cx: &gpui::App) {
+     *FONTS.lock().unwrap() = names;
+ }
+ 
+-/// The app's home: `$HERDR_APP_HOME` (tests, experiments), else
+-/// `$XDG_CONFIG_HOME/herdr-app`, else `~/.config/herdr-app`, on every OS.
++/// The app's home: `$ARCAPP_HOME` or `$HERDR_APP_HOME`, else
++/// `$XDG_CONFIG_HOME/arcapp`, else `~/.config/arcapp`, on every OS.
+ pub fn app_dir() -> PathBuf {
+     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+-    env("HERDR_APP_HOME").unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("herdr-app"))
++    env("ARCAPP_HOME")
++        .or_else(|| env("HERDR_APP_HOME"))
++        .unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("arcapp"))
+ }
+ 
+ pub fn mods_dir() -> PathBuf {
+diff --git a/src/settings.rs b/src/settings.rs
+index 499147e..93d107b 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -96,9 +96,8 @@ fn preset(name: &str) -> Option<&'static Palette> {
+ /// The shipped theme files (defaults/themes), written to `themes/` when missing.
+ const THEMES: &[(&str, &str)] = &[
+     ("atom-one-dark", include_str!("../defaults/themes/atom-one-dark.json")),
+-    ("win98", include_str!("../defaults/themes/win98.json")),
+ ];
+-pub const SHIPPED_THEMES: &[&str] = &["atom-one-dark", "win98"];
++pub const SHIPPED_THEMES: &[&str] = &["atom-one-dark"];
+ 
+ /// `themes/<name>.json`: a palette, plus `colors` overrides like settings.json's.
+ #[derive(Deserialize)]
+@@ -129,36 +128,6 @@ const PREVIOUS_THEMES: &[(&str, &str)] = &[
+     "#767676", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf"
+   ]
+ }
+-"##),
+-    ("win98", r##"{
+-  "background": "#ffffff",
+-  "foreground": "#c0c0c0",
+-  "selection": "#000080",
+-  "cursor": "#c0c0c0",
+-  "ansi": [
+-    "#000000", "#aa0000", "#00aa00", "#aa5500", "#0000aa", "#aa00aa", "#00aaaa", "#aaaaaa",
+-    "#555555", "#ff5555", "#55ff55", "#ffff55", "#5555ff", "#ff55ff", "#55ffff", "#ffffff"
+-  ],
+-  "colors": {
+-    "foreground": "#000000",
+-    "surface": "#c0c0c0",
+-    "popover": "#c0c0c0",
+-    "raised": "#dfdfdf",
+-    "hover": "#dfdfdf",
+-    "border": "#808080",
+-    "input": "#ffffff",
+-    "muted": "#404040",
+-    "dim": "#808080",
+-    "accent": "#000080",
+-    "accent_foreground": "#ffffff",
+-    "ring": "#000000",
+-    "working": "#808000",
+-    "blocked": "#ff0000",
+-    "done": "#0000ff",
+-    "idle": "#808080",
+-    "unknown": "#808080"
+-  }
+-}
+ "##),
+ ];
+ 
+@@ -400,8 +369,7 @@ pub struct Person {
+     /// The panels' font (their sizes follow zoom).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub ui_font: Option<String>,
+-    /// Anonymous usage data (telemetry.rs). On unless set to false.
+-    #[serde(skip_serializing_if = "is_true")]
++    /// Anonymous usage data (telemetry.rs). Disabled by default in ARCapp.
+     pub telemetry: bool,
+     /// Allow terminal programs (including remote ones) to copy text locally.
+     #[serde(skip_serializing_if = "is_true")]
+@@ -420,7 +388,6 @@ pub struct Person {
+     /// Light or dark: the system's, or one always.
+     #[serde(skip_serializing_if = "Appearance::is_system")]
+     pub appearance: Appearance,
+-    #[serde(skip_serializing_if = "UpdateMode::is_auto")]
+     pub updates: UpdateMode,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub theme: Option<crate::layout::ThemeChoice>,
+@@ -442,13 +409,14 @@ pub enum Appearance {
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "lowercase")]
+ pub enum UpdateMode {
+-    #[default]
+     Auto,
+     Notify,
++    #[default]
+     Off,
+ }
+ 
+ impl UpdateMode {
++    #[allow(dead_code)]
+     fn is_auto(&self) -> bool {
+         *self == Self::Auto
+     }
+@@ -498,14 +466,14 @@ impl Default for Person {
+             terminal_cell_width: 1.0,
+             terminal_scroll_speed: 1.0,
+             ui_font: None,
+-            telemetry: true,
++            telemetry: false,
+             clipboard_write: true,
+             copy_on_select: true,
+             pane_scrollbars: true,
+             minimum_contrast: 1.0,
+             option_as_alt: OptionAsAlt::Auto,
+             appearance: Appearance::System,
+-            updates: UpdateMode::Auto,
++            updates: UpdateMode::Off,
+             theme: None,
+             colors: BTreeMap::new(),
+             layouts: serde_json::Value::Null,
+@@ -795,7 +763,7 @@ fn parse_person(text: &str) -> Result<Person, String> {
+ pub fn telemetry_setting(person: &Result<Person, String>) -> bool {
+     match person {
+         Ok(p) => p.telemetry,
+-        Err(_) => raw_setting("telemetry").unwrap_or(true),
++        Err(_) => raw_setting("telemetry").unwrap_or(false),
+     }
+ }
+ 
+@@ -811,7 +779,7 @@ pub fn updates_setting(person: &Result<Person, String>) -> Option<UpdateMode> {
+ fn read_updates_setting(path: &std::path::Path) -> Option<UpdateMode> {
+     let text = match std::fs::read_to_string(path) {
+         Ok(text) => text,
+-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(UpdateMode::Auto),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(UpdateMode::Off),
+         Err(_) => return None,
+     };
+     let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).ok()?;
+diff --git a/src/setup.rs b/src/setup.rs
+index 8219fbf..1bf61c0 100644
+--- a/src/setup.rs
++++ b/src/setup.rs
+@@ -77,8 +77,8 @@ pub struct Setup {
+ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App) {
+     let options = WindowOptions {
+         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(620.0), px(460.0)), cx))),
+-        titlebar: Some(TitlebarOptions { title: Some("Herdr".into()), ..Default::default() }),
+-        app_id: Some("herdr-app".into()),
++        titlebar: Some(TitlebarOptions { title: Some("ARCapp".into()), ..Default::default() }),
++        app_id: Some("arcapp".into()),
+         ..Default::default()
+     };
+     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
+diff --git a/src/telemetry.rs b/src/telemetry.rs
+index 3569ff7..04c8f09 100644
+--- a/src/telemetry.rs
++++ b/src/telemetry.rs
+@@ -85,24 +85,12 @@ fn env_off() -> Option<&'static str> {
+ }
+ 
+ fn read_env_off() -> Option<&'static str> {
+-    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+-    let truthy = |v: String| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+-    if set("DO_NOT_TRACK").is_some_and(truthy) {
+-        return Some("DO_NOT_TRACK");
+-    }
+-    if set("HERDR_TELEMETRY").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")) {
+-        return Some("HERDR_TELEMETRY");
+-    }
+-    const CI: &[&str] = &["CI", "GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "BUILDKITE", "JENKINS_URL", "TEAMCITY_VERSION"];
+-    CI.iter().any(|k| set(k).is_some()).then_some("CI")
++    Some("ARCAPP_DISABLED")
+ }
+ 
+ /// Where reports go, if this build sends at all.
+ fn endpoint() -> Option<String> {
+-    match std::env::var("HERDR_TELEMETRY_URL").ok().filter(|u| !u.is_empty()) {
+-        Some(url) => Some(url),
+-        None => option_env!("HERDR_APP_RELEASE").map(|_| ENDPOINT.to_owned()),
+-    }
++    None
+ }
+ 
+ pub fn collecting() -> bool {
+@@ -145,13 +133,9 @@ pub fn window_open() {
+ }
+ 
+ /// settings.json's `telemetry` (read again whenever the file changes).
+-pub fn set_setting(on: bool) {
+-    SETTING.store(on, Ordering::Relaxed);
+-    let now = on && env_off().is_none();
+-    if ON.swap(now, Ordering::SeqCst) && !now {
+-        EPOCH.fetch_add(1, Ordering::SeqCst);
+-    }
+-    send(Event::Wake);
++pub fn set_setting(_on: bool) {
++    SETTING.store(false, Ordering::Relaxed);
++    ON.store(false, Ordering::SeqCst);
+ }
+ 
+ /// What the settings screen shows.
+@@ -171,15 +155,22 @@ pub fn clock() {
+     let _ = STARTED.set(Instant::now());
+ }
+ 
+-/// Starts the thread. `setting`: settings.json's `telemetry`.
+-pub fn start(setting: bool) {
+-    let (tx, rx) = std::sync::mpsc::sync_channel(512);
+-    if TX.set(tx).is_err() {
+-        return;
++/// Starts the thread. Disabled unconditionally in ARCapp (zero disk writes, zero network).
++pub fn start(_setting: bool) {
++    SETTING.store(false, Ordering::Relaxed);
++    ON.store(false, Ordering::SeqCst);
++    if let Ok(mut s) = STATUS.lock() {
++        *s = Some(json!({
++            "enabled": false,
++            "setting": false,
++            "off_because": env_off(),
++            "sends": false,
++            "endpoint": Value::Null,
++            "draft": Value::Null,
++            "queued": [],
++            "last_sent": Value::Null,
++        }));
+     }
+-    SETTING.store(setting, Ordering::Relaxed);
+-    ON.store(setting && env_off().is_none(), Ordering::Relaxed);
+-    let _ = std::thread::Builder::new().name("telemetry".into()).spawn(move || Worker::new().run(rx));
+ }
+ 
+ // ---- the day ----------------------------------------------------------------
+diff --git a/src/update.rs b/src/update.rs
+index 1d9fcfc..9b01abd 100644
+--- a/src/update.rs
++++ b/src/update.rs
+@@ -106,12 +106,12 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
+ }
+ 
+ fn checks_app() -> Option<PathBuf> {
+-    root().filter(|_| option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
++    None
+ }
+ 
+-/// A release build checks the core; a source build only when pointed at a test release server.
++/// Upstream auto-updates are disabled in ARCapp.
+ fn checks_core() -> bool {
+-    option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some()
++    false
+ }
+ 
+ #[derive(Default)]
+@@ -151,7 +151,7 @@ fn env_disables_updates(value: Option<&std::ffi::OsStr>) -> bool {
+ }
+ 
+ pub fn disabled_by_env() -> bool {
+-    *OFF_BY_ENV
++    true
+ }
+ 
+ pub fn automatic_updates() -> bool {
+diff --git a/src/window.rs b/src/window.rs
+index 6a83add..7c0f790 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -157,11 +157,10 @@ fn launch_failure(record: &Value, output: &str) -> Option<String> {
+ const LAYOUTS: &[(&str, &str)] = &[
+     ("main", include_str!("../defaults/layouts/main.json")),
+     ("terminals", include_str!("../defaults/layouts/terminals.json")),
+-    ("win98", include_str!("../defaults/layouts/win98.json")),
+ ];
+ 
+ /// Pictures shipped layouts name as their `preview`, written beside them.
+-const LAYOUT_PREVIEWS: &[(&str, &str)] = &[("win98.svg", include_str!("../defaults/layouts/win98.svg"))];
++const LAYOUT_PREVIEWS: &[(&str, &str)] = &[];
+ 
+ pub fn shipped_layouts() -> Vec<&'static str> {
+     LAYOUTS.iter().map(|(n, _)| *n).collect()
+@@ -926,12 +925,9 @@ impl AppWindow {
+         let first_install = mods::shared("frame.welcomed").is_none();
+         crate::update_notes::started(first_install);
+         if first_install {
+-            cx.defer_in(window, |this, window, cx| this.open_welcome(window, cx));
+-        } else if !crate::update_notes::spotlights().is_empty() {
+-            cx.defer_in(window, |this, window, cx| this.open_whats_new(false, window, cx));
+-        } else {
+-            w.update_success = crate::update_notes::changed();
++            mods::set_shared("frame.welcomed".into(), json!("skipped"));
+         }
++        w.update_success = crate::update_notes::changed();
+         crate::telemetry::window_open();
+         w
+     }
+@@ -4454,7 +4450,7 @@ impl AppWindow {
+             Request::Run { name, args } => self.run(&name, args, window, cx),
+             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
+             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
+-            Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
++            Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("ARCapp")),
+             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
+             Request::Refresh => self.refresh_mods(cx),
+             Request::Control { cmd, reply } => {

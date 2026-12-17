@@ -12,3 +12,8 @@ Desktop.ini
 # Logs & temp
 *.log
 *.bak
+
+# Local build tools, upstream clones, and compiled artifacts
+.local-tools/
+upstream/
+dist/
