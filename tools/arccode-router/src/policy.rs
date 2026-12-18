@@ -570,6 +570,139 @@ pub fn validate_path_access(candidate: &str, allowed_root: &str) -> PolicyDecisi
     }
 }
 
+/// Resolves `target` on disk via `std::fs::canonicalize`; if the final file/subdirectories do
+/// not exist yet, canonicalizes the nearest existing ancestor and re-appends the remaining tail.
+fn canonicalize_with_missing_tail(target: &Path) -> Result<PathBuf, String> {
+    if let Ok(canon) = std::fs::canonicalize(target) {
+        return Ok(canon);
+    }
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = target;
+    loop {
+        let Some(name) = cursor.file_name() else {
+            return Err(format!(
+                "No se encontro ningun ancestro existente en disco para '{}'.",
+                target.display()
+            ));
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Err(format!(
+                "No se encontro ningun ancestro existente en disco para '{}'.",
+                target.display()
+            ));
+        };
+        if parent.as_os_str().is_empty() {
+            return Err(format!(
+                "No se encontro ningun ancestro existente en disco para '{}'.",
+                target.display()
+            ));
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in missing_tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(resolved);
+        }
+        cursor = parent;
+    }
+}
+
+/// Validates a path both lexically (`validate_path_access`) and physically on disk using
+/// `std::fs::canonicalize` to defeat symlink and NTFS junction escapes.
+///
+/// - Rejects lexical traversal, invalid paths, and hard-denied names before touching disk.
+/// - Canonicalizes `allowed_root` and `candidate` (or its nearest existing ancestor when the
+///   target file has not been created yet), normalizes both with `normalize_path` (stripping
+///   Windows `\\?\` prefixes), and re-checks `is_within` + the hard denylist.
+/// - Returns `PolicyDecision::Deny` with `rule = "symlink_or_junction_escape"` whenever the
+///   resolved physical target escapes `allowed_root` or points to a protected path.
+pub fn validate_existing_path_access(candidate: &Path, allowed_root: &Path) -> PolicyDecision {
+    let cand_str = candidate.to_string_lossy();
+    let root_str = allowed_root.to_string_lossy();
+
+    let lexical_norm = match validate_path_access(&cand_str, &root_str) {
+        PolicyDecision::Allow { normalized_path } => normalized_path,
+        deny @ PolicyDecision::Deny { .. } => return deny,
+    };
+
+    let canon_root = match std::fs::canonicalize(allowed_root) {
+        Ok(p) => p,
+        Err(e) => {
+            return PolicyDecision::Deny {
+                rule: "invalid_allowed_root".to_owned(),
+                reason: format!(
+                    "No se pudo resolver allowed_root '{}' en disco: {e}",
+                    allowed_root.display()
+                ),
+            };
+        }
+    };
+    let parsed_root = match parse_normalized_path(&canon_root.to_string_lossy()) {
+        Ok(p) if p.is_concrete_absolute() => p,
+        Ok(_) => {
+            return PolicyDecision::Deny {
+                rule: "invalid_allowed_root".to_owned(),
+                reason: "allowed_root canonicalizado no es una ruta absoluta concreta.".to_owned(),
+            };
+        }
+        Err(reason) => {
+            return PolicyDecision::Deny {
+                rule: "invalid_allowed_root".to_owned(),
+                reason,
+            };
+        }
+    };
+
+    let target_on_disk = PathBuf::from(&lexical_norm);
+    let resolved_disk = match canonicalize_with_missing_tail(&target_on_disk) {
+        Ok(p) => p,
+        Err(reason) => {
+            return PolicyDecision::Deny {
+                rule: "invalid_path".to_owned(),
+                reason,
+            };
+        }
+    };
+
+    let parsed_resolved = match parse_normalized_path(&resolved_disk.to_string_lossy()) {
+        Ok(p) => p,
+        Err(reason) => {
+            return PolicyDecision::Deny {
+                rule: "symlink_or_junction_escape".to_owned(),
+                reason: format!("Ruta fisica invalida tras canonicalizar: {reason}"),
+            };
+        }
+    };
+
+    let inside = is_within_parsed(&parsed_resolved, &parsed_root);
+    if !inside {
+        return PolicyDecision::Deny {
+            rule: "symlink_or_junction_escape".to_owned(),
+            reason: format!(
+                "La ruta fisica '{}' escapa del worktree '{}' a traves de un symlink o NTFS junction.",
+                parsed_resolved.to_normalized_string(),
+                parsed_root.to_normalized_string()
+            ),
+        };
+    }
+
+    if let Some((_deny_rule, deny_reason)) = check_hard_denylist(&parsed_resolved, inside) {
+        return PolicyDecision::Deny {
+            rule: "symlink_or_junction_escape".to_owned(),
+            reason: format!(
+                "La ruta fisica '{}' redirige hacia una ruta bloqueada: {deny_reason}",
+                parsed_resolved.to_normalized_string()
+            ),
+        };
+    }
+
+    PolicyDecision::Allow {
+        normalized_path: parsed_resolved.to_normalized_string(),
+    }
+}
+
 fn base_program_name(program: &str) -> String {
     let unified = program
         .trim()
@@ -1039,6 +1172,10 @@ impl PolicyGuard {
         validate_path_access(candidate, &self.allowed_root)
     }
 
+    pub fn validate_existing_path_access(&self, candidate: &Path) -> PolicyDecision {
+        validate_existing_path_access(candidate, Path::new(&self.allowed_root))
+    }
+
     pub fn validate_command(&self, program: &str, args: &[String]) -> CommandDecision {
         validate_command_internal(program, args, &self.permission_mode, Some(&self.allowed_root))
     }
@@ -1099,11 +1236,22 @@ pub trait OsIsolator: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct LogicalPolicyIsolator {
     permission_mode: PermissionMode,
+    allowed_root: Option<String>,
 }
 
 impl LogicalPolicyIsolator {
     pub fn new(permission_mode: PermissionMode) -> Self {
-        Self { permission_mode }
+        Self {
+            permission_mode,
+            allowed_root: None,
+        }
+    }
+
+    pub fn from_guard(guard: PolicyGuard) -> Self {
+        Self {
+            permission_mode: guard.permission_mode().clone(),
+            allowed_root: Some(guard.allowed_root().to_owned()),
+        }
     }
 }
 
@@ -1136,14 +1284,20 @@ impl OsIsolator for LogicalPolicyIsolator {
         args: &[String],
     ) -> Result<PreparedCommand, String> {
         let guard = PolicyGuard::new(worktree_root, self.permission_mode.clone())?;
+        if let Some(ref bound_root) = self.allowed_root {
+            if !is_within(guard.allowed_root(), bound_root) {
+                return Err(format!(
+                    "[outside_allowed_root] El worktree '{}' esta fuera de la raiz autorizada '{}'.",
+                    guard.allowed_root(),
+                    bound_root
+                ));
+            }
+        }
         let decision = guard.validate_command(program, args);
         if let CommandDecision::Deny { reason, rule } = decision {
             return Err(format!("[{rule}] {reason}"));
         }
 
-        // Future WindowsJobObjectIsolator hook: here a Windows implementation would wrap
-        // this `PreparedCommand` and assign the spawned child PID to a Job Object before
-        // resuming execution, keeping `CREATE_NO_WINDOW` and never using AppContainer.
         Ok(PreparedCommand {
             program: program.trim().to_owned(),
             args: args.to_vec(),
@@ -1153,6 +1307,24 @@ impl OsIsolator for LogicalPolicyIsolator {
             decision,
             env_overrides: BTreeMap::new(),
         })
+    }
+}
+
+#[cfg(windows)]
+#[allow(unused_imports)]
+pub use crate::win_job::{IsolatedChild, WinJobHandle, WindowsJobObjectIsolator};
+
+/// Returns the platform-default OS isolator bound to `guard`:
+/// - On Windows: `WindowsJobObjectIsolator` (real Win32 Job Objects with `KILL_ON_JOB_CLOSE`).
+/// - On non-Windows platforms: `LogicalPolicyIsolator` bound to `guard`.
+pub fn default_os_isolator(guard: PolicyGuard) -> Box<dyn OsIsolator> {
+    #[cfg(windows)]
+    {
+        Box::new(crate::win_job::WindowsJobObjectIsolator::new(guard))
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(LogicalPolicyIsolator::from_guard(guard))
     }
 }
 
@@ -1430,5 +1602,147 @@ mod tests {
         // Tilde is not accepted as a concrete allowed_root; POSIX root join works cleanly.
         assert!(PolicyGuard::new("~/sandbox", PermissionMode::Review).is_err());
         assert!(validate_path_access("src/main.rs", "/").is_allowed());
+    }
+
+    #[test]
+    fn validate_existing_path_access_handles_valid_pending_and_outside_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "arccode-policy-disk-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let worktree = base.join("worktree");
+        let subdir = worktree.join("src");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let existing_file = subdir.join("lib.rs");
+        std::fs::write(&existing_file, "pub fn ok() {}\n").unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, "top-secret\n").unwrap();
+
+        // Existing valid file inside worktree -> Allow
+        assert!(validate_existing_path_access(&existing_file, &worktree).is_allowed());
+        assert!(validate_existing_path_access(Path::new("src/lib.rs"), &worktree).is_allowed());
+
+        // Not-yet-created file inside valid subdirectory -> Allow
+        let pending_file = subdir.join("nested").join("new_mod.rs");
+        assert!(validate_existing_path_access(&pending_file, &worktree).is_allowed());
+
+        // Outside worktree -> Deny
+        let deny_outside = validate_existing_path_access(&outside_file, &worktree);
+        assert!(deny_outside.is_denied());
+        assert_eq!(deny_outside.rule(), Some("outside_allowed_root"));
+
+        // default_os_isolator enforces worktree_root within guard.allowed_root()
+        let guard = PolicyGuard::new(&worktree, PermissionMode::Review).unwrap();
+        assert!(guard.validate_existing_path_access(&existing_file).is_allowed());
+        let isolator = default_os_isolator(guard);
+        let caps = isolator.check_capabilities();
+        assert!(caps.path_policy && caps.command_policy);
+        #[cfg(windows)]
+        {
+            assert_eq!(isolator.name(), "windows-job-object");
+            assert!(caps.process_tree_kill && caps.memory_limit);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(isolator.name(), "logical-policy");
+            assert!(!caps.process_tree_kill && !caps.memory_limit);
+        }
+
+        let err_outside_wt = isolator
+            .prepare_command(&outside, "cargo", &["test".to_owned()])
+            .unwrap_err();
+        assert!(
+            err_outside_wt.starts_with("[outside_allowed_root]"),
+            "{err_outside_wt}"
+        );
+
+        let ok_subdir_wt = isolator
+            .prepare_command(&subdir, "cargo", &["test".to_owned()])
+            .expect("subdirectory inside guard.allowed_root() should be accepted");
+        assert!(ok_subdir_wt.decision.is_allowed());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_existing_path_access_blocks_unix_symlink_escape() {
+        let base = std::env::temp_dir().join(format!(
+            "arccode-policy-symlink-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let worktree = base.join("worktree");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "secret\n").unwrap();
+        let link = worktree.join("escape_link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let decision = validate_existing_path_access(&link.join("secret.txt"), &worktree);
+        assert!(decision.is_denied());
+        assert_eq!(decision.rule(), Some("symlink_or_junction_escape"));
+
+        let pending = validate_existing_path_access(&link.join("future.txt"), &worktree);
+        assert!(pending.is_denied());
+        assert_eq!(pending.rule(), Some("symlink_or_junction_escape"));
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_existing_path_access_blocks_windows_ntfs_junction_escape() {
+        use std::os::windows::process::CommandExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "arccode-policy-junction-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let worktree = base.join("worktree");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "top-secret-outside\n").unwrap();
+
+        let junction_path = worktree.join("escape_junction");
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_path)
+            .arg(&outside)
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("spawn cmd.exe mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let via_junction = junction_path.join("secret.txt");
+        let decision = validate_existing_path_access(&via_junction, &worktree);
+        assert!(decision.is_denied(), "junction escape must be denied: {decision:?}");
+        assert_eq!(decision.rule(), Some("symlink_or_junction_escape"));
+
+        let pending_via_junction = junction_path.join("not_yet_created.txt");
+        let pending_decision = validate_existing_path_access(&pending_via_junction, &worktree);
+        assert!(
+            pending_decision.is_denied(),
+            "pending file through junction must be denied: {pending_decision:?}"
+        );
+        assert_eq!(pending_decision.rule(), Some("symlink_or_junction_escape"));
+
+        // Remove the NTFS junction reparse point FIRST before removing temporary directories.
+        let _ = std::fs::remove_dir(&junction_path);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

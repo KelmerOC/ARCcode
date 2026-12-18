@@ -10,6 +10,8 @@ mod sandbox;
 mod server;
 mod state;
 mod vault;
+#[cfg(windows)]
+mod win_job;
 
 use crate::prober::DEFAULT_PROBE_TIMEOUT;
 use crate::providers::PROVIDERS;

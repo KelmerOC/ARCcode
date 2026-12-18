@@ -2670,7 +2670,11 @@ async fn sandboxes_http_endpoints_enforce_auth_and_abort_merge_conflicts() {
     );
     // Verify main repo was NOT left half-merged (MERGE_HEAD does not exist and app.txt intact).
     assert!(!repo_dir.join(".git").join("MERGE_HEAD").exists());
-    assert_eq!((fs::read_to_string(repo_dir.join("app.txt")).unwrap()).replace("\r\n", "\n"), "main branch version\n"
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("app.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "main branch version\n"
     );
 
     // 8. Discard sandbox via HTTP with force=true&delete_branch=true.

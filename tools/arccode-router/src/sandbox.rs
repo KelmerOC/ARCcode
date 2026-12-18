@@ -5,9 +5,10 @@
 //! All `git` invocations execute directly via `std::process::Command::new("git")` with discrete
 //! arguments (never through a shell) and `CREATE_NO_WINDOW` on Windows.
 
+use crate::packs::PermissionMode;
 use crate::policy::{
-    IsolationCapabilities, LogicalPolicyIsolator, OsIsolator, is_within, normalize_path,
-    project_hash,
+    IsolationCapabilities, LogicalPolicyIsolator, OsIsolator, PolicyGuard, default_os_isolator,
+    is_within, normalize_path, project_hash,
 };
 use crate::state::{AppPaths, write_atomic};
 use chrono::{DateTime, Utc};
@@ -782,7 +783,9 @@ pub fn create_sandbox(
         return Err(err);
     }
 
-    let isolation_capabilities = LogicalPolicyIsolator::default().check_capabilities();
+    let isolation_capabilities = PolicyGuard::new(&entry.worktree_path, PermissionMode::Review)
+        .map(|guard| default_os_isolator(guard).check_capabilities())
+        .unwrap_or_else(|_| LogicalPolicyIsolator::default().check_capabilities());
     Ok(CreateSandboxResponse {
         ok: true,
         sandbox: entry,
