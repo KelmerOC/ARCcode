@@ -251,27 +251,13 @@ fn main() -> ExitCode {
         }
     }
 
-    let pass_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
-    if matches!(
+    let mut pass_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let open_catalog_on_start = matches!(
         pass_args.first().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
         Some("catalog" | "catalogo")
-    ) {
-        let app_bin = bin_dir.join(if cfg!(windows) { "arcapp.exe" } else { "arcapp" });
-        if app_bin.is_file() {
-            let mut open_cmd = Command::new(&app_bin);
-            open_cmd
-                .args(["do", "arcapp.catalog"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            open_cmd.creation_flags(CREATE_NO_WINDOW);
-            if open_cmd.status().is_ok_and(|s| s.success()) {
-                return ExitCode::SUCCESS;
-            }
-        }
-        eprintln!("arccode: abre ARCapp para usar el Catalogo visual (Ctrl+Shift+M o boton Catalogo).");
-        return ExitCode::from(1);
+    );
+    if open_catalog_on_start {
+        pass_args.remove(0);
     }
     let router_env = if should_skip_router_bootstrap(&pass_args) {
         None
@@ -290,6 +276,10 @@ fn main() -> ExitCode {
         .env("XDG_CACHE_HOME", &xdg_cache)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("DO_NOT_TRACK", "1");
+
+    if open_catalog_on_start {
+        cmd.env("ARCCODE_OPEN_CATALOG", "1");
+    }
 
     if let Some((router_url, router_token)) = router_env {
         cmd.env("ARCCODE_ROUTER_URL", router_url)
