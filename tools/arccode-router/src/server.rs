@@ -1,4 +1,9 @@
 use crate::catalog::{refresh_provider_state, sync_opencode_config};
+use crate::memory::{
+    CreateMemoryRequest, ListMemoryFilter, MemoryContextRequest, MemoryError, UpdateMemoryRequest,
+    build_memory_context, create_memory_entry, delete_memory_entry, list_memory,
+    list_memory_projects, update_memory_entry,
+};
 use crate::orchestration::{
     combo_view, key_impact, orchestrator_status, orchestrator_view, resolve_key_records,
     shared_key_conflicts,
@@ -28,7 +33,7 @@ use crate::vault::{VaultBackend, key_target, local_token_target, validate_secret
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::Utc;
@@ -1420,6 +1425,229 @@ async fn handle_kill_sandbox(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Persistent Project Memory (Stage 7A)
+// ---------------------------------------------------------------------------------------------
+
+fn memory_error_response(app: &AppServerState, err: MemoryError) -> Response {
+    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let err_obj = json!({
+        "message": app.redactor.redact(&err.message),
+        "code": err.code,
+        "status": status.as_u16(),
+    });
+    (status, Json(json!({ "error": err_obj }))).into_response()
+}
+
+fn parse_optional_bool(raw: &Option<String>, field: &str) -> Result<Option<bool>, String> {
+    let Some(v) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if v == "1" || v.eq_ignore_ascii_case("true") {
+        Ok(Some(true))
+    } else if v == "0" || v.eq_ignore_ascii_case("false") {
+        Ok(Some(false))
+    } else {
+        Err(format!(
+            "[invalid_request] Parametro '{field}' invalido: '{v}'. Usa true o false."
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct ListMemoryQuery {
+    repo_path: Option<String>,
+    project_hash: Option<String>,
+    kind: Option<String>,
+    tag: Option<String>,
+    q: Option<String>,
+    pinned: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct DeleteMemoryQuery {
+    repo_path: Option<String>,
+    project_hash: Option<String>,
+}
+
+async fn handle_list_memory_projects(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || list_memory_projects(&paths)).await {
+        Ok(Ok(projects)) => Json(json!({ "ok": true, "projects": projects })).into_response(),
+        Ok(Err(err)) => memory_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error listando proyectos de memoria: {e}"),
+        ),
+    }
+}
+
+async fn handle_list_memory(
+    State(app): State<Arc<AppServerState>>,
+    axum::extract::Query(query): axum::extract::Query<ListMemoryQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let pinned = match parse_optional_bool(&query.pinned, "pinned") {
+        Ok(v) => v,
+        Err(msg) => return api_error(&app, StatusCode::BAD_REQUEST, &msg),
+    };
+    let filter = ListMemoryFilter {
+        repo_path: query.repo_path,
+        project_hash: query.project_hash,
+        kind: query.kind,
+        tag: query.tag,
+        q: query.q,
+        pinned,
+        limit: query.limit,
+    };
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || list_memory(&paths, filter)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => memory_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error consultando memoria del proyecto: {e}"),
+        ),
+    }
+}
+
+async fn handle_create_memory(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: CreateMemoryRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    let redactor = app.redactor.clone();
+    match tokio::task::spawn_blocking(move || create_memory_entry(&paths, req, &redactor)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => memory_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error guardando entrada de memoria: {e}"),
+        ),
+    }
+}
+
+async fn handle_update_memory(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: UpdateMemoryRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    let redactor = app.redactor.clone();
+    match tokio::task::spawn_blocking(move || update_memory_entry(&paths, &id, req, &redactor))
+        .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => memory_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error actualizando entrada de memoria: {e}"),
+        ),
+    }
+}
+
+async fn handle_delete_memory(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<DeleteMemoryQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || {
+        delete_memory_entry(
+            &paths,
+            &id,
+            query.repo_path.as_deref(),
+            query.project_hash.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => memory_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error eliminando entrada de memoria: {e}"),
+        ),
+    }
+}
+
+async fn handle_memory_context(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: MemoryContextRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || build_memory_context(&paths, req)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => memory_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error generando paquete de contexto: {e}"),
+        ),
+    }
+}
+
 pub fn build_router(app: Arc<AppServerState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(handle_health))
@@ -1470,6 +1698,16 @@ pub fn build_router(app: Arc<AppServerState>) -> Router {
         .route("/api/v1/sandboxes/{id}/promote", post(handle_promote_sandbox))
         .route("/api/v1/sandboxes/{id}/exec", post(handle_exec_sandbox))
         .route("/api/v1/sandboxes/{id}/kill", post(handle_kill_sandbox))
+        .route("/api/v1/memory/projects", get(handle_list_memory_projects))
+        .route("/api/v1/memory/context", post(handle_memory_context))
+        .route(
+            "/api/v1/memory",
+            get(handle_list_memory).post(handle_create_memory),
+        )
+        .route(
+            "/api/v1/memory/{id}",
+            patch(handle_update_memory).delete(handle_delete_memory),
+        )
         .route("/api/v1/audit", get(handle_audit))
         .route("/api/v1/usage", get(handle_usage))
         .route("/v1/models", get(handle_v1_models))

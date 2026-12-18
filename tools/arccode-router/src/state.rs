@@ -396,6 +396,7 @@ pub struct AppPaths {
     pub router_dir: PathBuf,
     pub packs_dir: PathBuf,
     pub sandboxes_dir: PathBuf,
+    pub memory_dir: PathBuf,
     pub state_file: PathBuf,
     pub runtime_file: PathBuf,
     pub models_dev_cache: PathBuf,
@@ -412,6 +413,7 @@ impl AppPaths {
         let router_dir = arccode_root.join("router");
         let packs_dir = arccode_root.join("packs");
         let sandboxes_dir = arcapp_home.join("sandboxes");
+        let memory_dir = arcapp_home.join("memory");
         let canonical_str = arcapp_home.to_string_lossy().to_ascii_lowercase();
         let scope = fnv1a_hex(canonical_str.as_bytes());
         Self {
@@ -424,6 +426,7 @@ impl AppPaths {
             router_dir,
             packs_dir,
             sandboxes_dir,
+            memory_dir,
             arcapp_home,
             scope,
         }
@@ -464,6 +467,8 @@ impl AppPaths {
             .map_err(|e| format!("No se pudo crear {}: {e}", self.packs_dir.display()))?;
         fs::create_dir_all(&self.sandboxes_dir)
             .map_err(|e| format!("No se pudo crear {}: {e}", self.sandboxes_dir.display()))?;
+        fs::create_dir_all(&self.memory_dir)
+            .map_err(|e| format!("No se pudo crear {}: {e}", self.memory_dir.display()))?;
         Ok(())
     }
 

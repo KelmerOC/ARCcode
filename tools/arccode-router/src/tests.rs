@@ -3165,5 +3165,338 @@ async fn sandbox_exec_and_kill_emergency_stop_terminates_ping_on_windows() {
     env.cleanup();
 }
 
+// =============================================================================================
+// Stage 7A: Persistent Per-Project Memory HTTP Endpoints (/api/v1/memory/*)
+// =============================================================================================
+
+#[tokio::test]
+async fn memory_http_endpoints_enforce_auth_validation_secret_blocking_crud_and_context_packing() {
+    let env = make_env("memory-http-7a", BTreeMap::new()).await;
+
+    // 1. All 6 endpoints must reject unauthenticated requests with 401.
+    let unauth_cases: Vec<(reqwest::Method, &str, Option<Value>)> = vec![
+        (reqwest::Method::GET, "/api/v1/memory/projects", None),
+        (reqwest::Method::GET, "/api/v1/memory?repo_path=D:/Repos/MemDemo", None),
+        (
+            reqwest::Method::POST,
+            "/api/v1/memory",
+            Some(json!({
+                "repo_path": "D:/Repos/MemDemo",
+                "kind": "note",
+                "title": "Sin auth",
+                "content": "Debe fallar con 401"
+            })),
+        ),
+        (
+            reqwest::Method::PATCH,
+            "/api/v1/memory/test-id",
+            Some(json!({ "repo_path": "D:/Repos/MemDemo", "pinned": true })),
+        ),
+        (
+            reqwest::Method::DELETE,
+            "/api/v1/memory/test-id?repo_path=D:/Repos/MemDemo",
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/v1/memory/context",
+            Some(json!({ "repo_path": "D:/Repos/MemDemo" })),
+        ),
+    ];
+    for (method, path, body) in unauth_cases {
+        let mut rb = env.client.request(method.clone(), format!("http://{}{path}", env.addr));
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        let res = rb.send().await.unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 for {method} {path}"
+        );
+    }
+
+    // 2. Omitting both `repo_path` and `project_hash` must return 400 (`missing_project_ref`).
+    let (s_get_missing, _, v_get_missing) =
+        env.req(reqwest::Method::GET, "/api/v1/memory", None, &[]).await;
+    assert_eq!(s_get_missing, 400, "GET missing ref: {v_get_missing}");
+    assert_eq!(v_get_missing["error"]["code"], "missing_project_ref");
+
+    let (s_patch_missing, _, v_patch_missing) = env
+        .req(
+            reqwest::Method::PATCH,
+            "/api/v1/memory/valid-id",
+            Some(json!({ "pinned": true })),
+            &[],
+        )
+        .await;
+    assert_eq!(s_patch_missing, 400, "PATCH missing ref: {v_patch_missing}");
+    assert_eq!(v_patch_missing["error"]["code"], "missing_project_ref");
+
+    let (s_del_missing, _, v_del_missing) = env
+        .req(reqwest::Method::DELETE, "/api/v1/memory/valid-id", None, &[])
+        .await;
+    assert_eq!(s_del_missing, 400, "DELETE missing ref: {v_del_missing}");
+    assert_eq!(v_del_missing["error"]["code"], "missing_project_ref");
+
+    let (s_ctx_missing, v_ctx_missing) = env.post_json("/api/v1/memory/context", json!({})).await;
+    assert_eq!(s_ctx_missing, 400, "context missing ref: {v_ctx_missing}");
+    assert_eq!(v_ctx_missing["error"]["code"], "missing_project_ref");
+
+    // 3. Before any write: empty project list and empty entries array for a new repo.
+    let init_projects = env.get_json("/api/v1/memory/projects").await;
+    assert_eq!(init_projects["ok"], true);
+    assert_eq!(init_projects["projects"], json!([]));
+
+    let (s_empty, _, v_empty) = env
+        .req(
+            reqwest::Method::GET,
+            "/api/v1/memory?repo_path=D%3A%5CRepos%5CMemDemo",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s_empty, 200, "empty repo query: {v_empty}");
+    assert_eq!(v_empty["ok"], true);
+    assert_eq!(v_empty["entries"], json!([]));
+
+    // 4. Secret blocking on POST returns 400 (`secret_detected`), does not echo secret, writes nothing.
+    let leaked_key = "sk-proj-1234567890abcdef123456";
+    let (s_sec, v_sec) = env
+        .post_json(
+            "/api/v1/memory",
+            json!({
+                "repo_path": r"D:\Repos\MemDemo",
+                "kind": "fact",
+                "title": "Clave filtrada",
+                "content": format!("No guardar {leaked_key} en disco")
+            }),
+        )
+        .await;
+    assert_eq!(s_sec, 400, "secret must be blocked: {v_sec}");
+    assert_eq!(v_sec["error"]["code"], "secret_detected");
+    assert!(!v_sec.to_string().contains(leaked_key));
+    assert_eq!(
+        env.get_json("/api/v1/memory/projects").await["projects"],
+        json!([])
+    );
+
+    // 5. Reserved route IDs (`projects`, `context`) are rejected; emoji-only title uses `mem-` fallback.
+    for reserved in ["projects", "context"] {
+        let (s_res, v_res) = env
+            .post_json(
+                "/api/v1/memory",
+                json!({
+                    "id": reserved,
+                    "repo_path": r"D:\Repos\MemDemo",
+                    "kind": "note",
+                    "title": "Reservado",
+                    "content": "No debe aceptarse"
+                }),
+            )
+            .await;
+        assert_eq!(s_res, 400, "reserved id '{reserved}' must 400: {v_res}");
+        assert_eq!(v_res["error"]["code"], "invalid_memory_id");
+    }
+
+    let (s_fb, v_fb) = env
+        .post_json(
+            "/api/v1/memory",
+            json!({
+                "repo_path": r"D:\Repos\MemDemo\",
+                "kind": "note",
+                "title": "🚀✨!!!",
+                "content": "Entrada con titulo solo simbolos para verificar slug de respaldo."
+            }),
+        )
+        .await;
+    assert_eq!(s_fb, 200, "fallback slug create: {v_fb}");
+    let fallback_id = v_fb["entry"]["id"].as_str().unwrap().to_owned();
+    assert!(fallback_id.starts_with("mem-"), "fallback_id={fallback_id}");
+    let project_hash = v_fb["project_hash"].as_str().unwrap().to_owned();
+
+    // 6. Full CRUD lifecycle + Windows path parity + duplicate id 409.
+    let (s_c1, v_c1) = env
+        .post_json(
+            "/api/v1/memory",
+            json!({
+                "id": "arch-isolation",
+                "repo_path": r"D:\Repos\MemDemo\",
+                "kind": "decision",
+                "title": "Aislamiento estricto en Windows",
+                "content": "Usar git worktrees y Job Objects sin AppContainer.",
+                "tags": ["Windows", "Security", "windows"],
+                "pinned": true,
+                "source": "grill_me"
+            }),
+        )
+        .await;
+    assert_eq!(s_c1, 200, "create pinned decision: {v_c1}");
+    assert_eq!(v_c1["ok"], true);
+    assert_eq!(v_c1["project_hash"], project_hash);
+    assert_eq!(v_c1["entry"]["tags"], json!(["windows", "security"]));
+
+    // Duplicate custom ID returns 409 conflict.
+    let (s_dup, v_dup) = env
+        .post_json(
+            "/api/v1/memory",
+            json!({
+                "id": "arch-isolation",
+                "repo_path": "d:/repos/memdemo",
+                "kind": "decision",
+                "title": "Duplicado",
+                "content": "Debe fallar con 409"
+            }),
+        )
+        .await;
+    assert_eq!(s_dup, 409, "duplicate id must 409: {v_dup}");
+    assert_eq!(v_dup["error"]["code"], "memory_id_conflict");
+
+    // Create a large multibyte entry using forward-slash lowercase path variant (same project_hash).
+    let (s_c2, v_c2) = env
+        .post_json(
+            "/api/v1/memory",
+            json!({
+                "id": "utf8-summary",
+                "repo_path": "d:/repos/memdemo",
+                "kind": "session_summary",
+                "title": "Resumen multibyte 🚀",
+                "content": "ñáéíóú🚀".repeat(120),
+                "tags": ["multibyte"],
+                "pinned": false,
+                "source": "arccode"
+            }),
+        )
+        .await;
+    assert_eq!(s_c2, 200, "create multibyte summary: {v_c2}");
+    assert_eq!(v_c2["project_hash"], project_hash);
+
+    // GET /api/v1/memory/projects reports the single project with 3 entries, 1 pinned.
+    let projs = env.get_json("/api/v1/memory/projects").await;
+    assert_eq!(projs["ok"], true);
+    let plist = projs["projects"].as_array().unwrap();
+    assert_eq!(plist.len(), 1);
+    assert_eq!(plist[0]["project_hash"], project_hash);
+    assert_eq!(plist[0]["entry_count"], 3);
+    assert_eq!(plist[0]["pinned_count"], 1);
+
+    // GET /api/v1/memory with filters (`pinned=true`, `tag=windows`).
+    let filtered = env
+        .get_json(&format!(
+            "/api/v1/memory?project_hash={project_hash}&pinned=true&tag=windows"
+        ))
+        .await;
+    assert_eq!(filtered["ok"], true);
+    let f_entries = filtered["entries"].as_array().unwrap();
+    assert_eq!(f_entries.len(), 1);
+    assert_eq!(f_entries[0]["id"], "arch-isolation");
+
+    // PATCH updates fields cleanly, rejects secrets, and returns 404 on unknown ID.
+    let (s_upd, _, v_upd) = env
+        .req(
+            reqwest::Method::PATCH,
+            "/api/v1/memory/arch-isolation",
+            Some(json!({
+                "project_hash": project_hash,
+                "title": "Aislamiento estricto actualizado",
+                "tags": ["Windows", "Job Objects"]
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(s_upd, 200, "patch entry: {v_upd}");
+    assert_eq!(v_upd["ok"], true);
+    assert_eq!(v_upd["entry"]["title"], "Aislamiento estricto actualizado");
+    assert_eq!(v_upd["entry"]["tags"], json!(["windows", "job-objects"]));
+
+    let (s_upd_sec, _, v_upd_sec) = env
+        .req(
+            reqwest::Method::PATCH,
+            "/api/v1/memory/arch-isolation",
+            Some(json!({
+                "project_hash": project_hash,
+                "content": format!("token={leaked_key}")
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(s_upd_sec, 400, "patch secret blocked: {v_upd_sec}");
+    assert_eq!(v_upd_sec["error"]["code"], "secret_detected");
+
+    let (s_upd_404, _, _) = env
+        .req(
+            reqwest::Method::PATCH,
+            "/api/v1/memory/does-not-exist",
+            Some(json!({
+                "project_hash": project_hash,
+                "pinned": false
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(s_upd_404, 404);
+
+    // POST /api/v1/memory/context packs pinned first and respects `max_bytes` strictly on UTF-8 boundary.
+    let (s_ctx, v_ctx) = env
+        .post_json(
+            "/api/v1/memory/context",
+            json!({
+                "project_hash": project_hash,
+                "query": "multibyte",
+                "max_bytes": 512
+            }),
+        )
+        .await;
+    assert_eq!(s_ctx, 200, "context pack: {v_ctx}");
+    assert_eq!(v_ctx["ok"], true);
+    assert_eq!(v_ctx["project_hash"], project_hash);
+    assert_eq!(v_ctx["total_entries"], 3);
+    assert_eq!(v_ctx["truncated"], true);
+    let md = v_ctx["markdown"].as_str().unwrap();
+    let bytes = v_ctx["bytes"].as_u64().unwrap() as usize;
+    assert_eq!(bytes, md.len());
+    assert!(bytes <= 512, "bytes={bytes} must be <= 512");
+    let inc = v_ctx["included_ids"].as_array().unwrap();
+    assert_eq!(inc[0], "arch-isolation");
+
+    // DELETE unknown ID -> 404.
+    let (s_del_404, _, _) = env
+        .req(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/memory/does-not-exist?project_hash={project_hash}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s_del_404, 404);
+
+    // DELETE all 3 entries -> 200 and project is omitted from GET /api/v1/memory/projects!
+    for id in ["arch-isolation", "utf8-summary", fallback_id.as_str()] {
+        let (s_del, _, v_del) = env
+            .req(
+                reqwest::Method::DELETE,
+                &format!("/api/v1/memory/{id}?project_hash={project_hash}"),
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(s_del, 200, "delete {id}: {v_del}");
+        assert_eq!(v_del["ok"], true);
+        assert_eq!(v_del["deleted"], true);
+        assert_eq!(v_del["id"], id);
+    }
+
+    let after_projects = env.get_json("/api/v1/memory/projects").await;
+    assert_eq!(after_projects["ok"], true);
+    assert_eq!(
+        after_projects["projects"],
+        json!([]),
+        "projects with 0 entries must be omitted from /api/v1/memory/projects"
+    );
+
+    env.cleanup();
+}
+
+
 
 

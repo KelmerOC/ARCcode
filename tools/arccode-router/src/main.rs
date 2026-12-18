@@ -1,4 +1,5 @@
 mod catalog;
+mod memory;
 mod orchestration;
 mod packs;
 mod policy;
