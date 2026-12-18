@@ -2520,3 +2520,175 @@ async fn packs_apply_dry_run_and_commit_resolves_multiple_keys_and_reports_missi
     env.cleanup();
 }
 
+#[tokio::test]
+async fn sandboxes_http_endpoints_enforce_auth_and_abort_merge_conflicts() {
+    let env = make_env("sandboxes-http", BTreeMap::new()).await;
+
+    // 1. Unauthenticated request must return HTTP 401.
+    let unauth = env
+        .client
+        .get(format!("http://{}/api/v1/sandboxes", env.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Skip Git-backed portion cleanly if `git` is not installed in PATH.
+    let git_ok = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !git_ok {
+        env.cleanup();
+        return;
+    }
+
+    let repo_dir = std::env::temp_dir().join(format!(
+        "arccode-http-sandbox-repo-{}",
+        Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&repo_dir).unwrap();
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+
+    let run_git_test = |dir: &str, args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(dir).args(args);
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git_test(&repo_str, &["init"]);
+    fs::write(repo_dir.join("app.txt"), "base line\n").unwrap();
+    run_git_test(&repo_str, &["add", "app.txt"]);
+    run_git_test(
+        &repo_str,
+        &[
+            "-c",
+            "user.name=ArcCodeTest",
+            "-c",
+            "user.email=test@arccode.local",
+            "commit",
+            "-m",
+            "init",
+        ],
+    );
+
+    // 2. Create sandbox via HTTP.
+    let (s_create, v_create) = env
+        .post_json(
+            "/api/v1/sandboxes",
+            json!({ "repo_path": repo_str, "name": "Conflict Test" }),
+        )
+        .await;
+    assert_eq!(s_create, 200, "create sandbox: {v_create}");
+    assert_eq!(v_create["ok"], true);
+    assert_eq!(v_create["main_repo_dirty"], false);
+    assert_eq!(v_create["isolation_capabilities"]["path_policy"], true);
+    let sid = v_create["sandbox"]["id"].as_str().unwrap().to_owned();
+    let wt_path = v_create["sandbox"]["worktree_path"].as_str().unwrap().to_owned();
+
+    // 3. List sandboxes via HTTP.
+    let list_val = env.get_json("/api/v1/sandboxes").await;
+    assert_eq!(list_val["sandboxes"].as_array().unwrap().len(), 1);
+    assert_eq!(list_val["sandboxes"][0]["id"], sid);
+    assert_eq!(list_val["sandboxes"][0]["exists_on_disk"], true);
+
+    // 4. Create conflicting commits on sandbox branch and main branch.
+    fs::write(Path::new(&wt_path).join("app.txt"), "sandbox version\n").unwrap();
+    run_git_test(&wt_path, &["add", "app.txt"]);
+    run_git_test(
+        &wt_path,
+        &[
+            "-c",
+            "user.name=ArcCodeTest",
+            "-c",
+            "user.email=test@arccode.local",
+            "commit",
+            "-m",
+            "sandbox edit",
+        ],
+    );
+
+    fs::write(repo_dir.join("app.txt"), "main branch version\n").unwrap();
+    run_git_test(&repo_str, &["add", "app.txt"]);
+    run_git_test(
+        &repo_str,
+        &[
+            "-c",
+            "user.name=ArcCodeTest",
+            "-c",
+            "user.email=test@arccode.local",
+            "commit",
+            "-m",
+            "main edit",
+        ],
+    );
+
+    // 5. Diff endpoint reports ahead commit and diff text.
+    let (s_diff, _, v_diff) = env
+        .req(
+            reqwest::Method::GET,
+            &format!("/api/v1/sandboxes/{sid}/diff"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s_diff, 200, "diff: {v_diff}");
+    assert_eq!(v_diff["ahead_commits"].as_array().unwrap().len(), 1);
+    assert!(v_diff["diff"].as_str().unwrap().contains("sandbox version"));
+    assert_eq!(v_diff["truncated"], false);
+
+    // 6. Promote dry_run (default empty body) detects conflict without touching main repo.
+    let (s_dry, v_dry) = env
+        .post_json(&format!("/api/v1/sandboxes/{sid}/promote"), json!({}))
+        .await;
+    assert_eq!(s_dry, 200, "dry promote: {v_dry}");
+    assert_eq!(v_dry["dry_run"], true);
+    assert_eq!(v_dry["promoted"], false);
+    assert_eq!(v_dry["can_merge_cleanly"], false);
+
+    // 7. Real promote with conflict MUST return HTTP 409, report conflicted file, and abort merge cleanly.
+    let (s_conf, v_conf) = env
+        .post_json(
+            &format!("/api/v1/sandboxes/{sid}/promote"),
+            json!({ "dry_run": false, "confirm": true }),
+        )
+        .await;
+    assert_eq!(s_conf, 409, "conflict promote must return 409: {v_conf}");
+    assert_eq!(v_conf["error"]["code"], "merge_conflict");
+    assert!(
+        v_conf["error"]["conflicts"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|c| c == "app.txt")),
+        "expected app.txt in conflicts: {v_conf}"
+    );
+    // Verify main repo was NOT left half-merged (MERGE_HEAD does not exist and app.txt intact).
+    assert!(!repo_dir.join(".git").join("MERGE_HEAD").exists());
+    assert_eq!((fs::read_to_string(repo_dir.join("app.txt")).unwrap()).replace("\r\n", "\n"), "main branch version\n"
+    );
+
+    // 8. Discard sandbox via HTTP with force=true&delete_branch=true.
+    let (s_del, _, v_del) = env
+        .req(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/sandboxes/{sid}?force=true&delete_branch=true"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s_del, 200, "discard: {v_del}");
+    assert_eq!(v_del["removed"], true);
+    assert_eq!(v_del["branch_deleted"], true);
+    assert!(!Path::new(&wt_path).exists());
+
+    let _ = fs::remove_dir_all(&repo_dir);
+    env.cleanup();
+}
+
+

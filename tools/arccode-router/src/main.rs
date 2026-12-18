@@ -6,6 +6,7 @@ mod prober;
 mod providers;
 mod redact;
 mod revolver;
+mod sandbox;
 mod server;
 mod state;
 mod vault;

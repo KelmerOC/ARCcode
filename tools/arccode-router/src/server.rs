@@ -14,6 +14,10 @@ use crate::prober::{
 use crate::providers::{PROVIDERS, find_provider, validate_key_prefix};
 use crate::redact::{SecretRedactor, mask_key};
 use crate::revolver::{DEFAULT_KEEPALIVE_INTERVAL, execute_chat_completion};
+use crate::sandbox::{
+    CreateSandboxRequest, PromoteSandboxRequest, SandboxError, create_sandbox, diff_sandbox,
+    discard_sandbox, list_sandboxes, promote_sandbox,
+};
 use crate::state::{
     AppPaths, ComboConfig, ComboRole, KeyRecord, KeyStatus, LOCAL_OLLAMA_KEY_ID, ModelProbeStatus,
     ModelTarget, OrchestratorConfig, ProviderState, RouterState, RuntimeInfo, ThinkingLevel,
@@ -1157,6 +1161,167 @@ async fn handle_apply_pack(
     Json(res).into_response()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sandboxes (Phase 6C)
+// ---------------------------------------------------------------------------------------------
+
+fn sandbox_error_response(app: &AppServerState, err: SandboxError) -> Response {
+    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut err_obj = json!({
+        "message": app.redactor.redact(&err.message),
+        "code": err.code,
+        "status": status.as_u16(),
+    });
+    if !err.conflicts.is_empty() {
+        if let Some(map) = err_obj.as_object_mut() {
+            map.insert("conflicts".into(), json!(err.conflicts));
+        }
+    }
+    (status, Json(json!({ "error": err_obj }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct ListSandboxesQuery {
+    repo_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DiscardSandboxQuery {
+    force: Option<String>,
+    delete_branch: Option<String>,
+}
+
+async fn handle_create_sandbox(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: CreateSandboxRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || create_sandbox(&paths, req)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => sandbox_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error ejecutando tarea de sandbox: {e}"),
+        ),
+    }
+}
+
+async fn handle_list_sandboxes(
+    State(app): State<Arc<AppServerState>>,
+    axum::extract::Query(query): axum::extract::Query<ListSandboxesQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let paths = app.paths.clone();
+    let repo_filter = query.repo_path;
+    match tokio::task::spawn_blocking(move || list_sandboxes(&paths, repo_filter.as_deref())).await {
+        Ok(Ok(sandboxes)) => Json(json!({ "sandboxes": sandboxes })).into_response(),
+        Ok(Err(err)) => sandbox_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error ejecutando tarea de sandbox: {e}"),
+        ),
+    }
+}
+
+async fn handle_diff_sandbox(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || diff_sandbox(&paths, &id)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => sandbox_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error ejecutando tarea de sandbox: {e}"),
+        ),
+    }
+}
+
+async fn handle_promote_sandbox(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: PromoteSandboxRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        PromoteSandboxRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return api_error(
+                    &app,
+                    StatusCode::BAD_REQUEST,
+                    &format!("[invalid_request] {e}"),
+                );
+            }
+        }
+    };
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || promote_sandbox(&paths, &id, req)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => sandbox_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error ejecutando tarea de sandbox: {e}"),
+        ),
+    }
+}
+
+async fn handle_discard_sandbox(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<DiscardSandboxQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let force = is_truthy(&query.force);
+    let delete_branch = is_truthy(&query.delete_branch);
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || discard_sandbox(&paths, &id, force, delete_branch))
+        .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => sandbox_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error ejecutando tarea de sandbox: {e}"),
+        ),
+    }
+}
+
 pub fn build_router(app: Arc<AppServerState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(handle_health))
@@ -1197,6 +1362,13 @@ pub fn build_router(app: Arc<AppServerState>) -> Router {
         )
         .route("/api/v1/packs/{id}/export", get(handle_export_pack))
         .route("/api/v1/packs/{id}/apply", post(handle_apply_pack))
+        .route(
+            "/api/v1/sandboxes",
+            get(handle_list_sandboxes).post(handle_create_sandbox),
+        )
+        .route("/api/v1/sandboxes/{id}", delete(handle_discard_sandbox))
+        .route("/api/v1/sandboxes/{id}/diff", get(handle_diff_sandbox))
+        .route("/api/v1/sandboxes/{id}/promote", post(handle_promote_sandbox))
         .route("/api/v1/audit", get(handle_audit))
         .route("/api/v1/usage", get(handle_usage))
         .route("/v1/models", get(handle_v1_models))
