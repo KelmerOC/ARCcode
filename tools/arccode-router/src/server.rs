@@ -15,8 +15,9 @@ use crate::providers::{PROVIDERS, find_provider, validate_key_prefix};
 use crate::redact::{SecretRedactor, mask_key};
 use crate::revolver::{DEFAULT_KEEPALIVE_INTERVAL, execute_chat_completion};
 use crate::sandbox::{
-    CreateSandboxRequest, PromoteSandboxRequest, SandboxError, create_sandbox, diff_sandbox,
-    discard_sandbox, list_sandboxes, promote_sandbox,
+    CreateSandboxRequest, ExecSandboxRequest, KillSandboxRequest, PolicyCheckRequest,
+    PromoteSandboxRequest, SandboxError, check_policy, create_sandbox, diff_sandbox,
+    discard_sandbox, exec_sandbox, kill_sandbox_execs, list_sandboxes, promote_sandbox,
 };
 use crate::state::{
     AppPaths, ComboConfig, ComboRole, KeyRecord, KeyStatus, LOCAL_OLLAMA_KEY_ID, ModelProbeStatus,
@@ -1322,6 +1323,103 @@ async fn handle_discard_sandbox(
     }
 }
 
+async fn handle_policy_check(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: PolicyCheckRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || check_policy(&paths, req)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => sandbox_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error evaluando politica: {e}"),
+        ),
+    }
+}
+
+async fn handle_exec_sandbox(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: ExecSandboxRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    let redactor = app.redactor.clone();
+    match tokio::task::spawn_blocking(move || exec_sandbox(&paths, &id, req, &redactor)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => sandbox_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error ejecutando comando en sandbox: {e}"),
+        ),
+    }
+}
+
+async fn handle_kill_sandbox(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: KillSandboxRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        KillSandboxRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return api_error(
+                    &app,
+                    StatusCode::BAD_REQUEST,
+                    &format!("[invalid_request] {e}"),
+                );
+            }
+        }
+    };
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || kill_sandbox_execs(&paths, &id, req)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => sandbox_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error enviando senal de parada al sandbox: {e}"),
+        ),
+    }
+}
+
 pub fn build_router(app: Arc<AppServerState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(handle_health))
@@ -1362,6 +1460,7 @@ pub fn build_router(app: Arc<AppServerState>) -> Router {
         )
         .route("/api/v1/packs/{id}/export", get(handle_export_pack))
         .route("/api/v1/packs/{id}/apply", post(handle_apply_pack))
+        .route("/api/v1/policy/check", post(handle_policy_check))
         .route(
             "/api/v1/sandboxes",
             get(handle_list_sandboxes).post(handle_create_sandbox),
@@ -1369,6 +1468,8 @@ pub fn build_router(app: Arc<AppServerState>) -> Router {
         .route("/api/v1/sandboxes/{id}", delete(handle_discard_sandbox))
         .route("/api/v1/sandboxes/{id}/diff", get(handle_diff_sandbox))
         .route("/api/v1/sandboxes/{id}/promote", post(handle_promote_sandbox))
+        .route("/api/v1/sandboxes/{id}/exec", post(handle_exec_sandbox))
+        .route("/api/v1/sandboxes/{id}/kill", post(handle_kill_sandbox))
         .route("/api/v1/audit", get(handle_audit))
         .route("/api/v1/usage", get(handle_usage))
         .route("/v1/models", get(handle_v1_models))

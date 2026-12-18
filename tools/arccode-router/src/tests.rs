@@ -2695,4 +2695,475 @@ async fn sandboxes_http_endpoints_enforce_auth_and_abort_merge_conflicts() {
     env.cleanup();
 }
 
+// =============================================================================================
+// Phase 6D.2: HTTP Policy Check, Isolated Sandbox Exec, and Emergency Stop (/kill)
+// =============================================================================================
+
+fn git_cli_available() -> bool {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output().is_ok_and(|o| o.status.success())
+}
+
+fn run_git_in(dir: &str, args: &[&str]) {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_temp_git_repo(tag: &str) -> std::path::PathBuf {
+    let repo_dir = std::env::temp_dir().join(format!(
+        "arccode-http-6d2-{tag}-{}",
+        Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&repo_dir).unwrap();
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+    run_git_in(&repo_str, &["init"]);
+    fs::write(repo_dir.join("app.txt"), "initial line\n").unwrap();
+    run_git_in(&repo_str, &["add", "app.txt"]);
+    run_git_in(
+        &repo_str,
+        &[
+            "-c",
+            "user.name=ArcCodeTest",
+            "-c",
+            "user.email=test@arccode.local",
+            "commit",
+            "-m",
+            "init",
+        ],
+    );
+    repo_dir
+}
+
+#[tokio::test]
+async fn policy_check_http_enforces_auth_traversal_env_and_command_only_checks() {
+    let env = make_env("policy-check-http", BTreeMap::new()).await;
+
+    // 1. Unauthenticated call must return 401.
+    let unauth = env
+        .client
+        .post(format!("http://{}/api/v1/policy/check", env.addr))
+        .json(&json!({ "program": "git", "args": ["status"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Command-only check without sandbox_id/allowed_root succeeds (confirmed design).
+    let (s_cmd, v_cmd) = env
+        .post_json(
+            "/api/v1/policy/check",
+            json!({
+                "program": "git",
+                "args": ["status"],
+                "permission_mode": "review"
+            }),
+        )
+        .await;
+    assert_eq!(s_cmd, 200, "command-only check: {v_cmd}");
+    assert_eq!(v_cmd["ok"], true);
+    assert!(v_cmd.get("path_decision").is_none());
+    assert!(v_cmd["command_decision"].get("allow").is_some());
+    assert_eq!(v_cmd["isolation_capabilities"]["command_policy"], true);
+
+    // 3. Path-only check without root must return 400.
+    let (s_noroot, v_noroot) = env
+        .post_json("/api/v1/policy/check", json!({ "path": "app.txt" }))
+        .await;
+    assert_eq!(s_noroot, 400, "path without root must fail: {v_noroot}");
+    assert_eq!(v_noroot["error"]["code"], "missing_allowed_root");
+
+    // 4. Unknown sandbox_id must return 404.
+    let (s_missing, v_missing) = env
+        .post_json(
+            "/api/v1/policy/check",
+            json!({ "sandbox_id": "nonexistent-sb", "path": "app.txt" }),
+        )
+        .await;
+    assert_eq!(s_missing, 404, "unknown sandbox_id must 404: {v_missing}");
+
+    if !git_cli_available() {
+        env.cleanup();
+        return;
+    }
+
+    let repo_dir = init_temp_git_repo("policy");
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+    let (s_create, v_create) = env
+        .post_json(
+            "/api/v1/sandboxes",
+            json!({ "repo_path": repo_str, "name": "Policy Check SB" }),
+        )
+        .await;
+    assert_eq!(s_create, 200, "create sandbox: {v_create}");
+    let sid = v_create["sandbox"]["id"].as_str().unwrap().to_owned();
+
+    // 5. Traversal `..` outside sandbox is denied.
+    let (s_trav, v_trav) = env
+        .post_json(
+            "/api/v1/policy/check",
+            json!({ "sandbox_id": sid, "path": "../outside.txt" }),
+        )
+        .await;
+    assert_eq!(s_trav, 200, "traversal check: {v_trav}");
+    assert!(
+        v_trav["path_decision"].get("deny").is_some(),
+        "traversal must be denied: {v_trav}"
+    );
+
+    // 6. `.env` inside sandbox is denied by hard denylist.
+    let (s_env, v_env) = env
+        .post_json(
+            "/api/v1/policy/check",
+            json!({ "sandbox_id": sid, "path": ".env.local" }),
+        )
+        .await;
+    assert_eq!(s_env, 200, ".env check: {v_env}");
+    assert_eq!(v_env["path_decision"]["deny"]["rule"], "denied_env_file");
+
+    // 7. Valid existing file inside sandbox is approved + command in review mode evaluated.
+    let (s_ok, v_ok) = env
+        .post_json(
+            "/api/v1/policy/check",
+            json!({
+                "sandbox_id": sid,
+                "path": "app.txt",
+                "program": "git",
+                "args": ["commit", "-m", "demo"],
+                "permission_mode": "review"
+            }),
+        )
+        .await;
+    assert_eq!(s_ok, 200, "valid path + cmd check: {v_ok}");
+    assert!(
+        v_ok["path_decision"]["allow"]["normalized_path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("/app.txt")),
+        "expected allowed normalized_path ending in /app.txt: {v_ok}"
+    );
+    assert!(
+        v_ok["command_decision"].get("require_approval").is_some(),
+        "git commit in review mode must require approval: {v_ok}"
+    );
+
+    let (s_del, _, _) = env
+        .req(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/sandboxes/{sid}?force=true&delete_branch=true"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s_del, 200);
+    let _ = fs::remove_dir_all(&repo_dir);
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn sandbox_exec_http_enforces_auth_policy_redaction_and_64kib_truncation() {
+    let env = make_env("sandbox-exec-http", BTreeMap::new()).await;
+
+    // 1. Unauthenticated /exec and /kill must return 401.
+    let unauth_exec = env
+        .client
+        .post(format!("http://{}/api/v1/sandboxes/sb-none/exec", env.addr))
+        .json(&json!({ "program": "git", "args": ["status"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_exec.status(), StatusCode::UNAUTHORIZED);
+
+    let unauth_kill = env
+        .client
+        .post(format!("http://{}/api/v1/sandboxes/sb-none/kill", env.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_kill.status(), StatusCode::UNAUTHORIZED);
+
+    if !git_cli_available() {
+        env.cleanup();
+        return;
+    }
+
+    let repo_dir = init_temp_git_repo("exec");
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+    let (s_create, v_create) = env
+        .post_json(
+            "/api/v1/sandboxes",
+            json!({ "repo_path": repo_str, "name": "Exec Test SB" }),
+        )
+        .await;
+    assert_eq!(s_create, 200, "create sandbox: {v_create}");
+    let sid = v_create["sandbox"]["id"].as_str().unwrap().to_owned();
+    let wt_path = v_create["sandbox"]["worktree_path"].as_str().unwrap().to_owned();
+
+    // Register a custom secret to verify redaction of captured stdout.
+    let synthetic_secret = "csk-http-exec-secret-99887766";
+    env.app.redactor.register(synthetic_secret);
+
+    // 2. Denied command -> HTTP 403 (`command_denied`).
+    let (s_deny, v_deny) = env
+        .post_json(
+            &format!("/api/v1/sandboxes/{sid}/exec"),
+            json!({
+                "program": "powershell",
+                "args": ["-EncodedCommand", "QQ=="],
+                "permission_mode": "turbo"
+            }),
+        )
+        .await;
+    assert_eq!(s_deny, 403, "denied command must return 403: {v_deny}");
+    assert_eq!(v_deny["error"]["code"], "command_denied");
+
+    // 3. Mutating command in review mode without `confirmed_approval: true` -> HTTP 409 (`approval_required`).
+    let (s_appr, v_appr) = env
+        .post_json(
+            &format!("/api/v1/sandboxes/{sid}/exec"),
+            json!({
+                "program": "git",
+                "args": ["commit", "-m", "should-require-approval"],
+                "permission_mode": "review"
+            }),
+        )
+        .await;
+    assert_eq!(s_appr, 409, "unconfirmed approval must return 409: {v_appr}");
+    assert_eq!(v_appr["error"]["code"], "approval_required");
+
+    // 4. Commit a file with secrets and a >64 KiB file inside the sandbox worktree, then read via `git show`.
+    fs::write(
+        Path::new(&wt_path).join("secret-note.txt"),
+        format!("vault={synthetic_secret} google=AIzaSyExecSecretLeak1234567890\n"),
+    )
+    .unwrap();
+    let mut big_content = "A".repeat(65_534);
+    big_content.push('🚀');
+    big_content.push_str(&"B".repeat(5_000));
+    fs::write(Path::new(&wt_path).join("big-output.txt"), &big_content).unwrap();
+    run_git_in(&wt_path, &["add", "secret-note.txt", "big-output.txt"]);
+    run_git_in(
+        &wt_path,
+        &[
+            "-c",
+            "user.name=ArcCodeTest",
+            "-c",
+            "user.email=test@arccode.local",
+            "commit",
+            "-m",
+            "add test fixtures",
+        ],
+    );
+
+    // Innocuous read-only command redacts secrets cleanly.
+    let (s_exec, v_exec) = env
+        .post_json(
+            &format!("/api/v1/sandboxes/{sid}/exec"),
+            json!({
+                "program": "git",
+                "args": ["show", "HEAD:secret-note.txt"],
+                "permission_mode": "review",
+                "timeout_secs": 15
+            }),
+        )
+        .await;
+    assert_eq!(s_exec, 200, "exec secret-note: {v_exec}");
+    assert_eq!(v_exec["ok"], true);
+    assert_eq!(v_exec["exit_code"], 0);
+    assert_eq!(v_exec["timed_out"], false);
+    assert_eq!(v_exec["killed"], false);
+    assert_eq!(v_exec["stdout_truncated"], false);
+    let out_text = v_exec["stdout"].as_str().unwrap();
+    assert!(out_text.contains("[REDACTED]"), "expected redaction: {out_text}");
+    assert!(!out_text.contains(synthetic_secret), "secret leaked: {out_text}");
+    assert!(
+        !out_text.contains("AIzaSyExecSecretLeak1234567890"),
+        "pattern secret leaked: {out_text}"
+    );
+
+    // Output exceeding 64 KiB is truncated safely on a UTF-8 boundary.
+    let (s_big, v_big) = env
+        .post_json(
+            &format!("/api/v1/sandboxes/{sid}/exec"),
+            json!({
+                "program": "git",
+                "args": ["show", "HEAD:big-output.txt"],
+                "permission_mode": "review"
+            }),
+        )
+        .await;
+    assert_eq!(s_big, 200, "exec big-output: {v_big}");
+    assert_eq!(v_big["ok"], true);
+    assert_eq!(v_big["exit_code"], 0);
+    assert_eq!(v_big["stdout_truncated"], true);
+    let big_stdout = v_big["stdout"].as_str().unwrap();
+    assert!(big_stdout.len() <= 65_536);
+
+    // 5. POST /kill with empty body and NO Content-Type header succeeds with signaled=0.
+    let (s_kill, _, v_kill) = env
+        .req(
+            reqwest::Method::POST,
+            &format!("/api/v1/sandboxes/{sid}/kill"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s_kill, 200, "empty-body kill without Content-Type: {v_kill}");
+    assert_eq!(v_kill["ok"], true);
+    assert_eq!(v_kill["sandbox_id"], sid);
+    assert_eq!(v_kill["signaled"], 0);
+
+    // 6. GET /api/v1/sandboxes includes `active_exec_ids` (empty after completion).
+    let list_val = env.get_json("/api/v1/sandboxes").await;
+    let item = list_val["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("sandbox in list");
+    assert_eq!(item["active_exec_ids"], json!([]));
+
+    let (s_del, _, _) = env
+        .req(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/sandboxes/{sid}?force=true&delete_branch=true"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s_del, 200);
+    let _ = fs::remove_dir_all(&repo_dir);
+    env.cleanup();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sandbox_exec_and_kill_emergency_stop_terminates_ping_on_windows() {
+    if !git_cli_available() {
+        return;
+    }
+
+    let env = Arc::new(make_env("sandbox-kill-win", BTreeMap::new()).await);
+    let repo_dir = init_temp_git_repo("kill-win");
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+
+    let (s_create, v_create) = env
+        .post_json(
+            "/api/v1/sandboxes",
+            json!({ "repo_path": repo_str, "name": "Emergency Stop Win" }),
+        )
+        .await;
+    assert_eq!(s_create, 200, "create sandbox: {v_create}");
+    let sid = v_create["sandbox"]["id"].as_str().unwrap().to_owned();
+
+    let started = std::time::Instant::now();
+    let exec_env = env.clone();
+    let exec_sid = sid.clone();
+    let exec_task = tokio::spawn(async move {
+        exec_env
+            .post_json(
+                &format!("/api/v1/sandboxes/{exec_sid}/exec"),
+                json!({
+                    "program": "ping.exe",
+                    "args": ["-n", "15", "127.0.0.1"],
+                    "permission_mode": "review",
+                    "timeout_secs": 30,
+                    "confirmed_approval": true
+                }),
+            )
+            .await
+    });
+
+    // Poll GET /api/v1/sandboxes until an active exec_id is registered (no timing race).
+    let mut observed_exec_id: Option<String> = None;
+    for _ in 0..100 {
+        let list_val = env.get_json("/api/v1/sandboxes").await;
+        if let Some(arr) = list_val["sandboxes"].as_array() {
+            if let Some(item) = arr.iter().find(|s| s["id"] == sid) {
+                if let Some(first) = item["active_exec_ids"]
+                    .as_array()
+                    .and_then(|ids| ids.first())
+                    .and_then(Value::as_str)
+                {
+                    observed_exec_id = Some(first.to_owned());
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let active_exec_id = observed_exec_id
+        .expect("expected active_exec_ids to expose running ping.exe before /kill");
+
+    // Trigger Emergency Stop with empty body and NO Content-Type header.
+    let (s_kill, _, v_kill) = env
+        .req(
+            reqwest::Method::POST,
+            &format!("/api/v1/sandboxes/{sid}/kill"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s_kill, 200, "kill endpoint: {v_kill}");
+    assert_eq!(v_kill["ok"], true);
+    assert_eq!(v_kill["sandbox_id"], sid);
+    assert!(
+        v_kill["signaled"].as_u64().unwrap_or(0) >= 1,
+        "expected at least 1 signaled execution: {v_kill}"
+    );
+
+    let (s_exec, v_exec) = exec_task.await.expect("exec task joined");
+    assert_eq!(s_exec, 200, "exec response after kill: {v_exec}");
+    assert_eq!(v_exec["ok"], true);
+    assert_eq!(v_exec["exec_id"], active_exec_id);
+    assert_eq!(v_exec["killed"], true);
+    assert_eq!(v_exec["timed_out"], false);
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "Emergency Stop must terminate ping.exe immediately instead of waiting 15 pings"
+    );
+
+    // Active execution list must be empty again once RAII cleanup runs.
+    let after_list = env.get_json("/api/v1/sandboxes").await;
+    let item = after_list["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("sandbox still listed");
+    assert_eq!(item["active_exec_ids"], json!([]));
+
+    let (s_del, _, _) = env
+        .req(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/sandboxes/{sid}?force=true&delete_branch=true"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s_del, 200);
+
+    let _ = fs::remove_dir_all(&repo_dir);
+    let env = Arc::try_unwrap(env).ok().expect("single env owner");
+    env.cleanup();
+}
+
+
 

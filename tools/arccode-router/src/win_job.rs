@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr;
 
 /// Win32 `JobObjectExtendedLimitInformation` class ID (`JOBOBJECTINFOCLASS = 9`).
@@ -86,15 +86,14 @@ unsafe extern "system" {
 ///
 /// Dropping `WinJobHandle` closes the handle via `CloseHandle`, which automatically terminates
 /// every process assigned to the job because `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is always set.
+///
+/// Intentionally `!Send` and `!Sync` (contains a raw Win32 `HANDLE`): `IsolatedChild` stays owned
+/// exclusively inside its dedicated blocking thread, while Emergency Stop cancellation is signaled
+/// from other threads via a thread-safe `Arc<AtomicBool>`.
 #[derive(Debug)]
 pub struct WinJobHandle {
     raw: *mut c_void,
 }
-
-// SAFETY: Win32 kernel Job Object handles are thread-safe OS objects and may be assigned,
-// terminated, or closed from any thread.
-unsafe impl Send for WinJobHandle {}
-unsafe impl Sync for WinJobHandle {}
 
 impl WinJobHandle {
     /// Creates an anonymous Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
@@ -253,8 +252,30 @@ impl WindowsJobObjectIsolator {
         prepared: &PreparedCommand,
         memory_limit_bytes: Option<usize>,
     ) -> Result<IsolatedChild, String> {
+        self.spawn_isolated_with_stdio(prepared, memory_limit_bytes, false)
+    }
+
+    /// Spawns a previously prepared command inside a fresh Win32 Job Object with `Stdio::null()`
+    /// for stdin and `Stdio::piped()` for stdout and stderr (preserving `CREATE_NO_WINDOW`), so
+    /// callers can stream bounded, redacted output while polling for timeout or Emergency Stop.
+    pub fn spawn_isolated_piped(
+        &self,
+        prepared: &PreparedCommand,
+        memory_limit_bytes: Option<usize>,
+    ) -> Result<IsolatedChild, String> {
+        self.spawn_isolated_with_stdio(prepared, memory_limit_bytes, true)
+    }
+
+    fn spawn_isolated_with_stdio(
+        &self,
+        prepared: &PreparedCommand,
+        memory_limit_bytes: Option<usize>,
+        piped_stdio: bool,
+    ) -> Result<IsolatedChild, String> {
         if prepared.decision.is_denied() {
-            return Err("[command_denied] No se puede lanzar un comando denegado por politica.".to_owned());
+            return Err(
+                "[command_denied] No se puede lanzar un comando denegado por politica.".to_owned(),
+            );
         }
         let dir_raw = prepared.current_dir.to_string_lossy();
         let norm_dir = normalize_path(&dir_raw)?;
@@ -273,6 +294,11 @@ impl WindowsJobObjectIsolator {
         cmd.current_dir(&prepared.current_dir);
         for (k, v) in &prepared.env_overrides {
             cmd.env(k, v);
+        }
+        if piped_stdio {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
         }
         cmd.creation_flags(CREATE_NO_WINDOW);
 

@@ -7,21 +7,37 @@
 
 use crate::packs::PermissionMode;
 use crate::policy::{
-    IsolationCapabilities, LogicalPolicyIsolator, OsIsolator, PolicyGuard, default_os_isolator,
-    is_within, normalize_path, project_hash,
+    CommandDecision, IsolationCapabilities, LogicalPolicyIsolator, OsIsolator, PolicyDecision,
+    PolicyGuard, default_os_isolator, is_within, normalize_path, project_hash, validate_command,
+    validate_existing_path_access,
 };
+use crate::redact::SecretRedactor;
 use crate::state::{AppPaths, write_atomic};
+#[cfg(windows)]
+use crate::win_job::WindowsJobObjectIsolator;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+#[cfg(not(windows))]
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const SANDBOX_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SANDBOX_ID_LEN: usize = 64;
 pub const MAX_DIFF_BYTES: usize = 65_536;
+pub const MAX_EXEC_OUTPUT_BYTES: usize = 65_536;
+pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 30;
+pub const MIN_EXEC_TIMEOUT_SECS: u64 = 1;
+pub const MAX_EXEC_TIMEOUT_SECS: u64 = 120;
+const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const EXEC_READ_EXTRA_BYTES: usize = 4_096;
 pub const SANDBOX_BRANCH_PREFIX: &str = "arccode/sandbox-";
 
 const RESERVED_SANDBOX_SLUGS: &[&str] = &[
@@ -56,6 +72,15 @@ impl SandboxError {
     pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: 400,
+            code,
+            message: message.into(),
+            conflicts: Vec::new(),
+        }
+    }
+
+    pub fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: 403,
             code,
             message: message.into(),
             conflicts: Vec::new(),
@@ -157,6 +182,8 @@ pub struct SandboxListItem {
     pub entry: SandboxEntry,
     pub exists_on_disk: bool,
     pub dirty: bool,
+    #[serde(default)]
+    pub active_exec_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +256,186 @@ pub struct DiscardSandboxResponse {
     pub removed: bool,
     pub branch_deleted: bool,
     pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PolicyCheckRequest {
+    #[serde(default)]
+    pub sandbox_id: Option<String>,
+    #[serde(default)]
+    pub allowed_root: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PolicyCheckResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_decision: Option<PolicyDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_decision: Option<CommandDecision>,
+    pub isolation_capabilities: IsolationCapabilities,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ExecSandboxRequest {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub memory_limit_mb: Option<u64>,
+    #[serde(default)]
+    pub confirmed_approval: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecSandboxResponse {
+    pub ok: bool,
+    pub exec_id: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub killed: bool,
+    pub stdout: String,
+    pub stdout_truncated: bool,
+    pub stderr: String,
+    pub stderr_truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct KillSandboxRequest {
+    #[serde(default)]
+    pub exec_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KillSandboxResponse {
+    pub ok: bool,
+    pub sandbox_id: String,
+    pub signaled: usize,
+}
+
+/// Thread-safe registry tracking active sandbox command executions (`sandbox_id -> exec_id -> stop_flag`).
+///
+/// Enables concurrent `/exec` calls per sandbox and cross-thread Emergency Stop signaling without
+/// sharing raw OS handles across threads.
+pub struct ExecRegistry {
+    active: Mutex<BTreeMap<String, BTreeMap<String, Arc<AtomicBool>>>>,
+}
+
+impl ExecRegistry {
+    pub fn new() -> Self {
+        Self {
+            active: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn register(&self, sandbox_id: &str, exec_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut map = self.active.lock().expect("exec registry lock");
+        map.entry(sandbox_id.to_owned())
+            .or_default()
+            .insert(exec_id.to_owned(), flag.clone());
+        flag
+    }
+
+    pub fn unregister(&self, sandbox_id: &str, exec_id: &str) {
+        let mut map = self.active.lock().expect("exec registry lock");
+        if let Some(inner) = map.get_mut(sandbox_id) {
+            inner.remove(exec_id);
+            if inner.is_empty() {
+                map.remove(sandbox_id);
+            }
+        }
+    }
+
+    pub fn active_exec_ids(&self, sandbox_id: &str) -> Vec<String> {
+        let map = self.active.lock().expect("exec registry lock");
+        map.get(sandbox_id)
+            .map(|inner| inner.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn signal(&self, sandbox_id: &str, exec_id: Option<&str>) -> usize {
+        let map = self.active.lock().expect("exec registry lock");
+        let Some(inner) = map.get(sandbox_id) else {
+            return 0;
+        };
+        if let Some(target_id) = exec_id {
+            if let Some(flag) = inner.get(target_id) {
+                flag.store(true, Ordering::Release);
+                return 1;
+            }
+            return 0;
+        }
+        let mut count = 0usize;
+        for flag in inner.values() {
+            flag.store(true, Ordering::Release);
+            count += 1;
+        }
+        count
+    }
+}
+
+struct ExecRegistrationGuard<'a> {
+    registry: &'a ExecRegistry,
+    sandbox_id: String,
+    exec_id: String,
+}
+
+impl<'a> ExecRegistrationGuard<'a> {
+    fn register(
+        registry: &'a ExecRegistry,
+        sandbox_id: &str,
+        exec_id: &str,
+    ) -> (Self, Arc<AtomicBool>) {
+        let stop_flag = registry.register(sandbox_id, exec_id);
+        let guard = Self {
+            registry,
+            sandbox_id: sandbox_id.to_owned(),
+            exec_id: exec_id.to_owned(),
+        };
+        (guard, stop_flag)
+    }
+}
+
+impl Drop for ExecRegistrationGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.unregister(&self.sandbox_id, &self.exec_id);
+    }
+}
+
+fn global_exec_registry() -> &'static ExecRegistry {
+    static REGISTRY: OnceLock<ExecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(ExecRegistry::new)
+}
+
+pub fn platform_isolation_capabilities() -> IsolationCapabilities {
+    #[cfg(windows)]
+    {
+        IsolationCapabilities {
+            path_policy: true,
+            command_policy: true,
+            process_tree_kill: true,
+            memory_limit: true,
+            cpu_limit: false,
+            network_isolation: false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        LogicalPolicyIsolator::default().check_capabilities()
+    }
 }
 
 // =============================================================================================
@@ -833,10 +1040,12 @@ pub fn list_sandboxes(
         } else {
             false
         };
+        let active_exec_ids = global_exec_registry().active_exec_ids(&entry.id);
         items.push(SandboxListItem {
             entry,
             exists_on_disk,
             dirty,
+            active_exec_ids,
         });
     }
     Ok(items)
@@ -1269,6 +1478,398 @@ pub fn discard_sandbox(
     })
 }
 
+// =============================================================================================
+// Phase 6D.2: Policy Check, Isolated Execution, Bounded/Redacted Capture, and Emergency Stop
+// =============================================================================================
+
+fn find_sandbox_entry(paths: &AppPaths, id: &str) -> Result<SandboxEntry, SandboxError> {
+    validate_sandbox_id(id)?;
+    let _guard = index_lock().lock().expect("sandbox index lock");
+    load_index(paths)?
+        .sandboxes
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| {
+            SandboxError::not_found("not_found", format!("Sandbox '{id}' no encontrado."))
+        })
+}
+
+fn read_pipe_bounded<R: Read>(mut reader: R, max_capture: usize) -> (Vec<u8>, bool) {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut exceeded = false;
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_capture {
+                    let remaining = max_capture - captured.len();
+                    let take = n.min(remaining);
+                    captured.extend_from_slice(&chunk[..take]);
+                    if n > take {
+                        exceeded = true;
+                    }
+                } else {
+                    exceeded = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (captured, exceeded)
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || match pipe {
+        Some(reader) => {
+            read_pipe_bounded(reader, MAX_EXEC_OUTPUT_BYTES + EXEC_READ_EXTRA_BYTES)
+        }
+        None => (Vec::new(), false),
+    })
+}
+
+fn finalize_captured_output(
+    raw: Vec<u8>,
+    raw_exceeded: bool,
+    redactor: &SecretRedactor,
+) -> (String, bool) {
+    let lossy = String::from_utf8_lossy(&raw);
+    let redacted = redactor.redact(&lossy);
+    let (clipped, clipped_trunc) = truncate_utf8_bytes(&redacted, MAX_EXEC_OUTPUT_BYTES);
+    (clipped, raw_exceeded || clipped_trunc)
+}
+
+pub fn check_policy(
+    paths: &AppPaths,
+    req: PolicyCheckRequest,
+) -> Result<PolicyCheckResponse, SandboxError> {
+    if req.path.is_none() && req.program.is_none() {
+        return Err(SandboxError::bad_request(
+            "invalid_request",
+            "Debes especificar al menos 'path' o 'program' para consultar la politica.",
+        ));
+    }
+
+    let resolved_root: Option<PathBuf> = if let Some(raw_sid) = req
+        .sandbox_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let entry = find_sandbox_entry(paths, raw_sid)?;
+        let norm_wt = ensure_within_sandboxes_dir(&entry.worktree_path, &paths.sandboxes_dir)?;
+        Some(PathBuf::from(norm_wt))
+    } else if let Some(raw_root) = req
+        .allowed_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm_root = normalize_path(raw_root).map_err(|e| {
+            SandboxError::bad_request("invalid_allowed_root", format!("allowed_root invalido: {e}"))
+        })?;
+        Some(PathBuf::from(norm_root))
+    } else {
+        None
+    };
+
+    let path_decision = if let Some(raw_path) = req.path.as_deref() {
+        let Some(ref root_path) = resolved_root else {
+            return Err(SandboxError::bad_request(
+                "missing_allowed_root",
+                "Debes indicar 'sandbox_id' o 'allowed_root' para validar 'path'.",
+            ));
+        };
+        Some(validate_existing_path_access(Path::new(raw_path), root_path))
+    } else {
+        None
+    };
+
+    let command_decision = if let Some(raw_program) = req.program.as_deref() {
+        if let Some(ref root_path) = resolved_root {
+            let guard = PolicyGuard::new(root_path, req.permission_mode.clone()).map_err(|e| {
+                SandboxError::bad_request("invalid_allowed_root", e)
+            })?;
+            Some(guard.validate_command(raw_program, &req.args))
+        } else {
+            Some(validate_command(raw_program, &req.args, &req.permission_mode))
+        }
+    } else {
+        None
+    };
+
+    let isolation_capabilities = resolved_root
+        .as_deref()
+        .and_then(|root| PolicyGuard::new(root, req.permission_mode.clone()).ok())
+        .map(|guard| default_os_isolator(guard).check_capabilities())
+        .unwrap_or_else(platform_isolation_capabilities);
+
+    Ok(PolicyCheckResponse {
+        ok: true,
+        path_decision,
+        command_decision,
+        isolation_capabilities,
+    })
+}
+
+pub fn exec_sandbox(
+    paths: &AppPaths,
+    id: &str,
+    req: ExecSandboxRequest,
+    redactor: &SecretRedactor,
+) -> Result<ExecSandboxResponse, SandboxError> {
+    let entry = find_sandbox_entry(paths, id)?;
+    let norm_wt = ensure_within_sandboxes_dir(&entry.worktree_path, &paths.sandboxes_dir)?;
+    let wt_path = PathBuf::from(&norm_wt);
+    if !wt_path.is_dir() {
+        return Err(SandboxError::not_found(
+            "worktree_missing",
+            format!("El worktree del sandbox '{id}' no existe en disco."),
+        ));
+    }
+
+    // Physical symlink/junction defense on the worktree directory itself before execution.
+    if let PolicyDecision::Deny { reason, rule } =
+        validate_existing_path_access(&wt_path, &paths.sandboxes_dir)
+    {
+        return Err(SandboxError::bad_request(
+            "sandbox_outside_root",
+            format!("[{rule}] {reason}"),
+        ));
+    }
+
+    let memory_limit_bytes: Option<usize> = match req.memory_limit_mb {
+        None => None,
+        Some(0) => {
+            return Err(SandboxError::bad_request(
+                "invalid_memory_limit",
+                "memory_limit_mb debe ser mayor que 0.",
+            ));
+        }
+        Some(mb) => {
+            let bytes_u64 = mb.checked_mul(1024 * 1024).ok_or_else(|| {
+                SandboxError::bad_request(
+                    "invalid_memory_limit",
+                    "memory_limit_mb excede el limite numerico soportado.",
+                )
+            })?;
+            let bytes = usize::try_from(bytes_u64).map_err(|_| {
+                SandboxError::bad_request(
+                    "invalid_memory_limit",
+                    "memory_limit_mb excede el limite de memoria direccionable.",
+                )
+            })?;
+            Some(bytes)
+        }
+    };
+
+    let timeout_secs = req
+        .timeout_secs
+        .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
+        .clamp(MIN_EXEC_TIMEOUT_SECS, MAX_EXEC_TIMEOUT_SECS);
+
+    let guard = PolicyGuard::new(&wt_path, req.permission_mode.clone()).map_err(|e| {
+        SandboxError::bad_request("sandbox_outside_root", e)
+    })?;
+
+    match guard.validate_command(&req.program, &req.args) {
+        CommandDecision::Deny { reason, rule } => {
+            return Err(SandboxError::forbidden(
+                "command_denied",
+                format!("[{rule}] {reason}"),
+            ));
+        }
+        CommandDecision::RequireApproval { reason, rule } if !req.confirmed_approval => {
+            return Err(SandboxError::conflict(
+                "approval_required",
+                format!("[{rule}] {reason}"),
+            ));
+        }
+        CommandDecision::Allow { .. } | CommandDecision::RequireApproval { .. } => {}
+    }
+
+    let exec_id = format!("ex-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let (_exec_guard, stop_flag) =
+        ExecRegistrationGuard::register(global_exec_registry(), id, &exec_id);
+
+    #[cfg(windows)]
+    let (exit_status, timed_out, killed, stdout_handle, stderr_handle) = {
+        let isolator = WindowsJobObjectIsolator::new(guard);
+        let prepared = isolator
+            .prepare_command(&wt_path, &req.program, &req.args)
+            .map_err(|e| SandboxError::forbidden("command_denied", e))?;
+        let mut isolated = isolator
+            .spawn_isolated_piped(&prepared, memory_limit_bytes)
+            .map_err(|e| SandboxError::internal("exec_spawn_error", e))?;
+
+        let stdout_handle = spawn_pipe_reader(isolated.child_mut().stdout.take());
+        let stderr_handle = spawn_pipe_reader(isolated.child_mut().stderr.take());
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let mut exit_status = None;
+        let mut timed_out = false;
+        let mut killed = false;
+
+        loop {
+            match isolated.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = isolated.terminate(1);
+                    let _ = isolated.wait();
+                    drop(isolated);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(SandboxError::internal(
+                        "exec_wait_error",
+                        format!("Error esperando proceso aislado: {e}"),
+                    ));
+                }
+            }
+
+            if stop_flag.load(Ordering::Acquire) {
+                killed = true;
+                let _ = isolated.terminate(1);
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                let _ = isolated.terminate(1);
+                break;
+            }
+            std::thread::sleep(EXEC_POLL_INTERVAL);
+        }
+
+        // Wait on the child after terminate(1) BEFORE joining reader threads so pipe handles
+        // close cleanly without hanging.
+        if exit_status.is_none() {
+            exit_status = isolated.wait().ok();
+        }
+        drop(isolated);
+
+        (exit_status, timed_out, killed, stdout_handle, stderr_handle)
+    };
+
+    #[cfg(not(windows))]
+    let (exit_status, timed_out, killed, stdout_handle, stderr_handle) = {
+        let _ = memory_limit_bytes;
+        let isolator = LogicalPolicyIsolator::from_guard(guard);
+        let prepared = isolator
+            .prepare_command(&wt_path, &req.program, &req.args)
+            .map_err(|e| SandboxError::forbidden("command_denied", e))?;
+        let mut cmd = Command::new(&prepared.program);
+        cmd.args(&prepared.args);
+        cmd.current_dir(&prepared.current_dir);
+        for (k, v) in &prepared.env_overrides {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            SandboxError::internal(
+                "exec_spawn_error",
+                format!("No se pudo lanzar el proceso '{}': {e}", prepared.program),
+            )
+        })?;
+
+        let stdout_handle = spawn_pipe_reader(child.stdout.take());
+        let stderr_handle = spawn_pipe_reader(child.stderr.take());
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let mut exit_status = None;
+        let mut timed_out = false;
+        let mut killed = false;
+
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(SandboxError::internal(
+                        "exec_wait_error",
+                        format!("Error esperando proceso: {e}"),
+                    ));
+                }
+            }
+
+            if stop_flag.load(Ordering::Acquire) {
+                killed = true;
+                let _ = child.kill();
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(EXEC_POLL_INTERVAL);
+        }
+
+        if exit_status.is_none() {
+            exit_status = child.wait().ok();
+        }
+        drop(child);
+
+        (exit_status, timed_out, killed, stdout_handle, stderr_handle)
+    };
+
+    let (raw_stdout, stdout_raw_exceeded) = stdout_handle.join().unwrap_or_default();
+    let (raw_stderr, stderr_raw_exceeded) = stderr_handle.join().unwrap_or_default();
+
+    let (stdout, stdout_truncated) =
+        finalize_captured_output(raw_stdout, stdout_raw_exceeded, redactor);
+    let (stderr, stderr_truncated) =
+        finalize_captured_output(raw_stderr, stderr_raw_exceeded, redactor);
+
+    Ok(ExecSandboxResponse {
+        ok: true,
+        exec_id,
+        exit_code: exit_status.and_then(|s| s.code()),
+        timed_out,
+        killed,
+        stdout,
+        stdout_truncated,
+        stderr,
+        stderr_truncated,
+    })
+}
+
+pub fn kill_sandbox_execs(
+    paths: &AppPaths,
+    id: &str,
+    req: KillSandboxRequest,
+) -> Result<KillSandboxResponse, SandboxError> {
+    let _entry = find_sandbox_entry(paths, id)?;
+    let target_exec = req
+        .exec_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let signaled = global_exec_registry().signal(id, target_exec);
+    Ok(KillSandboxResponse {
+        ok: true,
+        sandbox_id: id.to_owned(),
+        signaled,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1663,5 +2264,74 @@ mod tests {
 
         let _ = fs::remove_dir_all(&repo_dir);
         let _ = fs::remove_dir_all(&paths.arcapp_home);
+    }
+
+    #[test]
+    fn exec_registry_supports_concurrent_execs_targeted_and_broadcast_kill_and_raii_cleanup() {
+        let reg = ExecRegistry::new();
+        assert!(reg.active_exec_ids("sb-a").is_empty());
+
+        let (g1, f1) = ExecRegistrationGuard::register(&reg, "sb-a", "ex-1");
+        let (g2, f2) = ExecRegistrationGuard::register(&reg, "sb-a", "ex-2");
+        let (g3, f3) = ExecRegistrationGuard::register(&reg, "sb-b", "ex-3");
+
+        assert_eq!(reg.active_exec_ids("sb-a"), vec!["ex-1", "ex-2"]);
+        assert_eq!(reg.active_exec_ids("sb-b"), vec!["ex-3"]);
+
+        // Targeted kill only signals ex-1 inside sb-a.
+        assert_eq!(reg.signal("sb-a", Some("ex-1")), 1);
+        assert!(f1.load(Ordering::Acquire));
+        assert!(!f2.load(Ordering::Acquire));
+        assert!(!f3.load(Ordering::Acquire));
+
+        // Wrong sandbox scope does not signal ex-3.
+        assert_eq!(reg.signal("sb-a", Some("ex-3")), 0);
+        assert!(!f3.load(Ordering::Acquire));
+
+        // Broadcast kill signals all active executions in sb-a without touching sb-b.
+        assert_eq!(reg.signal("sb-a", None), 2);
+        assert!(f2.load(Ordering::Acquire));
+        assert!(!f3.load(Ordering::Acquire));
+
+        drop(g1);
+        assert_eq!(reg.active_exec_ids("sb-a"), vec!["ex-2"]);
+        drop(g2);
+        assert!(reg.active_exec_ids("sb-a").is_empty());
+        drop(g3);
+        assert!(reg.active_exec_ids("sb-b").is_empty());
+    }
+
+    #[test]
+    fn bounded_pipe_reader_redacts_secrets_and_truncates_utf8_at_64kib() {
+        let redactor = SecretRedactor::new();
+        redactor.register("csk-unit-secret-token-778899");
+
+        let mut payload = String::from("secret=csk-unit-secret-token-778899\n");
+        payload.push_str(&"x".repeat(MAX_EXEC_OUTPUT_BYTES));
+        payload.push_str("🚀_extra_tail_bytes_beyond_cap");
+
+        let (raw, raw_exceeded) = read_pipe_bounded(
+            std::io::Cursor::new(payload.as_bytes()),
+            MAX_EXEC_OUTPUT_BYTES + EXEC_READ_EXTRA_BYTES,
+        );
+        assert!(!raw_exceeded);
+
+        let (out, truncated) = finalize_captured_output(raw, raw_exceeded, &redactor);
+        assert!(truncated);
+        assert!(out.len() <= MAX_EXEC_OUTPUT_BYTES);
+        assert!(!out.contains("csk-unit-secret-token-778899"));
+        assert!(out.contains("[REDACTED]"));
+
+        // Verify draining well past MAX + EXTRA sets raw_exceeded without OOM.
+        let huge = vec![b'z'; MAX_EXEC_OUTPUT_BYTES + EXEC_READ_EXTRA_BYTES + 12_345];
+        let (raw_huge, huge_exceeded) = read_pipe_bounded(
+            std::io::Cursor::new(huge),
+            MAX_EXEC_OUTPUT_BYTES + EXEC_READ_EXTRA_BYTES,
+        );
+        assert!(huge_exceeded);
+        assert_eq!(raw_huge.len(), MAX_EXEC_OUTPUT_BYTES + EXEC_READ_EXTRA_BYTES);
+        let (out_huge, trunc_huge) = finalize_captured_output(raw_huge, huge_exceeded, &redactor);
+        assert!(trunc_huge);
+        assert_eq!(out_huge.len(), MAX_EXEC_OUTPUT_BYTES);
     }
 }
