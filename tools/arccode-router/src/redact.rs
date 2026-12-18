@@ -10,6 +10,12 @@ static KEY_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static KEY_QUERY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)([?&](?:key|api_key|token)=)[^&\s]+").expect("query regex"));
+static EXTRA_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:\b(?:ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|xox[baprs]-[0-9A-Za-z\-]{10,}|hf_[0-9A-Za-z]{16,}|AKIA[0-9A-Z]{16}|arc_[0-9a-fA-F]{32,})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----)",
+    )
+    .expect("extra secret regex")
+});
 
 #[derive(Debug, Default)]
 pub struct SecretRedactor {
@@ -57,7 +63,12 @@ impl SecretRedactor {
         out = BEARER_RE.replace_all(&out, "${1}[REDACTED]").into_owned();
         out = KEY_PREFIX_RE.replace_all(&out, "[REDACTED]").into_owned();
         out = KEY_QUERY_RE.replace_all(&out, "${1}[REDACTED]").into_owned();
+        out = EXTRA_SECRET_RE.replace_all(&out, "[REDACTED]").into_owned();
         out
+    }
+
+    pub fn contains_secret(&self, input: &str) -> bool {
+        self.redact(input) != input
     }
 }
 

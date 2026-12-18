@@ -2156,3 +2156,367 @@ async fn mistral_probe_filters_non_chat_uses_standard_payload_and_keeps_http_err
     env.cleanup();
     h.abort();
 }
+
+// =============================================================================================
+// Phase 6A: Reusable Packs (CRUD, slug validation, secret blocking, export/import, apply)
+// =============================================================================================
+
+fn sample_pack_payload(id: &str, name: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "id": id,
+        "name": name,
+        "description": "Equipo reutilizable de desarrollo y revision.",
+        "tags": ["rust", "review"],
+        "team": {
+            "orchestrator": {
+                "provider": "google",
+                "model": "gemini-2.5-pro",
+                "thinking_effort": "high"
+            },
+            "workers": [
+                {
+                    "role": "coder",
+                    "provider": "cerebras",
+                    "model": "llama-3.3-70b",
+                    "thinking_effort": "medium"
+                }
+            ],
+            "permission_mode": "review"
+        },
+        "skills": ["rust-audit"],
+        "mcp_servers": ["context7"]
+    })
+}
+
+#[tokio::test]
+async fn packs_crud_and_windows_safe_update_in_temp_dir() {
+    let env = make_env("packs-crud", BTreeMap::new()).await;
+
+    // Unauthenticated call must fail with 401.
+    let unauth = env
+        .client
+        .get(format!("http://{}/api/v1/packs", env.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Create two packs out of alphabetical order.
+    let (s1, v1) = env
+        .post_json("/api/v1/packs", sample_pack_payload("zeta-pack", "Zeta Team"))
+        .await;
+    assert_eq!(s1, 200, "create zeta: {v1}");
+    assert_eq!(v1["ok"], true);
+    assert_eq!(v1["pack"]["schema_version"], 1);
+    assert_eq!(v1["pack"]["id"], "zeta-pack");
+
+    let (s2, v2) = env
+        .post_json("/api/v1/packs", sample_pack_payload("alpha-pack", "Alpha Team"))
+        .await;
+    assert_eq!(s2, 200, "create alpha: {v2}");
+    let initial_created_at = v2["pack"]["created_at"].as_str().unwrap().to_owned();
+
+    // Verify exact path `<arccode_dir>/packs/<pack-id>.json`.
+    let alpha_path = env.paths.packs_dir.join("alpha-pack.json");
+    assert!(alpha_path.is_file(), "pack file must exist at {}", alpha_path.display());
+
+    // List returns sorted summaries.
+    let list = env.get_json("/api/v1/packs").await;
+    let items = list["packs"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], "alpha-pack");
+    assert_eq!(items[1]["id"], "zeta-pack");
+    assert_eq!(items[0]["worker_count"], 1);
+
+    // Update existing pack (exercises Windows-safe atomic overwrite of existing file).
+    let mut updated_payload = sample_pack_payload("alpha-pack", "Alpha Team v2");
+    updated_payload["description"] = json!("Descripcion actualizada en sitio.");
+    updated_payload["team"]["permission_mode"] = json!("turbo");
+    let (s_upd, v_upd) = env.post_json("/api/v1/packs", updated_payload).await;
+    assert_eq!(s_upd, 200, "update alpha: {v_upd}");
+    assert_eq!(v_upd["pack"]["name"], "Alpha Team v2");
+    assert_eq!(v_upd["pack"]["team"]["permission_mode"], "turbo");
+    assert_eq!(v_upd["pack"]["created_at"].as_str().unwrap(), initial_created_at);
+
+    // Ensure no leftover `.tmp.*` files remain in packs_dir.
+    let left_tmp = fs::read_dir(&env.paths.packs_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+    assert!(!left_tmp, "atomic write must not leave temporary files behind");
+
+    // GET single pack reflects updated data.
+    let got = env.get_json("/api/v1/packs/alpha-pack").await;
+    assert_eq!(got["pack"]["name"], "Alpha Team v2");
+    assert_eq!(got["pack"]["description"], "Descripcion actualizada en sitio.");
+
+    // DELETE pack and verify 404 afterward.
+    let (s_del, _, v_del) = env
+        .req(reqwest::Method::DELETE, "/api/v1/packs/alpha-pack", None, &[])
+        .await;
+    assert_eq!(s_del, 200);
+    assert_eq!(v_del["removed"], true);
+    assert!(!alpha_path.exists());
+
+    let (s_missing, _, _) = env
+        .req(reqwest::Method::GET, "/api/v1/packs/alpha-pack", None, &[])
+        .await;
+    assert_eq!(s_missing, 404);
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn packs_reject_invalid_ids_and_path_traversal() {
+    use crate::packs::validate_pack_id;
+
+    let too_long = "a".repeat(65);
+    let max_ok = "a".repeat(64);
+    assert!(validate_pack_id(&max_ok).is_ok());
+    assert!(validate_pack_id("team-review-1").is_ok());
+
+    for bad in [
+        "",
+        "../x",
+        "..\\x",
+        "a/b",
+        "a\\b",
+        "import",
+        "export",
+        "apply",
+        "con",
+        "nul",
+        "-leading",
+        "trailing-",
+        "UpperCase",
+        "has space",
+        too_long.as_str(),
+    ] {
+        assert!(validate_pack_id(bad).is_err(), "expected invalid id: {bad:?}");
+    }
+
+    let env = make_env("packs-invalid-id", BTreeMap::new()).await;
+
+    for bad in ["../x", "a/b", "import", "export"] {
+        let (status, body) = env
+            .post_json("/api/v1/packs", sample_pack_payload(bad, "Bad ID Pack"))
+            .await;
+        assert_eq!(status, 400, "bad id {bad:?} must return 400: {body}");
+        assert_eq!(body["error"]["code"], "invalid_pack_id");
+    }
+
+    let list = env.get_json("/api/v1/packs").await;
+    assert_eq!(list["packs"].as_array().unwrap().len(), 0);
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn packs_block_secrets_on_create_and_import_and_never_emit_key_id_on_export() {
+    let env = make_env("packs-secrets", BTreeMap::new()).await;
+    let registered_secret = "mistral-super-secret-vault-token-998877";
+    env.app.redactor.register(registered_secret);
+
+    // 1. Create with unredacted API key pattern in description -> HTTP 400.
+    let mut bad_desc = sample_pack_payload("leak-desc", "Leak Desc");
+    bad_desc["description"] = json!("Usa esta clave AIzaSyFakeSecretValue1234567890 para pruebas");
+    let (s1, v1) = env.post_json("/api/v1/packs", bad_desc).await;
+    assert_eq!(s1, 400, "secret in description must be blocked: {v1}");
+    assert_eq!(v1["error"]["code"], "secret_detected");
+    assert!(!v1.to_string().contains("AIzaSyFakeSecretValue"));
+
+    // 2. Create with forbidden local `key_id` field -> HTTP 400.
+    let mut with_key_id = sample_pack_payload("leak-keyid", "Leak KeyId");
+    with_key_id["team"]["orchestrator"]["key_id"] = json!("k-12345678");
+    let (s2, v2) = env.post_json("/api/v1/packs", with_key_id).await;
+    assert_eq!(s2, 400, "key_id must be blocked: {v2}");
+    assert_eq!(v2["error"]["code"], "secret_detected");
+
+    // 3. Import with OpenRouter key in tags -> HTTP 400.
+    let mut import_secret = sample_pack_payload("import-leak", "Import Leak");
+    import_secret["tags"] = json!(["sk-or-v1-0123456789abcdef0123456789"]);
+    let (s3, v3) = env.post_json("/api/v1/packs/import", import_secret).await;
+    assert_eq!(s3, 400, "secret on import must be blocked: {v3}");
+    assert_eq!(v3["error"]["code"], "secret_detected");
+
+    // 4. Import with registered vault secret in skills -> HTTP 400.
+    let mut import_registered = sample_pack_payload("import-reg", "Import Reg");
+    import_registered["skills"] = json!([format!("skill-{registered_secret}")]);
+    let (s4, v4) = env.post_json("/api/v1/packs/import", import_registered).await;
+    assert_eq!(s4, 400, "registered secret on import must be blocked: {v4}");
+    assert_eq!(v4["error"]["code"], "secret_detected");
+    assert!(!v4.to_string().contains(registered_secret));
+
+    // 5. Import with Bearer token -> HTTP 400.
+    let mut import_bearer = sample_pack_payload("import-bearer", "Import Bearer");
+    import_bearer["description"] = json!("Header: Bearer my-raw-secret-token-xyz");
+    let (s5, v5) = env.post_json("/api/v1/packs/import", import_bearer).await;
+    assert_eq!(s5, 400, "bearer token on import must be blocked: {v5}");
+    assert_eq!(v5["error"]["code"], "secret_detected");
+
+    // 6. Save clean pack, export it, assert zero `key_id` or secrets, and round-trip via import.
+    let (s_ok, _) = env
+        .post_json("/api/v1/packs", sample_pack_payload("clean-pack", "Clean Pack"))
+        .await;
+    assert_eq!(s_ok, 200);
+
+    let (s_exp, _, exported) = env
+        .req(reqwest::Method::GET, "/api/v1/packs/clean-pack/export", None, &[])
+        .await;
+    assert_eq!(s_exp, 200);
+    let exported_str = serde_json::to_string(&exported).unwrap();
+    assert_eq!(exported["schema_version"], 1);
+    assert_eq!(exported["id"], "clean-pack");
+    assert!(!exported_str.contains("key_id"), "export must never contain key_id: {exported_str}");
+    assert!(!exported_str.contains(registered_secret));
+    assert!(!dir_contains_string(&env.paths.packs_dir, "key_id"));
+    assert!(!dir_contains_string(&env.paths.packs_dir, "AIzaSyFakeSecretValue"));
+
+    // Round-trip import of exported JSON succeeds and reports missing local keys cleanly.
+    let (s_imp, v_imp) = env.post_json("/api/v1/packs/import", exported).await;
+    assert_eq!(s_imp, 200, "round-trip import failed: {v_imp}");
+    assert_eq!(v_imp["ok"], true);
+    assert_eq!(v_imp["pack"]["id"], "clean-pack");
+    assert!(
+        !v_imp["missing_requirements"].as_array().unwrap().is_empty(),
+        "without local keys configured, import must report missing_requirements"
+    );
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn packs_apply_dry_run_and_commit_resolves_multiple_keys_and_reports_missing() {
+    let env = make_env("packs-apply", BTreeMap::new()).await;
+
+    // Configure 2 active Google keys and 1 active Cerebras key; leave Groq unconfigured.
+    let g_key_1 = env.add_key("google", "AIzaSyGooglePackKeyOne1111111111").await;
+    let g_key_2 = env.add_key("google", "AIzaSyGooglePackKeyTwo2222222222").await;
+    let c_key_1 = env.add_key("cerebras", "csk-CerebrasPackKeyOne1111111111").await;
+
+    env.set_models("google", &g_key_1, vec![pm("gemini-2.5-pro", Some(1_000_000), true)]);
+    env.set_models("google", &g_key_2, vec![pm("gemini-2.5-pro", Some(1_000_000), true)]);
+    env.set_models("cerebras", &c_key_1, vec![pm("llama-3.3-70b", Some(128_000), false)]);
+
+    let pack_body = json!({
+        "schema_version": 1,
+        "id": "multi-team",
+        "name": "Multi Team Pack",
+        "description": "Orquestador Google + obreros Cerebras y Groq.",
+        "tags": ["multi", "prod"],
+        "team": {
+            "orchestrator": {
+                "provider": "google",
+                "model": "gemini-2.5-pro",
+                "thinking_effort": "high"
+            },
+            "workers": [
+                {
+                    "role": "coder",
+                    "provider": "cerebras",
+                    "model": "llama-3.3-70b",
+                    "thinking_effort": "medium"
+                },
+                {
+                    "role": "reviewer",
+                    "provider": "cerebras",
+                    "model": "qwen-missing",
+                    "thinking_effort": "low"
+                },
+                {
+                    "role": "fast-helper",
+                    "provider": "groq",
+                    "model": "llama-3.1-8b-instant",
+                    "thinking_effort": "low"
+                }
+            ],
+            "permission_mode": "auto"
+        },
+        "skills": ["code-review"],
+        "mcp_servers": ["context7"]
+    });
+    let (s_create, v_create) = env.post_json("/api/v1/packs", pack_body).await;
+    assert_eq!(s_create, 200, "create pack: {v_create}");
+
+    // 1. Apply with default body `{}` -> `dry_run: true` by default, zero state mutation.
+    let (s_dry, v_dry) = env.post_json("/api/v1/packs/multi-team/apply", json!({})).await;
+    assert_eq!(s_dry, 200, "dry_run apply: {v_dry}");
+    assert_eq!(v_dry["ok"], true);
+    assert_eq!(v_dry["dry_run"], true);
+    assert_eq!(v_dry["applied"], false);
+    assert!(v_dry.get("orchestrator").is_none());
+
+    // Picks FIRST valid key when multiple keys exist on Google.
+    assert_eq!(v_dry["resolution"]["orchestrator"]["key_id"], g_key_1);
+    assert_eq!(v_dry["resolution"]["orchestrator"]["available_keys"], 2);
+    assert_eq!(v_dry["resolution"]["orchestrator"]["status"], "resolved");
+
+    // Worker statuses: resolved, missing_model, missing_key.
+    let workers_res = v_dry["resolution"]["workers"].as_array().unwrap();
+    assert_eq!(workers_res.len(), 3);
+    assert_eq!(workers_res[0]["key_id"], c_key_1);
+    assert_eq!(workers_res[0]["status"], "resolved");
+    assert_eq!(workers_res[1]["key_id"], c_key_1);
+    assert_eq!(workers_res[1]["status"], "missing_model");
+    assert!(workers_res[2].get("key_id").is_none());
+    assert_eq!(workers_res[2]["status"], "missing_key");
+
+    let missing = v_dry["missing_requirements"].as_array().unwrap();
+    assert_eq!(missing.len(), 2);
+    assert!(missing.iter().any(|m| m["kind"] == "missing_model" && m["model"] == "qwen-missing"));
+    assert!(missing.iter().any(|m| m["kind"] == "missing_provider_key" && m["provider"] == "groq"));
+    assert!(!v_dry["warnings"].as_array().unwrap().is_empty());
+
+    // Dry run must NOT create any orchestrator in RouterState.
+    assert!(env.app.state.read().unwrap().orchestrators.is_empty());
+
+    // 2. Apply with `dry_run: false` -> creates OrchestratorConfig without touching API keys.
+    let (s_apply, v_apply) = env
+        .post_json("/api/v1/packs/multi-team/apply", json!({ "dry_run": false }))
+        .await;
+    assert_eq!(s_apply, 200, "real apply: {v_apply}");
+    assert_eq!(v_apply["ok"], true);
+    assert_eq!(v_apply["dry_run"], false);
+    assert_eq!(v_apply["applied"], true);
+    assert_eq!(v_apply["orchestrator"]["id"], "multi-team");
+    assert_eq!(v_apply["orchestrator"]["name"], "Multi Team Pack");
+
+    {
+        let st = env.app.state.read().unwrap();
+        assert_eq!(st.orchestrators.len(), 1);
+        let orch = &st.orchestrators[0];
+        assert_eq!(orch.id, "multi-team");
+        assert_eq!(orch.thinking, Some(ThinkingLevel::High));
+        assert_eq!(orch.orchestrators.len(), 1);
+        assert_eq!(orch.orchestrators[0].provider, "google");
+        assert_eq!(orch.orchestrators[0].model, "gemini-2.5-pro");
+        assert_eq!(orch.orchestrators[0].key_id.as_deref(), Some(g_key_1.as_str()));
+        assert_eq!(orch.workers.len(), 3);
+        assert_eq!(orch.workers[0].key_id.as_deref(), Some(c_key_1.as_str()));
+        assert!(orch.workers[2].key_id.is_none());
+
+        // Existing API keys must remain completely untouched.
+        assert_eq!(st.providers["google"].keys.len(), 2);
+        assert_eq!(st.providers["google"].keys[0].key_id, g_key_1);
+        assert_eq!(st.providers["google"].keys[1].key_id, g_key_2);
+        assert_eq!(st.providers["cerebras"].keys.len(), 1);
+        assert_eq!(st.providers["cerebras"].keys[0].key_id, c_key_1);
+        assert!(!st.providers.contains_key("groq"));
+    }
+
+    // 3. Re-applying updates the same OrchestratorConfig in-place without duplicating.
+    let mut renamed = sample_pack_payload("multi-team", "Multi Team Updated");
+    renamed["team"]["permission_mode"] = json!("turbo");
+    let (s_ren, _) = env.post_json("/api/v1/packs", renamed).await;
+    assert_eq!(s_ren, 200);
+    let (s_reapply, v_reapply) = env
+        .post_json("/api/v1/packs/multi-team/apply", json!({ "dry_run": false }))
+        .await;
+    assert_eq!(s_reapply, 200);
+    assert_eq!(v_reapply["orchestrator"]["name"], "Multi Team Updated");
+    assert_eq!(env.app.state.read().unwrap().orchestrators.len(), 1);
+
+    env.cleanup();
+}
+

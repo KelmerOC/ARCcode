@@ -3,6 +3,10 @@ use crate::orchestration::{
     combo_view, key_impact, orchestrator_status, orchestrator_view, resolve_key_records,
     shared_key_conflicts,
 };
+use crate::packs::{
+    apply_pack_to_state, delete_pack, export_pack, import_pack_from_value, list_packs, load_pack,
+    sanitize_pack, upsert_pack_from_value, validate_pack_id,
+};
 use crate::prober::{
     DEFAULT_PROBE_TIMEOUT, EndpointOverrides, acquire_probe_permit, fetch_provider_models,
     is_auth_error, is_offline_error, probe_single_model,
@@ -21,6 +25,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use bytes::Bytes;
 use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
@@ -962,6 +967,196 @@ async fn handle_chat_completions(
     resp
 }
 
+// ---------------------------------------------------------------------------------------------
+// Packs (Phase 6A)
+// ---------------------------------------------------------------------------------------------
+
+fn pack_err_status(msg: &str) -> StatusCode {
+    match split_error_code(msg).0 {
+        Some("not_found") => StatusCode::NOT_FOUND,
+        Some(_) => StatusCode::BAD_REQUEST,
+        None => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn default_dry_run_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct ApplyPackReq {
+    #[serde(default = "default_dry_run_true")]
+    dry_run: bool,
+}
+
+async fn handle_list_packs(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    match list_packs(&app.paths) {
+        Ok(packs) => Json(json!({ "packs": packs })).into_response(),
+        Err(msg) => api_error(&app, pack_err_status(&msg), &msg),
+    }
+}
+
+async fn handle_get_pack(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    if let Err(msg) = validate_pack_id(&id) {
+        return api_error(&app, StatusCode::BAD_REQUEST, &msg);
+    }
+    match load_pack(&app.paths, &id) {
+        Ok(Some(mut pack)) => {
+            sanitize_pack(&mut pack, &app.redactor);
+            Json(json!({ "pack": pack })).into_response()
+        }
+        Ok(None) => api_error(
+            &app,
+            StatusCode::NOT_FOUND,
+            &format!("[not_found] Pack '{id}' no encontrado."),
+        ),
+        Err(msg) => api_error(&app, pack_err_status(&msg), &msg),
+    }
+}
+
+async fn handle_upsert_pack(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(&app, StatusCode::BAD_REQUEST, &format!("[invalid_request] {e}")),
+    };
+    match upsert_pack_from_value(&app.paths, &raw, &app.redactor) {
+        Ok(pack) => Json(json!({ "ok": true, "pack": pack })).into_response(),
+        Err(msg) => api_error(&app, pack_err_status(&msg), &msg),
+    }
+}
+
+async fn handle_delete_pack(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    if let Err(msg) = validate_pack_id(&id) {
+        return api_error(&app, StatusCode::BAD_REQUEST, &msg);
+    }
+    match delete_pack(&app.paths, &id) {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(msg) => api_error(&app, pack_err_status(&msg), &msg),
+    }
+}
+
+async fn handle_export_pack(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    if let Err(msg) = validate_pack_id(&id) {
+        return api_error(&app, StatusCode::BAD_REQUEST, &msg);
+    }
+    match export_pack(&app.paths, &id, &app.redactor) {
+        Ok(Some(pack)) => Json(pack).into_response(),
+        Ok(None) => api_error(
+            &app,
+            StatusCode::NOT_FOUND,
+            &format!("[not_found] Pack '{id}' no encontrado."),
+        ),
+        Err(msg) => api_error(&app, pack_err_status(&msg), &msg),
+    }
+}
+
+async fn handle_import_pack(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(&app, StatusCode::BAD_REQUEST, &format!("[invalid_request] {e}")),
+    };
+    let state = app.state.read().expect("state lock");
+    match import_pack_from_value(&app.paths, &state, &raw, &app.redactor) {
+        Ok(res) => Json(res).into_response(),
+        Err(msg) => api_error(&app, pack_err_status(&msg), &msg),
+    }
+}
+
+async fn handle_apply_pack(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    if let Err(msg) = validate_pack_id(&id) {
+        return api_error(&app, StatusCode::BAD_REQUEST, &msg);
+    }
+    let req: ApplyPackReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ApplyPackReq { dry_run: true }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return api_error(
+                    &app,
+                    StatusCode::BAD_REQUEST,
+                    &format!("[invalid_request] {e}"),
+                );
+            }
+        }
+    };
+    let pack = match load_pack(&app.paths, &id) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return api_error(
+                &app,
+                StatusCode::NOT_FOUND,
+                &format!("[not_found] Pack '{id}' no encontrado."),
+            );
+        }
+        Err(msg) => return api_error(&app, pack_err_status(&msg), &msg),
+    };
+
+    if req.dry_run {
+        let mut snapshot = app.state.read().expect("state lock").clone();
+        let res = apply_pack_to_state(&mut snapshot, &pack, true);
+        return Json(res).into_response();
+    }
+
+    let res = {
+        let mut state = app.state.write().expect("state lock");
+        apply_pack_to_state(&mut state, &pack, false)
+    };
+    if let Err(msg) = app.persist_and_sync(None) {
+        return api_error(&app, StatusCode::INTERNAL_SERVER_ERROR, &msg);
+    }
+    Json(res).into_response()
+}
+
 pub fn build_router(app: Arc<AppServerState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(handle_health))
@@ -994,6 +1189,14 @@ pub fn build_router(app: Arc<AppServerState>) -> Router {
             "/api/v1/orchestrators/{id}/status",
             get(handle_orchestrator_status),
         )
+        .route("/api/v1/packs", get(handle_list_packs).post(handle_upsert_pack))
+        .route("/api/v1/packs/import", post(handle_import_pack))
+        .route(
+            "/api/v1/packs/{id}",
+            get(handle_get_pack).delete(handle_delete_pack),
+        )
+        .route("/api/v1/packs/{id}/export", get(handle_export_pack))
+        .route("/api/v1/packs/{id}/apply", post(handle_apply_pack))
         .route("/api/v1/audit", get(handle_audit))
         .route("/api/v1/usage", get(handle_usage))
         .route("/v1/models", get(handle_v1_models))
