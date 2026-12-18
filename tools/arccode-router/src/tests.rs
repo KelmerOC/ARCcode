@@ -4303,6 +4303,283 @@ async fn grill_me_http_lifecycle_frozen_profile_secrets_and_memory_promotion() {
     env.cleanup();
 }
 
+#[tokio::test]
+async fn revolver_sanitizes_unicode_replacement_chars_in_outbound_payload() {
+    // Unit check: string content + multimodal text parts sanitized; image_url untouched.
+    let mut unit_payload = json!({
+        "messages": [
+            { "role": "user", "content": "salida CP850: espa\u{FFFD}a\u{FFFD}ok" },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "parte\u{FFFD}dos" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } }
+                ]
+            }
+        ]
+    });
+    crate::revolver::sanitize_replacement_chars(&mut unit_payload);
+    assert_eq!(unit_payload["messages"][0]["content"], "salida CP850: espa a ok");
+    assert_eq!(unit_payload["messages"][1]["content"][0]["text"], "parte dos");
+    assert_eq!(
+        unit_payload["messages"][1]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,AAA"
+    );
+
+    // End-to-end check: upstream receives outbound payload with zero U+FFFD characters.
+    let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let cap_clone = captured.clone();
+    let mock_router = Router::new().route(
+        "/nim-chat",
+        post(move |Json(body): Json<Value>| {
+            let cap = cap_clone.clone();
+            async move {
+                *cap.lock().unwrap() = Some(body);
+                Json(json!({
+                    "choices": [{ "message": { "content": "ok" } }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 2 }
+                }))
+            }
+        }),
+    );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "nvidia-nim".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/nim-chat"))),
+    );
+    let mut env = make_env("sanitize-ufffd", overrides).await;
+    env.handles.push(up_handle);
+
+    let key_id = env
+        .add_key("nvidia-nim", "nvapi-TestSanitizeKey1234567890abcd")
+        .await;
+    env.set_models("nvidia-nim", &key_id, vec![pm("nim-model", Some(128_000), false)]);
+
+    let (status, _, resp) = env
+        .chat(
+            "nvidia-nim/nim-model",
+            &[],
+            json!({
+                "messages": [
+                    { "role": "tool", "content": "C:\\Users\\Jos\u{FFFD}\\proyecto\u{FFFD}listo" },
+                    { "role": "user", "content": [{ "type": "text", "text": "revisa\u{FFFD}esto" }] }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "unexpected error: {resp}");
+
+    let sent = captured.lock().unwrap().clone().expect("upstream called");
+    let sent_str = serde_json::to_string(&sent).unwrap();
+    assert!(!sent_str.contains('\u{FFFD}'), "outbound payload still had U+FFFD: {sent_str}");
+    assert_eq!(sent["messages"][0]["content"], "C:\\Users\\Jos \\proyecto listo");
+    assert_eq!(sent["messages"][1]["content"][0]["text"], "revisa esto");
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn revolver_422_content_safety_skips_same_provider_without_cooldown_and_routes_to_next_provider() {
+    let nim_models_hit: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let nim_hits_clone = nim_models_hit.clone();
+    let google_hits = Arc::new(AtomicUsize::new(0));
+    let google_hits_clone = google_hits.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/nim-chat",
+            post(move |Json(body): Json<Value>| {
+                let hits = nim_hits_clone.clone();
+                async move {
+                    let model = body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    hits.lock().unwrap().push(model);
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({
+                            "error": { "message": "input rejected by content safety screening" }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/google-chat",
+            post(move || {
+                let hits = google_hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{ "message": { "content": "handled by google" } }],
+                            "usage": { "prompt_tokens": 15, "completion_tokens": 6 }
+                        })),
+                    )
+                }
+            }),
+        );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "nvidia-nim".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/nim-chat"))),
+    );
+    overrides.insert(
+        "google".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/google-chat"))),
+    );
+    let mut env = make_env("safety-422-skip", overrides).await;
+    env.handles.push(up_handle);
+
+    let nim_key = env
+        .add_key("nvidia-nim", "nvapi-TestSafetySkipKey1234567890ab")
+        .await;
+    let g_key = env
+        .add_key("google", "AIzaSyTestSafetyFallbackGoogle123456")
+        .await;
+    env.set_models(
+        "nvidia-nim",
+        &nim_key,
+        vec![
+            pm("nim-model-a", Some(128_000), false),
+            pm("nim-model-b", Some(128_000), false),
+        ],
+    );
+    env.set_models(
+        "google",
+        &g_key,
+        vec![pm("gemini-2.5-pro", Some(1_000_000), true)],
+    );
+
+    set_combo_core(
+        &env.app,
+        Some("safety-fallback".into()),
+        "Safety Fallback",
+        ComboRole::Worker,
+        &[
+            "nvidia-nim/nim-model-a".to_owned(),
+            "nvidia-nim/nim-model-b".to_owned(),
+            "google/gemini-2.5-pro".to_owned(),
+        ],
+        ThinkingLevel::Low,
+    )
+    .unwrap();
+
+    let (status, headers, body) = env.chat("combo/safety-fallback", &[], json!({})).await;
+    assert_eq!(status, 200, "expected google fallback to succeed: {body}");
+    assert_eq!(
+        headers.get("x-arccode-provider").and_then(|v| v.to_str().ok()),
+        Some("google")
+    );
+    assert_eq!(
+        headers.get("x-arccode-model").and_then(|v| v.to_str().ok()),
+        Some("gemini-2.5-pro")
+    );
+    assert_eq!(
+        *nim_models_hit.lock().unwrap(),
+        vec!["nim-model-a".to_owned()],
+        "must skip remaining models of the same provider (nim-model-b) after 422"
+    );
+    assert_eq!(google_hits.load(Ordering::SeqCst), 1);
+
+    // Key and candidate must NOT enter cooldown on deterministic HTTP 422 rejection.
+    {
+        let st = env.app.state.read().unwrap();
+        let nim_rec = &st.providers["nvidia-nim"].keys[0];
+        assert_eq!(nim_rec.status, KeyStatus::Active);
+        assert!(nim_rec.cooldown_until_ms.is_none());
+        assert!(
+            st.candidate_cooldowns.is_empty(),
+            "422 content safety must not add candidate cooldowns"
+        );
+    }
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn revolver_returns_http_422_when_all_candidates_fail_content_safety() {
+    let mock_router = Router::new()
+        .route(
+            "/nim-chat",
+            post(|| async {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": { "message": "input rejected by content safety screening" }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/google-chat",
+            post(|| async {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": { "message": "input rejected by content safety screening" }
+                    })),
+                )
+            }),
+        );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "nvidia-nim".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/nim-chat"))),
+    );
+    overrides.insert(
+        "google".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/google-chat"))),
+    );
+    let mut env = make_env("safety-all-422", overrides).await;
+    env.handles.push(up_handle);
+
+    let nim_key = env
+        .add_key("nvidia-nim", "nvapi-TestAll422NimKey1234567890abc")
+        .await;
+    let g_key = env
+        .add_key("google", "AIzaSyTestAll422GoogleKey1234567890")
+        .await;
+    env.set_models("nvidia-nim", &nim_key, vec![pm("nim-model-a", Some(128_000), false)]);
+    env.set_models("google", &g_key, vec![pm("gemini-2.5-pro", Some(1_000_000), true)]);
+
+    set_combo_core(
+        &env.app,
+        Some("safety-all-fail".into()),
+        "Safety All Fail",
+        ComboRole::Worker,
+        &[
+            "nvidia-nim/nim-model-a".to_owned(),
+            "google/gemini-2.5-pro".to_owned(),
+        ],
+        ThinkingLevel::Low,
+    )
+    .unwrap();
+
+    let (status, _, body) = env.chat("combo/safety-all-fail", &[], json!({})).await;
+    assert_eq!(status, 422, "must return HTTP 422 to stop TUI auto-retry loop: {body}");
+    assert_eq!(body["error"]["code"], "content_safety_rejected");
+    assert_eq!(body["error"]["retryable"], false);
+
+    {
+        let st = env.app.state.read().unwrap();
+        assert_eq!(st.providers["nvidia-nim"].keys[0].status, KeyStatus::Active);
+        assert_eq!(st.providers["google"].keys[0].status, KeyStatus::Active);
+        assert!(st.candidate_cooldowns.is_empty());
+    }
+
+    env.cleanup();
+}
+
 
 
 

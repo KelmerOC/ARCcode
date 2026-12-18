@@ -96,6 +96,17 @@ enum FailureKind {
     /// Timeout, stream stall, or premature SSE drop without finish_reason:
     /// penalizes only `(provider, key_id, model)` so sibling models on the same API key stay ready.
     ModelTimeoutOrCut,
+    /// Deterministic upstream input/content-safety rejection (HTTP 422 or screening message):
+    /// does NOT cool down the key/model and skips remaining models of the same provider in this turn.
+    ContentSafetyRejected,
+}
+
+fn is_content_safety_rejection(code: u16, body: &str) -> bool {
+    if code == 422 {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("content safety screening") || lower.contains("input rejected")
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<i64> {
@@ -483,6 +494,9 @@ fn update_key_failure_in_state(
     redactor: &SecretRedactor,
     now_ms: i64,
 ) {
+    if kind == FailureKind::ContentSafetyRejected {
+        return;
+    }
     if kind == FailureKind::ModelTimeoutOrCut {
         apply_candidate_cooldown_in_state(
             state,
@@ -529,7 +543,7 @@ fn update_key_failure_in_state(
             rec.status = KeyStatus::Cooldown;
             rec.cooldown_until_ms = Some(now_ms + 15_000);
         }
-        FailureKind::ModelTimeoutOrCut => unreachable!(),
+        FailureKind::ModelTimeoutOrCut | FailureKind::ContentSafetyRejected => unreachable!(),
     }
     if len > 1 {
         prov.active_index = (pos + 1) % len;
@@ -717,6 +731,48 @@ fn target_context_limit(state: &RouterState, target: &ModelTarget) -> Option<u64
         .max()
 }
 
+fn sanitize_text_value(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            if s.contains('\u{FFFD}') {
+                *s = s.replace('\u{FFFD}', " ");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_text_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(k.as_str(), "content" | "text") {
+                    sanitize_text_value(v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replaces Unicode replacement characters (`U+FFFD`, often produced by Windows CP850/OEM
+/// PowerShell output) in outbound text `content` fields with a clean space to prevent
+/// false positives on upstream content safety filters (e.g. NVIDIA NIM HTTP 422).
+pub fn sanitize_replacement_chars(payload: &mut Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages {
+            if let Some(content) = msg.get_mut("content") {
+                sanitize_text_value(content);
+            }
+        }
+    }
+    if let Some(content) = obj.get_mut("content") {
+        sanitize_text_value(content);
+    }
+}
+
 fn prepare_upstream_payload(
     base_payload: &Value,
     target: &ModelTarget,
@@ -724,6 +780,7 @@ fn prepare_upstream_payload(
     preserve_cache_key: bool,
 ) -> Value {
     let mut payload = base_payload.clone();
+    sanitize_replacement_chars(&mut payload);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".to_owned(), json!(target.model));
         if preserve_cache_key
@@ -797,7 +854,9 @@ async fn try_upstream_once(
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        let kind = if code == 401 || code == 403 {
+        let kind = if is_content_safety_rejection(code, &err_body) {
+            FailureKind::ContentSafetyRejected
+        } else if code == 401 || code == 403 {
             FailureKind::InvalidKey
         } else if code == 429 {
             FailureKind::RateLimited
@@ -847,7 +906,9 @@ async fn try_upstream_once(
                             && let Ok(val) = serde_json::from_str::<Value>(candidate)
                             && let Some((code, msg)) = extract_hidden_body_error(&val)
                         {
-                            let kind = if code == 401 || code == 403 {
+                            let kind = if is_content_safety_rejection(code, &msg) {
+                                FailureKind::ContentSafetyRejected
+                            } else if code == 401 || code == 403 {
                                 FailureKind::InvalidKey
                             } else if code == 429 {
                                 FailureKind::RateLimited
@@ -942,7 +1003,9 @@ async fn try_upstream_once(
         };
         if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
             if let Some((code, msg)) = extract_hidden_body_error(&parsed) {
-                let kind = if code == 401 || code == 403 {
+                let kind = if is_content_safety_rejection(code, &msg) {
+                    FailureKind::ContentSafetyRejected
+                } else if code == 401 || code == 403 {
                     FailureKind::InvalidKey
                 } else if code == 429 {
                     FailureKind::RateLimited
@@ -1298,9 +1361,11 @@ pub async fn execute_chat_completion(
     let mut last_error = "No hay claves activas disponibles para el proveedor.".to_owned();
     let mut saw_failure = false;
     let mut all_rate_limited = true;
+    let mut all_content_safety = true;
     let mut last_provider = String::new();
     let mut last_model = String::new();
     let mut local_offline = false;
+    let mut skipped_providers: HashSet<String> = HashSet::new();
 
     // Pass 1: try all non-cooling (target, key) candidates across the entire chain first so a
     // cooling model on a shared key (e.g. OpenRouter free model timeout) rotates cleanly to sibling
@@ -1329,6 +1394,9 @@ pub async fn execute_chat_completion(
         for model_idx in target_indices {
             let target = &chain[model_idx];
             let prov_id = normalize_provider_id(&target.provider);
+            if skipped_providers.contains(&prov_id) {
+                continue;
+            }
             let Ok(spec) = find_provider(&prov_id) else {
                 continue;
             };
@@ -1444,6 +1512,7 @@ pub async fn execute_chat_completion(
                             rotations += 1;
                             saw_failure = true;
                             all_rate_limited = false;
+                            all_content_safety = false;
                             continue;
                         }
                         Err(e) => {
@@ -1451,6 +1520,7 @@ pub async fn execute_chat_completion(
                             rotations += 1;
                             saw_failure = true;
                             all_rate_limited = false;
+                            all_content_safety = false;
                             continue;
                         }
                     }
@@ -1472,6 +1542,7 @@ pub async fn execute_chat_completion(
                             rotations += 1;
                             saw_failure = true;
                             all_rate_limited = false;
+                            all_content_safety = false;
                             continue;
                         }
                     }
@@ -1523,6 +1594,17 @@ pub async fn execute_chat_completion(
                         saw_failure = true;
                         if kind != FailureKind::RateLimited {
                             all_rate_limited = false;
+                        }
+                        if kind != FailureKind::ContentSafetyRejected {
+                            all_content_safety = false;
+                        }
+                        if kind == FailureKind::ContentSafetyRejected {
+                            last_error = reason;
+                            skipped_providers.insert(prov_id.clone());
+                            rotations += 1;
+                            // Skip remaining keys/models of this provider in the current turn
+                            // without applying cooldown to the API key or candidate.
+                            break;
                         }
                         // Local providers have no credentials to invalidate.
                         let kind = if spec.local && kind == FailureKind::InvalidKey {
@@ -1832,6 +1914,31 @@ pub async fn execute_chat_completion(
             resp.headers_mut().insert("retry-after", v);
         }
         return resp;
+    }
+
+    if saw_failure && all_content_safety {
+        record_failure_audit(
+            state_lock,
+            &audit_ctx,
+            "content_safety_rejected",
+            422,
+            &last_provider,
+            &last_model,
+            rotations,
+            model_fallbacks,
+        );
+        let message = format!(
+            "Entrada rechazada por filtro de seguridad del proveedor (HTTP 422): {safe_err}"
+        );
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "content_safety_rejected",
+            &message,
+            json!({
+                "type": "content_safety_rejected",
+                "retryable": false,
+            }),
+        );
     }
 
     record_failure_audit(
