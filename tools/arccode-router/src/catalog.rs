@@ -1,5 +1,6 @@
 use crate::prober::{
-    CatalogModelMeta, EndpointOverrides, fetch_provider_models, is_offline_error, probe_key_models,
+    CatalogModelMeta, DEFAULT_DAILY_QUOTA_COOLDOWN_SECS, EndpointOverrides, ProbeKeyOptions,
+    fetch_provider_models, is_offline_error, probe_key_models_with_options,
 };
 use crate::orchestration::{aggregate_caps, reasoning_capability_json};
 use crate::providers::{DiscoveredModel, find_provider, is_non_chat_model, normalize_provider_id};
@@ -179,8 +180,19 @@ pub struct RefreshSummary {
     pub affected_combos: Vec<String>,
     pub affected_orchestrators: Vec<String>,
     pub removed_models: Vec<String>,
+    pub probing_in_background: bool,
+    pub probing_remaining: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct BackgroundProbeJob {
+    pub key_id: String,
+    pub secret: String,
+    pub remaining: Vec<DiscoveredModel>,
+    pub catalog_meta: BTreeMap<String, CatalogModelMeta>,
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn refresh_provider_state(
     client: &Client,
     paths: &AppPaths,
@@ -193,11 +205,68 @@ pub async fn refresh_provider_state(
     redactor: &SecretRedactor,
     skip_probe: bool,
 ) -> Result<RefreshSummary, String> {
+    let (summary, _) = refresh_provider_state_with_options(
+        client,
+        paths,
+        vault,
+        state,
+        provider_id,
+        probe_timeout,
+        endpoints,
+        models_dev_url_override,
+        redactor,
+        skip_probe,
+        false,
+        None,
+        DEFAULT_DAILY_QUOTA_COOLDOWN_SECS,
+    )
+    .await?;
+    Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_provider_state_with_options(
+    client: &Client,
+    paths: &AppPaths,
+    vault: &dyn VaultBackend,
+    state: &mut RouterState,
+    provider_id: &str,
+    probe_timeout: Duration,
+    endpoints: &EndpointOverrides,
+    models_dev_url_override: Option<&str>,
+    redactor: &SecretRedactor,
+    skip_probe: bool,
+    force: bool,
+    sync_budget: Option<Duration>,
+    daily_cooldown_secs: i64,
+) -> Result<(RefreshSummary, Vec<BackgroundProbeJob>), String> {
     let spec = find_provider(provider_id)?;
     let norm_id = spec.id.to_owned();
 
     let catalog = update_models_dev_cache(client, paths, models_dev_url_override).await;
     let (catalog_meta, catalog_fallback) = extract_catalog_meta(catalog.as_ref(), spec.models_dev_id);
+
+    let mut base_prioritized: BTreeSet<String> = BTreeSet::new();
+    let fav_prefix = format!("{norm_id}/");
+    for fav in &state.favorites {
+        if let Some(m) = fav.strip_prefix(&fav_prefix) {
+            base_prioritized.insert(m.to_owned());
+        }
+    }
+    for combo in &state.combos {
+        for t in &combo.models {
+            if t.provider == norm_id {
+                base_prioritized.insert(t.model.clone());
+            }
+        }
+    }
+    for orch in &state.orchestrators {
+        for t in orch.orchestrators.iter().chain(orch.workers.iter()) {
+            if t.provider == norm_id {
+                base_prioritized.insert(t.model.clone());
+            }
+        }
+    }
 
     let prov_state = state.providers.entry(norm_id.clone()).or_default();
     if spec.local && !prov_state.keys.iter().any(|k| k.key_id == LOCAL_OLLAMA_KEY_ID) {
@@ -270,23 +339,28 @@ pub async fn refresh_provider_state(
     if offline && had_models {
         prov_state.catalog_error = catalog_error.clone();
         prov_state.catalog_offline = true;
-        return Ok(RefreshSummary {
-            provider: norm_id,
-            keys_refreshed: 0,
-            discovered_models: 0,
-            green_models: prov_state
-                .keys
-                .iter()
-                .flat_map(|k| k.models.iter().filter(|m| m.status.is_green()).map(|m| m.id.clone()))
-                .collect::<BTreeSet<_>>()
-                .len(),
-            removed_ghost_models: 0,
-            catalog_error,
-            offline: true,
-            affected_combos: Vec::new(),
-            affected_orchestrators: Vec::new(),
-            removed_models: Vec::new(),
-        });
+        return Ok((
+            RefreshSummary {
+                provider: norm_id,
+                keys_refreshed: 0,
+                discovered_models: 0,
+                green_models: prov_state
+                    .keys
+                    .iter()
+                    .flat_map(|k| k.models.iter().filter(|m| m.status.is_green()).map(|m| m.id.clone()))
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                removed_ghost_models: 0,
+                catalog_error,
+                offline: true,
+                affected_combos: Vec::new(),
+                affected_orchestrators: Vec::new(),
+                removed_models: Vec::new(),
+                probing_in_background: false,
+                probing_remaining: 0,
+            },
+            Vec::new(),
+        ));
     }
 
     let current_ids: BTreeSet<String> = discovered.iter().map(|m| m.id.clone()).collect();
@@ -322,9 +396,12 @@ pub async fn refresh_provider_state(
             }
         }
     }
+    let favorites_snapshot = state.favorites.clone();
     let prov_state = state.providers.entry(norm_id.clone()).or_default();
 
     let mut refreshed_count = 0usize;
+    let mut bg_jobs: Vec<BackgroundProbeJob> = Vec::new();
+    let mut probing_remaining = 0usize;
     let now = Utc::now();
     for (idx, maybe_secret) in key_secrets {
         let Some(secret) = maybe_secret else {
@@ -336,6 +413,15 @@ pub async fn refresh_provider_state(
             continue;
         };
         refreshed_count += 1;
+
+        if force && let Some(rec) = prov_state.keys.get_mut(idx) {
+            if rec.status == KeyStatus::Cooldown {
+                rec.status = KeyStatus::Active;
+            }
+            rec.cooldown_until_ms = None;
+            rec.consecutive_429s = 0;
+            rec.last_error = None;
+        }
 
         // Local models are listed without chat probes: pinging every installed model would load
         // each one into VRAM/RAM.
@@ -359,7 +445,7 @@ pub async fn refresh_provider_state(
                     }
                 })
                 .collect();
-            sort_models(&norm_id, &mut models, &state.favorites);
+            sort_models(&norm_id, &mut models, &favorites_snapshot);
             if let Some(rec) = prov_state.keys.get_mut(idx) {
                 rec.status = KeyStatus::Active;
                 rec.cooldown_until_ms = None;
@@ -370,29 +456,62 @@ pub async fn refresh_provider_state(
             continue;
         }
 
-        let outcome = probe_key_models(
+        let (key_id_owned, previous_models, prioritized_ids) =
+            if let Some(rec) = prov_state.keys.get(idx) {
+                let mut prio = base_prioritized.clone();
+                for sel in &rec.selected_models {
+                    prio.insert(sel.clone());
+                }
+                (rec.key_id.clone(), rec.models.clone(), prio)
+            } else {
+                (String::new(), Vec::new(), base_prioritized.clone())
+            };
+
+        let probe_opts = ProbeKeyOptions {
+            prioritized_ids,
+            previous_models,
+            force,
+            sync_budget,
+        };
+        let outcome = probe_key_models_with_options(
             client,
             spec,
             Some(&secret),
             &discovered,
             &catalog_meta,
-            &state.favorites,
+            &favorites_snapshot,
             probe_timeout,
             endpoints,
             redactor,
+            &probe_opts,
         )
         .await;
 
         if let Some(rec) = prov_state.keys.get_mut(idx) {
             rec.models = outcome.models;
-            if outcome.key_valid {
+            if !outcome.key_valid {
+                rec.status = KeyStatus::InvalidKey;
+                rec.cooldown_until_ms = None;
+                rec.last_error = outcome.error.map(|e| redactor.redact(&e));
+            } else if outcome.daily_quota_exhausted {
+                rec.status = KeyStatus::Cooldown;
+                rec.cooldown_until_ms =
+                    Some(Utc::now().timestamp_millis() + daily_cooldown_secs.max(1) * 1000);
+                rec.last_error = outcome.error.map(|e| redactor.redact(&e));
+            } else {
                 rec.status = KeyStatus::Active;
                 rec.cooldown_until_ms = None;
                 rec.consecutive_429s = 0;
                 rec.last_error = None;
-            } else {
-                rec.status = KeyStatus::InvalidKey;
-                rec.last_error = outcome.error;
+                if !outcome.remaining_models.is_empty() && !key_id_owned.is_empty() {
+                    probing_remaining += outcome.remaining_models.len();
+                    bg_jobs.push(BackgroundProbeJob {
+                        key_id: key_id_owned,
+                        secret,
+                        remaining: outcome.remaining_models,
+                        catalog_meta: catalog_meta.clone(),
+                    });
+                }
             }
         }
     }
@@ -402,7 +521,7 @@ pub async fn refresh_provider_state(
         for rec in &mut prov_state.keys {
             rec.models.retain(|m| current_ids.contains(&m.id));
             rec.selected_models.retain(|m| current_ids.contains(m));
-            sort_models(&norm_id, &mut rec.models, &state.favorites);
+            sort_models(&norm_id, &mut rec.models, &favorites_snapshot);
         }
     }
 
@@ -416,18 +535,23 @@ pub async fn refresh_provider_state(
         .flat_map(|k| k.models.iter().filter(|m| m.status.is_green()).map(|m| m.id.clone()))
         .collect();
 
-    Ok(RefreshSummary {
-        provider: norm_id,
-        keys_refreshed: refreshed_count,
-        discovered_models: discovered.len(),
-        green_models: green_models.len(),
-        removed_ghost_models,
-        catalog_error,
-        offline,
-        affected_combos,
-        affected_orchestrators,
-        removed_models,
-    })
+    Ok((
+        RefreshSummary {
+            provider: norm_id,
+            keys_refreshed: refreshed_count,
+            discovered_models: discovered.len(),
+            green_models: green_models.len(),
+            removed_ghost_models,
+            catalog_error,
+            offline,
+            affected_combos,
+            affected_orchestrators,
+            removed_models,
+            probing_in_background: !bg_jobs.is_empty(),
+            probing_remaining,
+        },
+        bg_jobs,
+    ))
 }
 
 pub fn sync_opencode_config(

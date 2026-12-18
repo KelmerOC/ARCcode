@@ -1,4 +1,6 @@
-use crate::catalog::{refresh_provider_state, sync_opencode_config};
+use crate::catalog::{
+    BackgroundProbeJob, refresh_provider_state_with_options, sync_opencode_config,
+};
 use crate::grill::{
     CompleteGrillRequest, CreateGrillSessionRequest, GrillError, GrillPromptPackRequest,
     GrillTurnRequest, build_grill_prompt_pack, complete_grill_session, create_grill_session,
@@ -18,12 +20,16 @@ use crate::packs::{
     sanitize_pack, upsert_pack_from_value, validate_pack_id,
 };
 use crate::prober::{
-    DEFAULT_PROBE_TIMEOUT, EndpointOverrides, acquire_probe_permit, fetch_provider_models,
-    is_auth_error, is_offline_error, probe_single_model,
+    DEFAULT_PROBE_TIMEOUT, DEFAULT_SYNC_PROBE_BUDGET, EndpointOverrides, ProbeKeyOptions,
+    acquire_probe_permit, fetch_provider_models, is_auth_error, is_offline_error,
+    probe_key_models_with_options, probe_single_model,
 };
 use crate::providers::{PROVIDERS, find_provider, validate_key_prefix};
 use crate::redact::{SecretRedactor, mask_key};
-use crate::revolver::{DEFAULT_KEEPALIVE_INTERVAL, execute_chat_completion, timeouts_for_scope};
+use crate::revolver::{
+    DEFAULT_KEEPALIVE_INTERVAL, daily_cooldown_secs_for_scope,
+    execute_chat_completion_with_daily_cooldown, timeouts_for_scope,
+};
 use crate::sandbox::{
     CreateSandboxRequest, ExecSandboxRequest, KillSandboxRequest, PolicyCheckRequest,
     PromoteSandboxRequest, SandboxError, check_policy, create_sandbox, diff_sandbox,
@@ -45,12 +51,46 @@ use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use uuid::Uuid;
+
+static SCOPE_SYNC_PROBE_BUDGET: OnceLock<RwLock<BTreeMap<String, Option<Duration>>>> =
+    OnceLock::new();
+static PROBE_GENERATIONS: OnceLock<Mutex<BTreeMap<(String, String, String), u64>>> =
+    OnceLock::new();
+
+fn sync_probe_budget_for_scope(scope: &str) -> Option<Duration> {
+    SCOPE_SYNC_PROBE_BUDGET
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .and_then(|map| map.get(scope).copied())
+        .unwrap_or(Some(DEFAULT_SYNC_PROBE_BUDGET))
+}
+
+fn bump_probe_generation(scope: &str, provider: &str, key_id: &str) -> u64 {
+    let lock = PROBE_GENERATIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut map = lock.lock().expect("probe generation lock");
+    let entry = map
+        .entry((scope.to_owned(), provider.to_owned(), key_id.to_owned()))
+        .or_insert(0);
+    *entry = entry.saturating_add(1);
+    *entry
+}
+
+fn current_probe_generation(scope: &str, provider: &str, key_id: &str) -> u64 {
+    PROBE_GENERATIONS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|map| {
+            map.get(&(scope.to_owned(), provider.to_owned(), key_id.to_owned()))
+                .copied()
+        })
+        .unwrap_or(0)
+}
 
 pub struct AppServerState {
     pub paths: AppPaths,
@@ -80,6 +120,27 @@ impl AppServerState {
     #[cfg(test)]
     pub fn set_revolver_timeouts(&self, upstream: Duration, stall: Duration) {
         crate::revolver::set_timeouts_for_scope(&self.paths.scope, upstream, stall);
+    }
+
+    pub fn sync_probe_budget(&self) -> Option<Duration> {
+        sync_probe_budget_for_scope(&self.paths.scope)
+    }
+
+    #[cfg(test)]
+    pub fn set_sync_probe_budget(&self, budget: Option<Duration>) {
+        let lock = SCOPE_SYNC_PROBE_BUDGET.get_or_init(|| RwLock::new(BTreeMap::new()));
+        if let Ok(mut map) = lock.write() {
+            map.insert(self.paths.scope.clone(), budget);
+        }
+    }
+
+    pub fn daily_cooldown_secs(&self) -> i64 {
+        daily_cooldown_secs_for_scope(&self.paths.scope)
+    }
+
+    #[cfg(test)]
+    pub fn set_daily_cooldown_secs(&self, secs: i64) {
+        crate::revolver::set_daily_cooldown_secs_for_scope(&self.paths.scope, secs);
     }
 }
 
@@ -222,9 +283,10 @@ struct AddKeyReq {
     skip_probe: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RefreshQuery {
     skip_probe: Option<bool>,
+    force: Option<bool>,
 }
 
 /// Splits a `[code] message` encoded error into its machine code and human message.
@@ -455,22 +517,55 @@ fn copy_selection_core(
     Ok(report)
 }
 
-async fn handle_refresh_provider(
+async fn handle_clear_key_cooldown(
     State(app): State<Arc<AppServerState>>,
-    Path(raw_provider): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<RefreshQuery>,
+    Path((raw_provider, key_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(r) = check_auth(&headers, &app.local_token) {
         return r;
     }
-    match refresh_provider_core(&app, &raw_provider, query.skip_probe.unwrap_or(false)).await {
+    match clear_key_cooldown_core(&app, &raw_provider, &key_id) {
+        Ok(val) => Json(val).into_response(),
+        Err(msg) => {
+            let status = match split_error_code(&msg).0 {
+                Some("unknown_key") => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            api_error(&app, status, &msg)
+        }
+    }
+}
+
+async fn handle_refresh_provider(
+    State(app): State<Arc<AppServerState>>,
+    Path(raw_provider): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<RefreshQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let body_opts: RefreshQuery = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        RefreshQuery::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let skip_probe = query
+        .skip_probe
+        .or(body_opts.skip_probe)
+        .unwrap_or(false);
+    let force = query.force.or(body_opts.force).unwrap_or(false);
+    match refresh_provider_core_with_force(&app, &raw_provider, skip_probe, force).await {
         Ok(summary) => Json(json!({
             "ok": true,
             "summary": summary,
             "removed_ghost_models": summary.removed_ghost_models,
             "affected_combos": summary.affected_combos,
             "affected_orchestrators": summary.affected_orchestrators,
+            "probing_in_background": summary.probing_in_background,
+            "probing_remaining": summary.probing_remaining,
         }))
         .into_response(),
         Err(msg) => api_error(&app, StatusCode::BAD_REQUEST, &msg),
@@ -984,7 +1079,7 @@ async fn handle_chat_completions(
         return r;
     }
     let (upstream_timeout, stream_stall_timeout) = app.revolver_timeouts();
-    let resp = execute_chat_completion(
+    let resp = execute_chat_completion_with_daily_cooldown(
         &app.http_client,
         app.vault.as_ref(),
         &app.state,
@@ -995,6 +1090,7 @@ async fn handle_chat_completions(
         app.keepalive_interval,
         upstream_timeout,
         stream_stall_timeout,
+        app.daily_cooldown_secs(),
     )
     .await;
     // Persist updated active slot, cooldowns, and usage counters safely after execution.
@@ -1905,6 +2001,10 @@ pub fn build_router(app: Arc<AppServerState>) -> Router {
             "/api/v1/providers/{id}/keys/{key_id}/copy-selection",
             post(handle_copy_selection),
         )
+        .route(
+            "/api/v1/providers/{id}/keys/{key_id}/clear-cooldown",
+            post(handle_clear_key_cooldown),
+        )
         .route("/api/v1/providers/{id}/refresh", post(handle_refresh_provider))
         .route("/api/v1/favorites", post(handle_favorite))
         .route("/api/v1/combos", get(handle_list_combos).post(handle_set_combo))
@@ -2000,6 +2100,9 @@ async fn prevalidate_key(
     let Some(first) = discovered.first() else {
         return Ok(false);
     };
+    let pre_timeout = app
+        .sync_probe_budget()
+        .map_or(app.probe_timeout, |b| app.probe_timeout.min(b));
     let probed = {
         let _permit = acquire_probe_permit(spec, &endpoints).await;
         probe_single_model(
@@ -2008,7 +2111,7 @@ async fn prevalidate_key(
             Some(key),
             first,
             None,
-            app.probe_timeout,
+            pre_timeout,
             &endpoints,
             &app.redactor,
         )
@@ -2101,7 +2204,7 @@ pub async fn add_key_core(
         });
     }
 
-    let summary = refresh_provider_core(app, spec.id, skip_probe).await?;
+    let summary = refresh_provider_core_with_force(app, spec.id, skip_probe, false).await?;
 
     // Safety net: the full probe may still reveal that every model rejected the key.
     let rejected_after_probe = !skip_probe
@@ -2128,7 +2231,54 @@ pub async fn add_key_core(
         "validation": validation,
         "privacy_notice": spec.privacy_notice,
         "trains_on_free_prompts": spec.trains_on_free_prompts,
+        "probing_in_background": summary.probing_in_background,
+        "probing_remaining": summary.probing_remaining,
         "summary": summary,
+    }))
+}
+
+pub fn clear_key_cooldown_core(
+    app: &AppServerState,
+    raw_provider: &str,
+    key_id: &str,
+) -> Result<Value, String> {
+    let spec = find_provider(raw_provider)?;
+    let cleared_candidates = {
+        let mut state = app.state.write().expect("state lock");
+        let Some(prov) = state.providers.get_mut(spec.id) else {
+            return Err(format!(
+                "[unknown_key] La clave '{key_id}' no existe en {}.",
+                spec.display_name
+            ));
+        };
+        let Some(rec) = prov.keys.iter_mut().find(|k| k.key_id == key_id) else {
+            return Err(format!(
+                "[unknown_key] La clave '{key_id}' no existe en {}.",
+                spec.display_name
+            ));
+        };
+        if rec.status == KeyStatus::Cooldown {
+            rec.status = KeyStatus::Active;
+        }
+        rec.cooldown_until_ms = None;
+        rec.consecutive_429s = 0;
+        rec.last_error = None;
+
+        let prefix = format!("{}/{key_id}/", spec.id);
+        let before = state.candidate_cooldowns.len();
+        state
+            .candidate_cooldowns
+            .retain(|k, _| !k.starts_with(&prefix));
+        before.saturating_sub(state.candidate_cooldowns.len())
+    };
+    bump_probe_generation(&app.paths.scope, spec.id, key_id);
+    app.persist_and_sync(None)?;
+    Ok(json!({
+        "ok": true,
+        "provider": spec.id,
+        "key_id": key_id,
+        "status": "active",
+        "cleared_candidate_cooldowns": cleared_candidates,
     }))
 }
 
@@ -2141,6 +2291,8 @@ pub fn remove_key_core(
     if key_id == LOCAL_OLLAMA_KEY_ID {
         return Err("[local_key] La conexion local de Ollama no se puede eliminar.".to_owned());
     }
+    // Invalidate any in-flight background probes for this key immediately.
+    bump_probe_generation(&app.paths.scope, spec.id, key_id);
     // Combos/orchestrators referencing this key are intentionally left intact: they report
     // `missing_api` ("Falta API") instead of being rewritten or crashing.
     let target_to_delete = {
@@ -2155,6 +2307,10 @@ pub fn remove_key_core(
         if prov.active_index >= prov.keys.len() {
             prov.active_index = 0;
         }
+        let prefix = format!("{}/{key_id}/", spec.id);
+        state
+            .candidate_cooldowns
+            .retain(|k, _| !k.starts_with(&prefix));
         removed.credential_target
     };
     if !target_to_delete.is_empty() {
@@ -2164,10 +2320,111 @@ pub fn remove_key_core(
     Ok(true)
 }
 
+fn spawn_background_probe_jobs(
+    app: &AppServerState,
+    spec: &'static crate::providers::ProviderSpec,
+    endpoints: EndpointOverrides,
+    jobs: Vec<(BackgroundProbeJob, u64)>,
+) {
+    let state_lock = app.state.clone();
+    let paths = app.paths.clone();
+    let http_client = app.http_client.clone();
+    let redactor = app.redactor.clone();
+    let probe_timeout = app.probe_timeout;
+    let daily_cooldown_secs = app.daily_cooldown_secs();
+
+    for (job, launched_gen) in jobs {
+        let state_lock = state_lock.clone();
+        let paths = paths.clone();
+        let http_client = http_client.clone();
+        let redactor = redactor.clone();
+        let endpoints = endpoints.clone();
+        tokio::spawn(async move {
+            let favorites = state_lock
+                .read()
+                .map(|g| g.favorites.clone())
+                .unwrap_or_default();
+            let opts = ProbeKeyOptions {
+                prioritized_ids: BTreeSet::new(),
+                previous_models: Vec::new(),
+                force: true,
+                sync_budget: None,
+            };
+            let outcome = probe_key_models_with_options(
+                &http_client,
+                spec,
+                Some(&job.secret),
+                &job.remaining,
+                &job.catalog_meta,
+                &favorites,
+                probe_timeout,
+                &endpoints,
+                &redactor,
+                &opts,
+            )
+            .await;
+
+            // Safely merge ONLY if the key still exists and no newer refresh/delete superseded it.
+            let (snapshot_opt, sync_opencode) = {
+                let Ok(mut guard) = state_lock.write() else {
+                    return;
+                };
+                if current_probe_generation(&paths.scope, spec.id, &job.key_id) != launched_gen {
+                    return;
+                }
+                let favs = guard.favorites.clone();
+                let Some(prov) = guard.providers.get_mut(spec.id) else {
+                    return;
+                };
+                let Some(rec) = prov.keys.iter_mut().find(|k| k.key_id == job.key_id) else {
+                    return;
+                };
+                let prev_green = rec.models.iter().filter(|m| m.status.is_green()).count();
+                for probed in outcome.models {
+                    if let Some(existing) = rec.models.iter_mut().find(|m| m.id == probed.id) {
+                        *existing = probed;
+                    } else {
+                        rec.models.push(probed);
+                    }
+                }
+                sort_models(spec.id, &mut rec.models, &favs);
+                if !outcome.key_valid {
+                    rec.status = KeyStatus::InvalidKey;
+                    rec.cooldown_until_ms = None;
+                    rec.last_error = outcome.error.map(|e| redactor.redact(&e));
+                } else if outcome.daily_quota_exhausted {
+                    rec.status = KeyStatus::Cooldown;
+                    rec.cooldown_until_ms =
+                        Some(Utc::now().timestamp_millis() + daily_cooldown_secs.max(1) * 1000);
+                    rec.last_error = outcome.error.map(|e| redactor.redact(&e));
+                }
+                let new_green = rec.models.iter().filter(|m| m.status.is_green()).count();
+                (Some(guard.clone()), new_green > prev_green)
+            };
+
+            if let Some(snapshot) = snapshot_opt {
+                let _ = paths.save_state(&snapshot);
+                if sync_opencode {
+                    let _ = sync_opencode_config(&paths, None, &snapshot);
+                }
+            }
+        });
+    }
+}
+
 pub async fn refresh_provider_core(
     app: &AppServerState,
     raw_provider: &str,
     skip_probe: bool,
+) -> Result<crate::catalog::RefreshSummary, String> {
+    refresh_provider_core_with_force(app, raw_provider, skip_probe, false).await
+}
+
+pub async fn refresh_provider_core_with_force(
+    app: &AppServerState,
+    raw_provider: &str,
+    skip_probe: bool,
+    force: bool,
 ) -> Result<crate::catalog::RefreshSummary, String> {
     let spec = find_provider(raw_provider)?;
     let endpoints = app
@@ -2176,7 +2433,7 @@ pub async fn refresh_provider_core(
         .cloned()
         .unwrap_or_default();
     let mut working_state = app.state.read().expect("state lock").clone();
-    let summary = refresh_provider_state(
+    let (summary, bg_jobs) = refresh_provider_state_with_options(
         &app.http_client,
         &app.paths,
         app.vault.as_ref(),
@@ -2187,16 +2444,20 @@ pub async fn refresh_provider_core(
         app.models_dev_url.as_deref(),
         &app.redactor,
         skip_probe,
+        force,
+        app.sync_probe_budget(),
+        app.daily_cooldown_secs(),
     )
     .await?;
 
+    let mut launched_jobs: Vec<(BackgroundProbeJob, u64)> = Vec::new();
     {
         // BUG-05 fix: surgically merge ONLY the refreshed provider and its ghost-model pruning
         // so concurrent Revolver turns (usage, last_provider/model/context_window, audit,
         // other providers and per-candidate cooldowns) are NEVER clobbered by a stale snapshot.
         let mut guard = app.state.write().expect("state lock");
         let refreshed_prov_opt = working_state.providers.remove(spec.id);
-        let live_model_ids: std::collections::BTreeSet<String> = refreshed_prov_opt
+        let mut live_model_ids: BTreeSet<String> = refreshed_prov_opt
             .as_ref()
             .map(|p| {
                 p.keys
@@ -2205,6 +2466,11 @@ pub async fn refresh_provider_core(
                     .collect()
             })
             .unwrap_or_default();
+        for job in &bg_jobs {
+            for m in &job.remaining {
+                live_model_ids.insert(m.id.clone());
+            }
+        }
         if let Some(mut refreshed_prov) = refreshed_prov_opt {
             if let Some(existing_prov) = guard.providers.get(spec.id) {
                 for existing_key in &existing_prov.keys {
@@ -2217,12 +2483,30 @@ pub async fn refresh_provider_core(
                     }
                 }
             }
+            // Bump generation for every key in this provider to supersede older background probes.
+            let mut key_gens: BTreeMap<String, u64> = BTreeMap::new();
+            for k in &refreshed_prov.keys {
+                let g = bump_probe_generation(&app.paths.scope, spec.id, &k.key_id);
+                key_gens.insert(k.key_id.clone(), g);
+            }
+            for job in bg_jobs {
+                if let Some(&generation) = key_gens.get(&job.key_id) {
+                    launched_jobs.push((job, generation));
+                }
+            }
             guard.providers.insert(spec.id.to_owned(), refreshed_prov);
+        }
+
+        if force {
+            let prov_prefix = format!("{}/", spec.id);
+            guard
+                .candidate_cooldowns
+                .retain(|k, _| !k.starts_with(&prov_prefix));
         }
 
         if !summary.offline && (summary.discovered_models > 0 || !summary.removed_models.is_empty())
         {
-            let removed_set: std::collections::BTreeSet<&str> =
+            let removed_set: BTreeSet<&str> =
                 summary.removed_models.iter().map(String::as_str).collect();
             let is_ghost_model = |model_id: &str| {
                 removed_set.contains(model_id)
@@ -2261,6 +2545,9 @@ pub async fn refresh_provider_core(
         }
     }
     app.persist_and_sync(None)?;
+    if !launched_jobs.is_empty() {
+        spawn_background_probe_jobs(app, spec, endpoints, launched_jobs);
+    }
     Ok(summary)
 }
 

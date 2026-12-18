@@ -12,7 +12,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+pub const DEFAULT_SYNC_PROBE_BUDGET: Duration = Duration::from_secs(9);
+pub const DEFAULT_DAILY_QUOTA_COOLDOWN_SECS: i64 = 6 * 3600;
+pub const PERMANENT_FAIL_CACHE_TTL_SECS: i64 = 15 * 60;
+pub const OPENROUTER_NORMAL_REFRESH_CAP: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbePolicy {
@@ -192,11 +196,48 @@ pub struct EndpointOverrides {
     pub chat_url: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ProbeKeyOptions {
+    pub prioritized_ids: BTreeSet<String>,
+    pub previous_models: Vec<ProbedModel>,
+    pub force: bool,
+    pub sync_budget: Option<Duration>,
+}
+
 #[derive(Clone, Debug)]
 pub struct KeyProbeOutcome {
     pub key_valid: bool,
+    pub daily_quota_exhausted: bool,
     pub error: Option<String>,
     pub models: Vec<ProbedModel>,
+    pub remaining_models: Vec<DiscoveredModel>,
+}
+
+/// Returns `true` when an upstream 429 body indicates a per-model quota of 0 (e.g. Google
+/// `limit: 0` / `"quotaValue": "0"`), which only disqualifies that specific model and MUST NOT
+/// put the entire API key into cooldown.
+pub fn is_model_quota_zero(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("limit: 0")
+        || lower.contains("\"quotavalue\":\"0\"")
+        || lower.contains("\"quotavalue\": \"0\"")
+        || lower.contains("cuota en 0")
+}
+
+/// Returns `true` when an upstream 429 body indicates an account/key-level daily or billing
+/// quota exhaustion (e.g. OpenRouter `free-models-per-day`, `add 10 credits`, Google
+/// `exceeded your current quota` without `limit: 0`). Always returns `false` for `ModelQuotaZero`.
+pub fn is_daily_quota_exhausted(body: &str) -> bool {
+    if is_model_quota_zero(body) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("free-models-per-day")
+        || lower.contains("add 10 credits")
+        || lower.contains("insufficient_quota")
+        || lower.contains("daily limit")
+        || lower.contains("check your plan and billing details")
+        || lower.contains("exceeded your current quota")
 }
 
 fn parse_embedded_code(val: Option<&Value>) -> Option<u16> {
@@ -212,8 +253,162 @@ fn parse_embedded_code(val: Option<&Value>) -> Option<u16> {
     })
 }
 
+fn extract_json_error_message(val: &Value) -> Option<(Option<u16>, String)> {
+    let target = val
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(val);
+    let embedded_code = parse_embedded_code(target.pointer("/error/code"))
+        .or_else(|| parse_embedded_code(target.get("code")));
+    let msg = target
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| target.get("message").and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| target.get("error").and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| target.get("detail").and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| {
+            target
+                .get("detail")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|first| {
+                    first
+                        .get("msg")
+                        .and_then(Value::as_str)
+                        .or_else(|| first.as_str())
+                })
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            target
+                .pointer("/error/type")
+                .and_then(Value::as_str)
+                .or_else(|| target.get("type").and_then(Value::as_str))
+                .map(str::to_owned)
+        })?;
+    Some((embedded_code, msg))
+}
+
+fn extract_partial_json_message(raw: &str) -> Option<String> {
+    let idx = raw.find("\"message\"")?;
+    let after_key = &raw[idx + "\"message\"".len()..];
+    let colon = after_key.find(':')?;
+    let after_colon = after_key[colon + 1..].trim_start();
+    let rest = after_colon.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            match ch {
+                'n' | 'r' | 't' => out.push(' '),
+                other => out.push(other),
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            break;
+        }
+        out.push(ch);
+    }
+    let clean = out.trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let suffix = "...";
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    format!("{}{}", s[..end].trim_end(), suffix)
+}
+
+/// Formats any upstream provider error (including multiline JSON objects or Google AI Studio
+/// JSON arrays `[{"error":{"code":429,"message":"..."}}]`) into a clean single-line summary
+/// of at most 140 UTF-8 bytes without raw JSON braces, brackets, or line breaks.
+pub fn format_concise_provider_error(status: Option<u16>, raw_body: &str) -> String {
+    let trimmed = raw_body.trim();
+    let mut embedded_code: Option<u16> = None;
+    let extracted_msg: Option<String> = if trimmed.is_empty() {
+        None
+    } else if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some((code, msg)) = extract_json_error_message(&val) {
+            embedded_code = code;
+            Some(msg)
+        } else {
+            None
+        }
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+            None
+        } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            extract_partial_json_message(trimmed)
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
+
+    let effective_code = status.or(embedded_code);
+    let cleaned = extracted_msg
+        .map(|m| {
+            m.replace(['{', '}', '[', ']'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty());
+
+    let fallback = match effective_code {
+        Some(401) => "Clave invalida",
+        Some(402) => "Requiere saldo o plan",
+        Some(403) => "Acceso denegado",
+        Some(404) => "Modelo no encontrado",
+        Some(422) => "Entrada rechazada por filtro de seguridad",
+        Some(429) => {
+            if is_model_quota_zero(trimmed) {
+                "Cuota del modelo en 0"
+            } else if is_daily_quota_exhausted(trimmed) {
+                "Cuota diaria agotada"
+            } else {
+                "Limite de tasa excedido"
+            }
+        }
+        _ => "Error del proveedor",
+    };
+
+    let reason = cleaned.as_deref().unwrap_or(fallback);
+    let combined = match effective_code {
+        Some(code) => {
+            let prefix = format!("HTTP {code}:");
+            if reason.starts_with(&prefix) {
+                reason.to_owned()
+            } else {
+                format!("HTTP {code}: {reason}")
+            }
+        }
+        None => reason.to_owned(),
+    };
+    truncate_utf8_bytes(&combined, 140)
+}
+
 pub fn extract_hidden_body_error(body: &Value) -> Option<(u16, String)> {
-    if let Some(err) = body.get("error") {
+    let target = body.as_array().and_then(|a| a.first()).unwrap_or(body);
+    if let Some(err) = target.get("error") {
         let code = parse_embedded_code(err.get("code")).unwrap_or(500);
         let msg = err
             .get("message")
@@ -233,11 +428,11 @@ pub fn extract_hidden_body_error(body: &Value) -> Option<(u16, String)> {
         };
         return Some((normalized_code, msg));
     }
-    if body.get("object").and_then(Value::as_str) == Some("error")
-        || body.get("type").and_then(Value::as_str) == Some("error")
+    if target.get("object").and_then(Value::as_str) == Some("error")
+        || target.get("type").and_then(Value::as_str) == Some("error")
     {
-        let code = parse_embedded_code(body.get("code")).unwrap_or(500);
-        let msg = body
+        let code = parse_embedded_code(target.get("code")).unwrap_or(500);
+        let msg = target
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("Upstream returned error payload")
@@ -263,34 +458,13 @@ fn extract_error_reason(body_text: &str, redactor: &SecretRedactor) -> Option<St
         return None;
     }
     let raw_msg: Option<String> = if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        val.pointer("/error/message")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| val.get("message").and_then(Value::as_str).map(str::to_owned))
-            .or_else(|| val.get("error").and_then(Value::as_str).map(str::to_owned))
-            .or_else(|| val.get("detail").and_then(Value::as_str).map(str::to_owned))
-            .or_else(|| {
-                val.get("detail")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|first| {
-                        first
-                            .get("msg")
-                            .and_then(Value::as_str)
-                            .or_else(|| first.as_str())
-                    })
-                    .map(str::to_owned)
-            })
-            .or_else(|| {
-                val.pointer("/error/type")
-                    .and_then(Value::as_str)
-                    .or_else(|| val.get("type").and_then(Value::as_str))
-                    .map(str::to_owned)
-            })
+        extract_json_error_message(&val).map(|(_, m)| m)
     } else {
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("<!doctype") || lower.starts_with("<html") {
             None
+        } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            extract_partial_json_message(trimmed)
         } else {
             trimmed
                 .lines()
@@ -365,11 +539,10 @@ pub async fn fetch_provider_models(
         .await
         .map_err(|e| redactor.redact(&format!("Error leyendo catalogo de {}: {e}", spec.display_name)))?;
     if !status.is_success() {
+        let concise = format_concise_provider_error(Some(status.as_u16()), &text);
         return Err(redactor.redact(&format!(
-            "{} devolvio HTTP {} al listar modelos: {}",
-            spec.display_name,
-            status.as_u16(),
-            text.chars().take(200).collect::<String>()
+            "{} devolvio {} al listar modelos",
+            spec.display_name, concise
         )));
     }
     let payload: Value = serde_json::from_str(&text)
@@ -386,6 +559,66 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     Some(((secs * 1000.0).ceil() as u64).clamp(1200, 3000))
 }
 
+#[derive(Clone, Debug)]
+enum ProbeAbortReason {
+    AuthError(String),
+    DailyQuotaExhausted(String),
+}
+
+fn looks_like_reasoning_model(model_id: &str, reasoning_supported: bool) -> bool {
+    if reasoning_supported {
+        return true;
+    }
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("thinking")
+        || lower.contains("reason")
+        || lower.contains("-r1")
+        || lower.contains("/r1")
+        || lower.contains("qwq")
+        || lower.contains("gemini-2.5")
+        || lower.contains("gemini-3")
+}
+
+fn build_probe_payload(
+    spec: &ProviderSpec,
+    model_id: &str,
+    reasoning_supported: bool,
+    minimize_reasoning: bool,
+) -> (Value, bool) {
+    let mut body = json!({
+        "model": model_id,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "stream": false
+    });
+    if !minimize_reasoning || !looks_like_reasoning_model(model_id, reasoning_supported) {
+        return (body, false);
+    }
+    if let Some(obj) = body.as_object_mut() {
+        match spec.id {
+            "google" => {
+                obj.insert(
+                    "extra_body".to_owned(),
+                    json!({ "google": { "thinking_config": { "thinking_budget": 0 } } }),
+                );
+                return (body, true);
+            }
+            "openrouter" => {
+                obj.insert(
+                    "reasoning".to_owned(),
+                    json!({ "effort": "low", "exclude": true }),
+                );
+                return (body, true);
+            }
+            _ => {
+                obj.insert("reasoning_effort".to_owned(), json!("low"));
+                return (body, true);
+            }
+        }
+    }
+    (body, false)
+}
+
 pub async fn probe_single_model(
     client: &Client,
     spec: &ProviderSpec,
@@ -396,14 +629,31 @@ pub async fn probe_single_model(
     overrides: &EndpointOverrides,
     redactor: &SecretRedactor,
 ) -> ProbedModel {
-    let url = effective_chat_url(spec, overrides.chat_url.as_deref());
-    let body = json!({
-        "model": model.id,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
-        "stream": false
-    });
+    probe_single_model_detailed(
+        client,
+        spec,
+        api_key,
+        model,
+        meta,
+        timeout,
+        overrides,
+        redactor,
+    )
+    .await
+    .0
+}
 
+async fn probe_single_model_detailed(
+    client: &Client,
+    spec: &ProviderSpec,
+    api_key: Option<&str>,
+    model: &DiscoveredModel,
+    meta: Option<&CatalogModelMeta>,
+    timeout: Duration,
+    overrides: &EndpointOverrides,
+    redactor: &SecretRedactor,
+) -> (ProbedModel, Option<ProbeAbortReason>) {
+    let url = effective_chat_url(spec, overrides.chat_url.as_deref());
     let now = Utc::now();
     let display_name = meta
         .and_then(|m| m.name.clone())
@@ -413,13 +663,17 @@ pub async fn probe_single_model(
     let tools_supported = meta.and_then(|m| m.tools_supported).unwrap_or(true);
     let reasoning_supported = meta.and_then(|m| m.reasoning_supported).unwrap_or(false);
 
+    let (mut body, mut used_reasoning_knob) =
+        build_probe_payload(spec, &model.id, reasoning_supported, true);
+
     let max_attempts: usize = if spec.rps_limit == Some(1) && should_enforce_pace(spec, overrides) {
         2
     } else {
         1
     };
 
-    for attempt in 0..max_attempts {
+    let mut attempt = 0usize;
+    while attempt < max_attempts {
         let started = Instant::now();
         let mut req = client
             .post(&url)
@@ -436,35 +690,41 @@ pub async fn probe_single_model(
         match send_res {
             Err(err) => {
                 if err.is_timeout() || started.elapsed() >= timeout {
-                    return ProbedModel {
+                    return (
+                        ProbedModel {
+                            id: model.id.clone(),
+                            name: display_name,
+                            status: ModelProbeStatus::Timeout,
+                            status_label: "Sin respuesta (>20s)".to_owned(),
+                            latency_ms: None,
+                            context_limit,
+                            output_limit,
+                            tools_supported,
+                            reasoning_supported,
+                            checked_at: now,
+                        },
+                        None,
+                    );
+                }
+                return (
+                    ProbedModel {
                         id: model.id.clone(),
                         name: display_name,
-                        status: ModelProbeStatus::Timeout,
-                        status_label: "Sin respuesta (>20s)".to_owned(),
+                        status: ModelProbeStatus::Error,
+                        status_label: redactor
+                            .redact(&format!("Error de red: {err}"))
+                            .chars()
+                            .take(90)
+                            .collect(),
                         latency_ms: None,
                         context_limit,
                         output_limit,
                         tools_supported,
                         reasoning_supported,
                         checked_at: now,
-                    };
-                }
-                return ProbedModel {
-                    id: model.id.clone(),
-                    name: display_name,
-                    status: ModelProbeStatus::Error,
-                    status_label: redactor
-                        .redact(&format!("Error de red: {err}"))
-                        .chars()
-                        .take(90)
-                        .collect(),
-                    latency_ms: None,
-                    context_limit,
-                    output_limit,
-                    tools_supported,
-                    reasoning_supported,
-                    checked_at: now,
-                };
+                    },
+                    None,
+                );
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
@@ -474,16 +734,42 @@ pub async fn probe_single_model(
                     None
                 };
                 let text = resp.text().await.unwrap_or_default();
+
+                // If the minimal reasoning-budget parameter caused HTTP 400, retry once cleanly
+                // without that extra parameter so strict providers still probe accurately.
+                if code == 400 && used_reasoning_knob {
+                    let (plain, _) =
+                        build_probe_payload(spec, &model.id, reasoning_supported, false);
+                    body = plain;
+                    used_reasoning_knob = false;
+                    continue;
+                }
+
+                if code == 429 && is_daily_quota_exhausted(&text) {
+                    let probed = classify_http_failure(
+                        model,
+                        display_name,
+                        code,
+                        &text,
+                        meta,
+                        redactor,
+                        now,
+                    );
+                    let concise = redactor.redact(&format_concise_provider_error(Some(429), &text));
+                    return (probed, Some(ProbeAbortReason::DailyQuotaExhausted(concise)));
+                }
+
                 if code == 429 && attempt + 1 < max_attempts {
                     let wait_ms = retry_ms.unwrap_or(1500);
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    attempt += 1;
                     continue;
                 }
                 if (200..300).contains(&code) {
                     if let Ok(parsed) = serde_json::from_str::<Value>(&text)
                         && let Some((hidden_code, msg)) = extract_hidden_body_error(&parsed)
                     {
-                        return classify_http_failure(
+                        let probed = classify_http_failure(
                             model,
                             display_name,
                             hidden_code,
@@ -492,26 +778,47 @@ pub async fn probe_single_model(
                             redactor,
                             now,
                         );
+                        let abort = if probed.status == ModelProbeStatus::AuthError {
+                            Some(ProbeAbortReason::AuthError(probed.status_label.clone()))
+                        } else if hidden_code == 429 && is_daily_quota_exhausted(&msg) {
+                            let concise =
+                                redactor.redact(&format_concise_provider_error(Some(429), &msg));
+                            Some(ProbeAbortReason::DailyQuotaExhausted(concise))
+                        } else {
+                            None
+                        };
+                        return (probed, abort);
                     }
-                    return ProbedModel {
-                        id: model.id.clone(),
-                        name: display_name,
-                        status: ModelProbeStatus::Ok,
-                        status_label: format!("{:.1}s", (elapsed_ms as f64) / 1000.0),
-                        latency_ms: Some(elapsed_ms),
-                        context_limit,
-                        output_limit,
-                        tools_supported,
-                        reasoning_supported,
-                        checked_at: now,
-                    };
+                    return (
+                        ProbedModel {
+                            id: model.id.clone(),
+                            name: display_name,
+                            status: ModelProbeStatus::Ok,
+                            status_label: format!("{:.1}s", (elapsed_ms as f64) / 1000.0),
+                            latency_ms: Some(elapsed_ms),
+                            context_limit,
+                            output_limit,
+                            tools_supported,
+                            reasoning_supported,
+                            checked_at: now,
+                        },
+                        None,
+                    );
                 }
-                return classify_http_failure(model, display_name, code, &text, meta, redactor, now);
+                let probed =
+                    classify_http_failure(model, display_name, code, &text, meta, redactor, now);
+                let abort = if probed.status == ModelProbeStatus::AuthError {
+                    Some(ProbeAbortReason::AuthError(probed.status_label.clone()))
+                } else {
+                    None
+                };
+                return (probed, abort);
             }
         }
     }
 
-    classify_http_failure(model, display_name, 429, "", meta, redactor, now)
+    let probed = classify_http_failure(model, display_name, 429, "", meta, redactor, now);
+    (probed, None)
 }
 
 pub(crate) fn classify_http_failure(
@@ -556,7 +863,7 @@ pub(crate) fn classify_http_failure(
             }
         }
         429 => {
-            if lower.contains("limit: 0") || lower.contains("billing required") {
+            if is_model_quota_zero(body_text) || lower.contains("billing required") {
                 (
                     ModelProbeStatus::Unavailable,
                     format_http_label(429, detail.as_deref(), Some("Cuota en 0")),
@@ -587,6 +894,20 @@ pub(crate) fn classify_http_failure(
     }
 }
 
+fn is_cached_permanent_failure(prev: &ProbedModel, now: chrono::DateTime<Utc>) -> bool {
+    if prev.status != ModelProbeStatus::Error && prev.status != ModelProbeStatus::Unavailable {
+        return false;
+    }
+    let is_404_or_400 =
+        prev.status_label.starts_with("HTTP 404") || prev.status_label.starts_with("HTTP 400");
+    if !is_404_or_400 {
+        return false;
+    }
+    let age_secs = (now - prev.checked_at).num_seconds();
+    (0..PERMANENT_FAIL_CACHE_TTL_SECS).contains(&age_secs)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn probe_key_models(
     client: &Client,
     spec: &'static ProviderSpec,
@@ -598,6 +919,40 @@ pub async fn probe_key_models(
     overrides: &EndpointOverrides,
     redactor: &SecretRedactor,
 ) -> KeyProbeOutcome {
+    let opts = ProbeKeyOptions {
+        prioritized_ids: BTreeSet::new(),
+        previous_models: Vec::new(),
+        force: true,
+        sync_budget: None,
+    };
+    probe_key_models_with_options(
+        client,
+        spec,
+        api_key,
+        discovered,
+        catalog_meta,
+        favorites,
+        timeout,
+        overrides,
+        redactor,
+        &opts,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_key_models_with_options(
+    client: &Client,
+    spec: &'static ProviderSpec,
+    api_key: Option<&str>,
+    discovered: &[DiscoveredModel],
+    catalog_meta: &BTreeMap<String, CatalogModelMeta>,
+    favorites: &BTreeSet<String>,
+    timeout: Duration,
+    overrides: &EndpointOverrides,
+    redactor: &SecretRedactor,
+    opts: &ProbeKeyOptions,
+) -> KeyProbeOutcome {
     let chat_candidates: Vec<DiscoveredModel> = discovered
         .iter()
         .filter(|m| !is_non_chat_model(&m.id))
@@ -606,24 +961,100 @@ pub async fn probe_key_models(
     if chat_candidates.is_empty() {
         return KeyProbeOutcome {
             key_valid: true,
+            daily_quota_exhausted: false,
             error: None,
             models: Vec::new(),
+            remaining_models: Vec::new(),
+        };
+    }
+
+    let now = Utc::now();
+    let prev_map: BTreeMap<&str, &ProbedModel> = opts
+        .previous_models
+        .iter()
+        .map(|m| (m.id.as_str(), m))
+        .collect();
+
+    let mut cached_results: Vec<ProbedModel> = Vec::new();
+    let mut to_probe_ranked: Vec<(u8, u64, usize, DiscoveredModel)> = Vec::new();
+
+    for (orig_idx, model) in chat_candidates.into_iter().enumerate() {
+        if !opts.force
+            && let Some(prev) = prev_map.get(model.id.as_str())
+            && is_cached_permanent_failure(prev, now)
+        {
+            cached_results.push((*prev).clone());
+            continue;
+        }
+        let canonical = format!("{}/{}", spec.id, model.id);
+        let is_prioritized =
+            opts.prioritized_ids.contains(&model.id) || favorites.contains(&canonical);
+        let prev = prev_map.get(model.id.as_str()).copied();
+        let reasoning = catalog_meta
+            .get(&model.id)
+            .and_then(|m| m.reasoning_supported)
+            .unwrap_or(false);
+        let (bucket, tie_latency) = if is_prioritized {
+            (0u8, prev.and_then(|p| p.latency_ms).unwrap_or(0))
+        } else if let Some(p) = prev {
+            if p.status.is_green() {
+                (1u8, p.latency_ms.unwrap_or(u64::MAX))
+            } else {
+                (3u8, u64::MAX)
+            }
+        } else if looks_like_reasoning_model(&model.id, reasoning) {
+            (2u8, 1)
+        } else {
+            (2u8, 0)
+        };
+        to_probe_ranked.push((bucket, tie_latency, orig_idx, model));
+    }
+
+    to_probe_ranked.sort_by_key(|(bucket, lat, orig_idx, _)| (*bucket, *lat, *orig_idx));
+
+    // For OpenRouter normal refresh (`force == false`), cap probing to at most
+    // `OPENROUTER_NORMAL_REFRESH_CAP` prioritized models so daily free quota is preserved.
+    let mut to_probe: Vec<DiscoveredModel> = Vec::with_capacity(to_probe_ranked.len());
+    if spec.id == "openrouter" && !opts.force {
+        for (bucket, _, _, model) in to_probe_ranked {
+            if bucket == 0 || to_probe.len() < OPENROUTER_NORMAL_REFRESH_CAP {
+                to_probe.push(model);
+            } else if let Some(prev) = prev_map.get(model.id.as_str()) {
+                cached_results.push((*prev).clone());
+            }
+        }
+    } else {
+        to_probe.extend(to_probe_ranked.into_iter().map(|(_, _, _, m)| m));
+    }
+
+    if to_probe.is_empty() {
+        crate::state::sort_models(spec.id, &mut cached_results, favorites);
+        return KeyProbeOutcome {
+            key_valid: true,
+            daily_quota_exhausted: false,
+            error: None,
+            models: cached_results,
+            remaining_models: Vec::new(),
         };
     }
 
     let limiter = limiter_for_provider(spec);
     let enforce_pace = should_enforce_pace(spec, overrides);
+    let budget_deadline = opts.sync_budget.map(|d| Instant::now() + d);
 
-    // Probe the first candidate sequentially to fail fast on 401/403 invalid API keys.
-    let first = &chat_candidates[0];
-    let first_res = {
+    let mut results = cached_results;
+    let mut completed = vec![false; to_probe.len()];
+
+    // Probe the first candidate sequentially to fail fast on 401/403 or daily quota exhaustion,
+    // bounded by `sync_budget` when configured so refresh/add_key never blocks past its budget.
+    let first_fut = async {
         let _permit = limiter.acquire(enforce_pace).await;
-        probe_single_model(
+        probe_single_model_detailed(
             client,
             spec,
             api_key,
-            first,
-            catalog_meta.get(&first.id),
+            &to_probe[0],
+            catalog_meta.get(&to_probe[0].id),
             timeout,
             overrides,
             redactor,
@@ -631,49 +1062,108 @@ pub async fn probe_key_models(
         .await
     };
 
-    if first_res.status == ModelProbeStatus::AuthError {
-        let auth_label = first_res.status_label.clone();
-        let mut results = vec![first_res];
-        let now = Utc::now();
-        for model in &chat_candidates[1..] {
-            let meta = catalog_meta.get(&model.id);
-            results.push(ProbedModel {
-                id: model.id.clone(),
-                name: meta.and_then(|m| m.name.clone()).unwrap_or_else(|| model.name.clone()),
-                status: ModelProbeStatus::AuthError,
-                status_label: auth_label.clone(),
-                latency_ms: None,
-                context_limit: meta.and_then(|m| m.context_limit),
-                output_limit: meta.and_then(|m| m.output_limit),
-                tools_supported: meta.and_then(|m| m.tools_supported).unwrap_or(true),
-                reasoning_supported: meta.and_then(|m| m.reasoning_supported).unwrap_or(false),
-                checked_at: now,
-            });
+    let first_outcome = match budget_deadline {
+        Some(deadline) => {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            tokio::time::timeout(rem, first_fut).await.ok()
+        }
+        None => Some(first_fut.await),
+    };
+
+    let Some((first_res, first_abort)) = first_outcome else {
+        // Even the first model exceeded the synchronous budget: defer all models to background.
+        for model in &to_probe {
+            if let Some(prev) = prev_map.get(model.id.as_str()) {
+                results.push((*prev).clone());
+            }
         }
         crate::state::sort_models(spec.id, &mut results, favorites);
         return KeyProbeOutcome {
-            key_valid: false,
-            error: Some(format!("Clave API rechazada ({auth_label}).")),
+            key_valid: true,
+            daily_quota_exhausted: false,
+            error: None,
             models: results,
+            remaining_models: to_probe,
         };
+    };
+
+    completed[0] = true;
+    match first_abort {
+        Some(ProbeAbortReason::AuthError(auth_label)) => {
+            results.push(first_res);
+            let now = Utc::now();
+            for model in &to_probe[1..] {
+                let meta = catalog_meta.get(&model.id);
+                results.push(ProbedModel {
+                    id: model.id.clone(),
+                    name: meta
+                        .and_then(|m| m.name.clone())
+                        .unwrap_or_else(|| model.name.clone()),
+                    status: ModelProbeStatus::AuthError,
+                    status_label: auth_label.clone(),
+                    latency_ms: None,
+                    context_limit: meta.and_then(|m| m.context_limit),
+                    output_limit: meta.and_then(|m| m.output_limit),
+                    tools_supported: meta.and_then(|m| m.tools_supported).unwrap_or(true),
+                    reasoning_supported: meta.and_then(|m| m.reasoning_supported).unwrap_or(false),
+                    checked_at: now,
+                });
+            }
+            crate::state::sort_models(spec.id, &mut results, favorites);
+            return KeyProbeOutcome {
+                key_valid: false,
+                daily_quota_exhausted: false,
+                error: Some(redactor.redact(&format!("Clave API rechazada ({auth_label})."))),
+                models: results,
+                remaining_models: Vec::new(),
+            };
+        }
+        Some(ProbeAbortReason::DailyQuotaExhausted(concise_err)) => {
+            results.push(first_res);
+            for model in &to_probe[1..] {
+                if let Some(prev) = prev_map.get(model.id.as_str()) {
+                    results.push((*prev).clone());
+                }
+            }
+            crate::state::sort_models(spec.id, &mut results, favorites);
+            return KeyProbeOutcome {
+                key_valid: true,
+                daily_quota_exhausted: true,
+                error: Some(redactor.redact(&concise_err)),
+                models: results,
+                remaining_models: Vec::new(),
+            };
+        }
+        None => {
+            results.push(first_res);
+        }
     }
 
-    let mut results = vec![first_res];
-    let mut handles = Vec::new();
-    for model in chat_candidates.into_iter().skip(1) {
+    let max_in_flight = probe_policy_for(spec).max_concurrency.max(1);
+    let mut next_idx = 1usize;
+    let mut join_set: tokio::task::JoinSet<(usize, ProbedModel, Option<ProbeAbortReason>)> =
+        tokio::task::JoinSet::new();
+
+    let spawn_one = |idx: usize,
+                     model: DiscoveredModel,
+                     join_set: &mut tokio::task::JoinSet<(
+        usize,
+        ProbedModel,
+        Option<ProbeAbortReason>,
+    )>| {
         let limiter = limiter.clone();
         let client = client.clone();
         let meta = catalog_meta.get(&model.id).cloned();
         let overrides = overrides.clone();
         let key_owned = api_key.map(str::to_owned);
         let known_secrets: Vec<String> = key_owned.iter().cloned().collect();
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             let _permit = limiter.acquire(enforce_pace).await;
             let local_redactor = SecretRedactor::new();
             for s in &known_secrets {
                 local_redactor.register(s);
             }
-            probe_single_model(
+            let (probed, abort) = probe_single_model_detailed(
                 &client,
                 spec,
                 key_owned.as_deref(),
@@ -683,30 +1173,122 @@ pub async fn probe_key_models(
                 &overrides,
                 &local_redactor,
             )
-            .await
-        }));
+            .await;
+            (idx, probed, abort)
+        });
+    };
+
+    while next_idx < to_probe.len() && join_set.len() < max_in_flight {
+        if budget_deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        spawn_one(next_idx, to_probe[next_idx].clone(), &mut join_set);
+        next_idx += 1;
     }
 
-    for h in handles {
-        if let Ok(item) = h.await {
-            results.push(item);
+    let mut aborted_auth: Option<String> = None;
+    let mut aborted_daily: Option<String> = None;
+
+    while !join_set.is_empty() {
+        let next_item = match budget_deadline {
+            Some(deadline) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    join_set.abort_all();
+                    break;
+                }
+                match tokio::time::timeout(rem, join_set.join_next()).await {
+                    Ok(opt) => opt,
+                    Err(_) => {
+                        join_set.abort_all();
+                        break;
+                    }
+                }
+            }
+            None => join_set.join_next().await,
+        };
+
+        let Some(joined) = next_item else {
+            break;
+        };
+        let Ok((idx, probed, abort)) = joined else {
+            continue;
+        };
+        completed[idx] = true;
+        results.push(probed);
+
+        if let Some(reason) = abort {
+            join_set.abort_all();
+            match reason {
+                ProbeAbortReason::AuthError(msg) => aborted_auth = Some(msg),
+                ProbeAbortReason::DailyQuotaExhausted(msg) => aborted_daily = Some(msg),
+            }
+            break;
+        }
+
+        if next_idx < to_probe.len() && budget_deadline.is_none_or(|d| Instant::now() < d) {
+            spawn_one(next_idx, to_probe[next_idx].clone(), &mut join_set);
+            next_idx += 1;
         }
     }
 
-    let any_auth_error = results
-        .iter()
-        .all(|m| m.status == ModelProbeStatus::AuthError);
+    if let Some(auth_label) = aborted_auth {
+        crate::state::sort_models(spec.id, &mut results, favorites);
+        return KeyProbeOutcome {
+            key_valid: false,
+            daily_quota_exhausted: false,
+            error: Some(redactor.redact(&format!("Clave API rechazada ({auth_label})."))),
+            models: results,
+            remaining_models: Vec::new(),
+        };
+    }
+
+    if let Some(concise_err) = aborted_daily {
+        for (idx, model) in to_probe.iter().enumerate() {
+            if !completed[idx]
+                && let Some(prev) = prev_map.get(model.id.as_str())
+            {
+                results.push((*prev).clone());
+            }
+        }
+        crate::state::sort_models(spec.id, &mut results, favorites);
+        return KeyProbeOutcome {
+            key_valid: true,
+            daily_quota_exhausted: true,
+            error: Some(redactor.redact(&concise_err)),
+            models: results,
+            remaining_models: Vec::new(),
+        };
+    }
+
+    let mut remaining_models: Vec<DiscoveredModel> = Vec::new();
+    for (idx, model) in to_probe.into_iter().enumerate() {
+        if !completed[idx] {
+            if let Some(prev) = prev_map.get(model.id.as_str()) {
+                results.push((*prev).clone());
+            }
+            remaining_models.push(model);
+        }
+    }
+
+    let all_auth_error = !results.is_empty()
+        && remaining_models.is_empty()
+        && results
+            .iter()
+            .all(|m| m.status == ModelProbeStatus::AuthError);
     crate::state::sort_models(spec.id, &mut results, favorites);
     KeyProbeOutcome {
-        key_valid: !any_auth_error,
-        error: any_auth_error.then(|| {
+        key_valid: !all_auth_error,
+        daily_quota_exhausted: false,
+        error: all_auth_error.then(|| {
             let reason = results
                 .first()
                 .map(|m| m.status_label.as_str())
                 .unwrap_or("HTTP 401/403");
-            format!("Clave API rechazada ({reason}).")
+            redactor.redact(&format!("Clave API rechazada ({reason})."))
         }),
         models: results,
+        remaining_models,
     }
 }
 

@@ -274,6 +274,12 @@ pub fn is_non_chat_model(id: &str) -> bool {
         "tts",
         "whisper",
         "guard",
+        "lyria",
+        "computer-use",
+        "antigravity",
+        "gliner",
+        "starcoder2",
+        "ising-calibration",
     ];
     NON_CHAT_PATTERNS.iter().any(|pat| lower.contains(pat))
 }

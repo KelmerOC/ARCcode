@@ -1,5 +1,9 @@
 use crate::orchestration::{orchestrator_status, resolve_key_records};
-use crate::prober::{EndpointOverrides, extract_hidden_body_error, should_enforce_pace};
+use crate::prober::{
+    DEFAULT_DAILY_QUOTA_COOLDOWN_SECS, EndpointOverrides, extract_hidden_body_error,
+    format_concise_provider_error, is_daily_quota_exhausted, is_model_quota_zero,
+    should_enforce_pace,
+};
 use crate::providers::{ProviderSpec, effective_chat_url, find_provider, normalize_provider_id};
 use crate::redact::SecretRedactor;
 use crate::state::{
@@ -48,6 +52,25 @@ pub fn set_timeouts_for_scope(scope: &str, upstream: Duration, stall: Duration) 
     }
 }
 
+static SCOPE_DAILY_COOLDOWN_SECS: OnceLock<RwLock<BTreeMap<String, i64>>> = OnceLock::new();
+
+/// Returns the daily-quota cooldown duration in seconds for a router `scope` (default 6h = 21600s).
+pub fn daily_cooldown_secs_for_scope(scope: &str) -> i64 {
+    SCOPE_DAILY_COOLDOWN_SECS
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .and_then(|map| map.get(scope).copied())
+        .unwrap_or(DEFAULT_DAILY_QUOTA_COOLDOWN_SECS)
+}
+
+#[cfg(test)]
+pub fn set_daily_cooldown_secs_for_scope(scope: &str, secs: i64) {
+    let lock = SCOPE_DAILY_COOLDOWN_SECS.get_or_init(|| RwLock::new(BTreeMap::new()));
+    if let Ok(mut map) = lock.write() {
+        map.insert(scope.to_owned(), secs.max(1));
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct RouteExecution {
@@ -84,6 +107,7 @@ enum AttemptOutcome {
     RotateKey {
         reason: String,
         kind: FailureKind,
+        http_status: Option<u16>,
         retry_after_secs: Option<i64>,
     },
 }
@@ -92,6 +116,13 @@ enum AttemptOutcome {
 enum FailureKind {
     InvalidKey,
     RateLimited,
+    /// Per-model quota of 0 (`limit: 0` / `"quotaValue": "0"`):
+    /// applies long cooldown ONLY to `(provider, key_id, model)` so sibling models on the same key stay Active.
+    ModelQuotaZero,
+    /// Account/key-level daily or billing quota exhaustion (`free-models-per-day`, `add 10 credits`,
+    /// `exceeded your current quota` without `limit: 0`):
+    /// applies long cooldown to the entire API key and skips remaining models on that key in this turn.
+    DailyQuotaExhausted,
     Transient,
     /// Timeout, stream stall, or premature SSE drop without finish_reason:
     /// penalizes only `(provider, key_id, model)` so sibling models on the same API key stay ready.
@@ -101,12 +132,42 @@ enum FailureKind {
     ContentSafetyRejected,
 }
 
+impl FailureKind {
+    fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            FailureKind::ContentSafetyRejected
+                | FailureKind::DailyQuotaExhausted
+                | FailureKind::ModelQuotaZero
+                | FailureKind::InvalidKey
+        )
+    }
+}
+
 fn is_content_safety_rejection(code: u16, body: &str) -> bool {
     if code == 422 {
         return true;
     }
     let lower = body.to_ascii_lowercase();
     lower.contains("content safety screening") || lower.contains("input rejected")
+}
+
+fn classify_upstream_failure_kind(code: u16, body: &str) -> FailureKind {
+    if is_content_safety_rejection(code, body) {
+        FailureKind::ContentSafetyRejected
+    } else if code == 401 || code == 403 {
+        FailureKind::InvalidKey
+    } else if code == 429 {
+        if is_model_quota_zero(body) {
+            FailureKind::ModelQuotaZero
+        } else if is_daily_quota_exhausted(body) {
+            FailureKind::DailyQuotaExhausted
+        } else {
+            FailureKind::RateLimited
+        }
+    } else {
+        FailureKind::Transient
+    }
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<i64> {
@@ -352,6 +413,35 @@ fn candidate_cooldown_until(
         .filter(|&until| until > now_ms)
 }
 
+fn apply_fixed_candidate_cooldown_in_state(
+    state: &mut RouterState,
+    provider_id: &str,
+    key_id: &str,
+    model_id: &str,
+    secs: i64,
+    reason: &str,
+    redactor: &SecretRedactor,
+    now_ms: i64,
+) {
+    state
+        .candidate_cooldowns
+        .retain(|_, v| v.cooldown_until_ms > now_ms);
+    let key = candidate_cooldown_key(provider_id, key_id, model_id);
+    let prev_failures = state
+        .candidate_cooldowns
+        .get(&key)
+        .map(|c| c.consecutive_failures)
+        .unwrap_or(0);
+    state.candidate_cooldowns.insert(
+        key,
+        CandidateCooldown {
+            cooldown_until_ms: now_ms + secs.max(1) * 1000,
+            consecutive_failures: prev_failures.saturating_add(1),
+            last_reason: Some(redactor.redact(reason)),
+        },
+    );
+}
+
 pub fn apply_candidate_cooldown_in_state(
     state: &mut RouterState,
     provider_id: &str,
@@ -483,6 +573,7 @@ pub fn apply_bounded_cooldown(
     (next_count, now_ms + secs * 1000)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_key_failure_in_state(
     state: &mut RouterState,
     provider_id: &str,
@@ -490,11 +581,25 @@ fn update_key_failure_in_state(
     model_id: &str,
     kind: FailureKind,
     retry_after_secs: Option<i64>,
+    daily_cooldown_secs: i64,
     reason: &str,
     redactor: &SecretRedactor,
     now_ms: i64,
 ) {
     if kind == FailureKind::ContentSafetyRejected {
+        return;
+    }
+    if kind == FailureKind::ModelQuotaZero {
+        apply_fixed_candidate_cooldown_in_state(
+            state,
+            provider_id,
+            key_id,
+            model_id,
+            daily_cooldown_secs,
+            reason,
+            redactor,
+            now_ms,
+        );
         return;
     }
     if kind == FailureKind::ModelTimeoutOrCut {
@@ -532,6 +637,10 @@ fn update_key_failure_in_state(
             rec.status = KeyStatus::InvalidKey;
             rec.cooldown_until_ms = None;
         }
+        FailureKind::DailyQuotaExhausted => {
+            rec.status = KeyStatus::Cooldown;
+            rec.cooldown_until_ms = Some(now_ms + daily_cooldown_secs.max(1) * 1000);
+        }
         FailureKind::RateLimited => {
             let (next_count, until_ms) =
                 apply_bounded_cooldown(rec.consecutive_429s, retry_after_secs, now_ms);
@@ -543,7 +652,9 @@ fn update_key_failure_in_state(
             rec.status = KeyStatus::Cooldown;
             rec.cooldown_until_ms = Some(now_ms + 15_000);
         }
-        FailureKind::ModelTimeoutOrCut | FailureKind::ContentSafetyRejected => unreachable!(),
+        FailureKind::ModelQuotaZero
+        | FailureKind::ModelTimeoutOrCut
+        | FailureKind::ContentSafetyRejected => unreachable!(),
     }
     if len > 1 {
         prov.active_index = (pos + 1) % len;
@@ -828,6 +939,7 @@ async fn try_upstream_once(
             return AttemptOutcome::RotateKey {
                 reason: redactor.redact(&format!("Error de red upstream: {e}")),
                 kind,
+                http_status: None,
                 retry_after_secs: None,
             };
         }
@@ -838,6 +950,7 @@ async fn try_upstream_once(
                     upstream_timeout.as_secs()
                 ),
                 kind: FailureKind::ModelTimeoutOrCut,
+                http_status: None,
                 retry_after_secs: None,
             };
         }
@@ -854,21 +967,12 @@ async fn try_upstream_once(
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        let kind = if is_content_safety_rejection(code, &err_body) {
-            FailureKind::ContentSafetyRejected
-        } else if code == 401 || code == 403 {
-            FailureKind::InvalidKey
-        } else if code == 429 {
-            FailureKind::RateLimited
-        } else {
-            FailureKind::Transient
-        };
+        let kind = classify_upstream_failure_kind(code, &err_body);
+        let concise = redactor.redact(&format_concise_provider_error(Some(code), &err_body));
         return AttemptOutcome::RotateKey {
-            reason: redactor.redact(&format!(
-                "HTTP {code}: {}",
-                err_body.chars().take(180).collect::<String>()
-            )),
+            reason: concise,
             kind,
+            http_status: Some(code),
             retry_after_secs: retry_after,
         };
     }
@@ -890,6 +994,7 @@ async fn try_upstream_once(
                         upstream_timeout.as_secs()
                     ),
                     kind: FailureKind::ModelTimeoutOrCut,
+                    http_status: None,
                     retry_after_secs: None,
                 };
             }
@@ -902,22 +1007,17 @@ async fn try_upstream_once(
                     for line in text.lines() {
                         let data_line = line.trim().strip_prefix("data:").map(str::trim);
                         let candidate = data_line.unwrap_or(line.trim());
-                        if candidate.starts_with('{')
+                        if (candidate.starts_with('{') || candidate.starts_with('['))
                             && let Ok(val) = serde_json::from_str::<Value>(candidate)
                             && let Some((code, msg)) = extract_hidden_body_error(&val)
                         {
-                            let kind = if is_content_safety_rejection(code, &msg) {
-                                FailureKind::ContentSafetyRejected
-                            } else if code == 401 || code == 403 {
-                                FailureKind::InvalidKey
-                            } else if code == 429 {
-                                FailureKind::RateLimited
-                            } else {
-                                FailureKind::Transient
-                            };
+                            let kind = classify_upstream_failure_kind(code, &msg);
+                            let concise = redactor
+                                .redact(&format_concise_provider_error(Some(code), &msg));
                             return AttemptOutcome::RotateKey {
-                                reason: redactor.redact(&msg),
+                                reason: concise,
                                 kind,
+                                http_status: Some(code),
                                 retry_after_secs: retry_after,
                             };
                         }
@@ -952,6 +1052,7 @@ async fn try_upstream_once(
                         reason: "Stream SSE cerrado prematuramente sin finish_reason ni contenido util."
                             .to_owned(),
                         kind: FailureKind::ModelTimeoutOrCut,
+                        http_status: None,
                         retry_after_secs: None,
                     };
                 }
@@ -959,6 +1060,7 @@ async fn try_upstream_once(
                     return AttemptOutcome::RotateKey {
                         reason: redactor.redact(&format!("Error leyendo stream: {e}")),
                         kind: FailureKind::ModelTimeoutOrCut,
+                        http_status: None,
                         retry_after_secs: None,
                     };
                 }
@@ -969,6 +1071,7 @@ async fn try_upstream_once(
                             upstream_timeout.as_secs()
                         ),
                         kind: FailureKind::ModelTimeoutOrCut,
+                        http_status: None,
                         retry_after_secs: None,
                     };
                 }
@@ -987,6 +1090,7 @@ async fn try_upstream_once(
                 return AttemptOutcome::RotateKey {
                     reason: redactor.redact(&format!("Error leyendo respuesta JSON: {e}")),
                     kind,
+                    http_status: None,
                     retry_after_secs: None,
                 };
             }
@@ -997,24 +1101,19 @@ async fn try_upstream_once(
                         upstream_timeout.as_secs()
                     ),
                     kind: FailureKind::ModelTimeoutOrCut,
+                    http_status: None,
                     retry_after_secs: None,
                 };
             }
         };
         if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
             if let Some((code, msg)) = extract_hidden_body_error(&parsed) {
-                let kind = if is_content_safety_rejection(code, &msg) {
-                    FailureKind::ContentSafetyRejected
-                } else if code == 401 || code == 403 {
-                    FailureKind::InvalidKey
-                } else if code == 429 {
-                    FailureKind::RateLimited
-                } else {
-                    FailureKind::Transient
-                };
+                let kind = classify_upstream_failure_kind(code, &msg);
+                let concise = redactor.redact(&format_concise_provider_error(Some(code), &msg));
                 return AttemptOutcome::RotateKey {
-                    reason: redactor.redact(&msg),
+                    reason: concise,
                     kind,
+                    http_status: Some(code),
                     retry_after_secs: retry_after,
                 };
             }
@@ -1225,6 +1324,64 @@ fn record_failure_audit(
     }
 }
 
+struct ProviderFailureSummary {
+    provider: String,
+    kind: FailureKind,
+    status: Option<u16>,
+    reason: String,
+}
+
+fn short_failure_tag(kind: FailureKind, reason: &str) -> &'static str {
+    match kind {
+        FailureKind::ContentSafetyRejected => "filtro de seguridad",
+        FailureKind::DailyQuotaExhausted => {
+            if reason.to_ascii_lowercase().contains("free-models-per-day") {
+                "limite diario gratuito agotado"
+            } else {
+                "cuota diaria agotada"
+            }
+        }
+        FailureKind::ModelQuotaZero => "cuota del modelo en 0",
+        FailureKind::InvalidKey => "clave rechazada",
+        FailureKind::RateLimited => "limite de tasa temporal",
+        FailureKind::ModelTimeoutOrCut => "timeout o corte de stream",
+        FailureKind::Transient => "error temporal del proveedor",
+    }
+}
+
+fn record_provider_failure(
+    list: &mut Vec<ProviderFailureSummary>,
+    provider: &str,
+    kind: FailureKind,
+    status: Option<u16>,
+    reason: &str,
+) {
+    if list.iter().any(|f| f.provider == provider) {
+        return;
+    }
+    list.push(ProviderFailureSummary {
+        provider: provider.to_owned(),
+        kind,
+        status,
+        reason: reason.to_owned(),
+    });
+}
+
+fn format_consolidated_provider_failures(failures: &[ProviderFailureSummary]) -> String {
+    let parts: Vec<String> = failures
+        .iter()
+        .map(|f| {
+            let tag = short_failure_tag(f.kind, &f.reason);
+            match f.status {
+                Some(code) => format!("{}: HTTP {code} ({tag})", f.provider),
+                None => format!("{}: ({tag})", f.provider),
+            }
+        })
+        .collect();
+    format!("Todos los proveedores fallaron — {}.", parts.join(" · "))
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn execute_chat_completion(
     client: &Client,
     vault: &dyn VaultBackend,
@@ -1236,6 +1393,36 @@ pub async fn execute_chat_completion(
     keepalive_interval: Duration,
     upstream_timeout: Duration,
     stream_stall_timeout: Duration,
+) -> Response {
+    execute_chat_completion_with_daily_cooldown(
+        client,
+        vault,
+        state_lock,
+        overrides_by_provider,
+        redactor,
+        headers,
+        payload,
+        keepalive_interval,
+        upstream_timeout,
+        stream_stall_timeout,
+        DEFAULT_DAILY_QUOTA_COOLDOWN_SECS,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_chat_completion_with_daily_cooldown(
+    client: &Client,
+    vault: &dyn VaultBackend,
+    state_lock: &Arc<RwLock<RouterState>>,
+    overrides_by_provider: &BTreeMap<String, EndpointOverrides>,
+    redactor: &Arc<SecretRedactor>,
+    headers: &HeaderMap,
+    payload: Value,
+    keepalive_interval: Duration,
+    upstream_timeout: Duration,
+    stream_stall_timeout: Duration,
+    daily_cooldown_secs: i64,
 ) -> Response {
     let started = Instant::now();
     let header_str = |name: &str| -> Option<String> {
@@ -1361,11 +1548,15 @@ pub async fn execute_chat_completion(
     let mut last_error = "No hay claves activas disponibles para el proveedor.".to_owned();
     let mut saw_failure = false;
     let mut all_rate_limited = true;
-    let mut all_content_safety = true;
+    let mut saw_transient_failure = false;
+    let mut saw_content_safety = false;
+    let mut saw_quota_exhausted = false;
+    let mut provider_failures: Vec<ProviderFailureSummary> = Vec::new();
     let mut last_provider = String::new();
     let mut last_model = String::new();
     let mut local_offline = false;
     let mut skipped_providers: HashSet<String> = HashSet::new();
+    let mut skipped_keys: HashSet<(String, String)> = HashSet::new();
 
     // Pass 1: try all non-cooling (target, key) candidates across the entire chain first so a
     // cooling model on a shared key (e.g. OpenRouter free model timeout) rotates cleanly to sibling
@@ -1413,6 +1604,11 @@ pub async fn execute_chat_completion(
                 .filter(|(idx, _)| *idx == model_idx)
                 .map(|(_, k)| k.clone())
                 .collect();
+            for (sp, sk) in &skipped_keys {
+                if sp == &prov_id {
+                    attempted_keys.insert(sk.clone());
+                }
+            }
             let mut tried_this_target = false;
 
             loop {
@@ -1504,23 +1700,37 @@ pub async fn execute_chat_completion(
                                 &target.model,
                                 FailureKind::InvalidKey,
                                 None,
+                                daily_cooldown_secs,
                                 "Clave ausente en Windows Credential Manager.",
                                 redactor,
                                 now_ms,
                             );
                             last_error = "Clave ausente en Windows Credential Manager.".to_owned();
+                            record_provider_failure(
+                                &mut provider_failures,
+                                &prov_id,
+                                FailureKind::InvalidKey,
+                                Some(401),
+                                &last_error,
+                            );
                             rotations += 1;
                             saw_failure = true;
                             all_rate_limited = false;
-                            all_content_safety = false;
                             continue;
                         }
                         Err(e) => {
                             last_error = redactor.redact(&e);
+                            record_provider_failure(
+                                &mut provider_failures,
+                                &prov_id,
+                                FailureKind::Transient,
+                                None,
+                                &last_error,
+                            );
                             rotations += 1;
                             saw_failure = true;
                             all_rate_limited = false;
-                            all_content_safety = false;
+                            saw_transient_failure = true;
                             continue;
                         }
                     }
@@ -1539,10 +1749,17 @@ pub async fn execute_chat_completion(
                         Ok(Ok(p)) => permit = Some(p),
                         _ => {
                             last_error = "La cola de la API compartida tardo demasiado.".to_owned();
+                            record_provider_failure(
+                                &mut provider_failures,
+                                &prov_id,
+                                FailureKind::Transient,
+                                None,
+                                &last_error,
+                            );
                             rotations += 1;
                             saw_failure = true;
                             all_rate_limited = false;
-                            all_content_safety = false;
+                            saw_transient_failure = true;
                             continue;
                         }
                     }
@@ -1588,16 +1805,40 @@ pub async fn execute_chat_completion(
                     AttemptOutcome::RotateKey {
                         reason,
                         kind,
+                        http_status,
                         retry_after_secs,
                     } => {
                         drop(permit);
                         saw_failure = true;
+                        // Local providers have no credentials to invalidate.
+                        let kind = if spec.local && kind == FailureKind::InvalidKey {
+                            FailureKind::Transient
+                        } else {
+                            kind
+                        };
                         if kind != FailureKind::RateLimited {
                             all_rate_limited = false;
                         }
-                        if kind != FailureKind::ContentSafetyRejected {
-                            all_content_safety = false;
+                        if !kind.is_terminal() {
+                            saw_transient_failure = true;
                         }
+                        if kind == FailureKind::ContentSafetyRejected {
+                            saw_content_safety = true;
+                        }
+                        if matches!(
+                            kind,
+                            FailureKind::DailyQuotaExhausted | FailureKind::ModelQuotaZero
+                        ) {
+                            saw_quota_exhausted = true;
+                        }
+                        record_provider_failure(
+                            &mut provider_failures,
+                            &prov_id,
+                            kind,
+                            http_status,
+                            &reason,
+                        );
+
                         if kind == FailureKind::ContentSafetyRejected {
                             last_error = reason;
                             skipped_providers.insert(prov_id.clone());
@@ -1606,12 +1847,9 @@ pub async fn execute_chat_completion(
                             // without applying cooldown to the API key or candidate.
                             break;
                         }
-                        // Local providers have no credentials to invalidate.
-                        let kind = if spec.local && kind == FailureKind::InvalidKey {
-                            FailureKind::Transient
-                        } else {
-                            kind
-                        };
+                        if kind == FailureKind::DailyQuotaExhausted {
+                            skipped_keys.insert((prov_id.clone(), key_id.clone()));
+                        }
                         if spec.local && reason.contains("Error de red") {
                             local_offline = true;
                             last_error =
@@ -1628,6 +1866,7 @@ pub async fn execute_chat_completion(
                             &target.model,
                             kind,
                             retry_after_secs,
+                            daily_cooldown_secs,
                             &reason,
                             redactor,
                             Utc::now().timestamp_millis(),
@@ -1916,29 +2155,75 @@ pub async fn execute_chat_completion(
         return resp;
     }
 
-    if saw_failure && all_content_safety {
-        record_failure_audit(
-            state_lock,
-            &audit_ctx,
-            "content_safety_rejected",
-            422,
-            &last_provider,
-            &last_model,
-            rotations,
-            model_fallbacks,
-        );
-        let message = format!(
-            "Entrada rechazada por filtro de seguridad del proveedor (HTTP 422): {safe_err}"
-        );
-        return error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "content_safety_rejected",
-            &message,
+    let provider_errors_json: Vec<Value> = provider_failures
+        .iter()
+        .map(|f| {
             json!({
-                "type": "content_safety_rejected",
-                "retryable": false,
-            }),
-        );
+                "provider": f.provider,
+                "status": f.status,
+                "reason": redactor.redact(&f.reason),
+                "summary": short_failure_tag(f.kind, &f.reason),
+            })
+        })
+        .collect();
+
+    if saw_failure && !saw_transient_failure {
+        let consolidated = if !provider_failures.is_empty() {
+            redactor.redact(&format_consolidated_provider_failures(&provider_failures))
+        } else {
+            safe_err.clone()
+        };
+        if saw_content_safety {
+            record_failure_audit(
+                state_lock,
+                &audit_ctx,
+                "content_safety_rejected",
+                422,
+                &last_provider,
+                &last_model,
+                rotations,
+                model_fallbacks,
+            );
+            let message = if provider_failures.len() > 1 {
+                consolidated
+            } else {
+                format!(
+                    "Entrada rechazada por filtro de seguridad del proveedor (HTTP 422): {safe_err}"
+                )
+            };
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "content_safety_rejected",
+                &message,
+                json!({
+                    "type": "content_safety_rejected",
+                    "retryable": false,
+                    "provider_errors": provider_errors_json,
+                }),
+            );
+        }
+        if saw_quota_exhausted {
+            record_failure_audit(
+                state_lock,
+                &audit_ctx,
+                "quota_exhausted",
+                402,
+                &last_provider,
+                &last_model,
+                rotations,
+                model_fallbacks,
+            );
+            return error_response(
+                StatusCode::PAYMENT_REQUIRED,
+                "quota_exhausted",
+                &consolidated,
+                json!({
+                    "type": "quota_exhausted",
+                    "retryable": false,
+                    "provider_errors": provider_errors_json,
+                }),
+            );
+        }
     }
 
     record_failure_audit(
@@ -1951,8 +2236,18 @@ pub async fn execute_chat_completion(
         rotations,
         model_fallbacks,
     );
-    let message = format!("Todas las claves y modelos disponibles fallaron: {safe_err}");
-    let mut body = json!({ "error": { "message": message, "code": 503 } });
+    let message = if provider_failures.len() > 1 {
+        redactor.redact(&format_consolidated_provider_failures(&provider_failures))
+    } else {
+        format!("Todas las claves y modelos disponibles fallaron: {safe_err}")
+    };
+    let mut body = json!({
+        "error": {
+            "message": message,
+            "code": 503,
+            "provider_errors": provider_errors_json,
+        }
+    });
     if local_offline && let Some(err) = body.get_mut("error").and_then(Value::as_object_mut) {
         err.insert("type".to_owned(), json!("local_provider_offline"));
         err.insert("offline_local".to_owned(), json!(true));

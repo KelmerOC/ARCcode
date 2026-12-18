@@ -4580,6 +4580,832 @@ async fn revolver_returns_http_422_when_all_candidates_fail_content_safety() {
     env.cleanup();
 }
 
+#[tokio::test]
+async fn fast_prober_sync_budget_defers_slow_models_and_discards_late_merge_after_key_delete() {
+    let mock_router = Router::new()
+        .route(
+            "/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        { "id": "fast-a" },
+                        { "id": "fast-b" },
+                        { "id": "slow-a" },
+                        { "id": "slow-b" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/chat",
+            post(|Json(body): Json<Value>| async move {
+                let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                if model.starts_with("slow-") {
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({ "choices": [{ "message": { "content": "ok" } }] })),
+                )
+            }),
+        );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "groq".to_owned(),
+        ov(
+            Some(format!("http://{up_addr}/models")),
+            Some(format!("http://{up_addr}/chat")),
+        ),
+    );
+    let mut env = make_env("fast-prober-bg", overrides).await;
+    env.handles.push(up_handle);
+    env.app.set_sync_probe_budget(Some(Duration::from_millis(250)));
+
+    // Key 1: add_key returns quickly within sync budget and defers the 2 slow models to background.
+    let started = std::time::Instant::now();
+    let (status, body) = env
+        .post_json(
+            "/api/v1/providers/groq/keys",
+            json!({ "api_key": "gsk_FastProberKeyOne1234567890abcd", "label": "1ra API" }),
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "add_key failed: {body}");
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "add_key blocked too long: {elapsed:?}"
+    );
+    assert_eq!(body["probing_in_background"], true);
+    assert_eq!(body["probing_remaining"], 2);
+    let key1 = body["key_id"].as_str().unwrap().to_owned();
+
+    {
+        let st = env.app.state.read().unwrap();
+        let rec = &st.providers["groq"].keys[0];
+        assert_eq!(rec.models.len(), 2);
+        assert!(rec.models.iter().all(|m| m.status.is_green()));
+    }
+
+    // Delete key 1 BEFORE background probes finish; late results must be discarded cleanly.
+    let (del_status, _, _) = env
+        .req(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/providers/groq/keys/{key1}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(del_status, 200);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    {
+        let st = env.app.state.read().unwrap();
+        assert!(
+            st.providers["groq"].keys.is_empty(),
+            "late background probe must NOT reinsert deleted key"
+        );
+    }
+
+    // Key 2: keep alive and confirm background merge eventually populates all 4 green models.
+    let (status2, body2) = env
+        .post_json(
+            "/api/v1/providers/groq/keys",
+            json!({ "api_key": "gsk_FastProberKeyTwo1234567890efgh", "label": "2da API" }),
+        )
+        .await;
+    assert_eq!(status2, 200, "add_key 2 failed: {body2}");
+    assert_eq!(body2["probing_in_background"], true);
+    assert_eq!(body2["probing_remaining"], 2);
+
+    // Poll up to 2.5s for background probes to merge all 4 green models.
+    let mut merged_all = false;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let st = env.app.state.read().unwrap();
+        if let Some(rec) = st.providers["groq"].keys.first()
+            && rec.models.len() == 4
+            && rec.models.iter().all(|m| m.status.is_green())
+        {
+            merged_all = true;
+            break;
+        }
+    }
+    assert!(merged_all, "background probe should merge slow models into state");
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn prober_separates_model_quota_zero_from_daily_quota_exhausted_with_clean_error() {
+    let or_hits = Arc::new(AtomicUsize::new(0));
+    let or_hits_clone = or_hits.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/g-models",
+            get(|| async {
+                Json(json!({
+                    "models": [
+                        { "name": "models/gemini-zero", "displayName": "Gemini Zero", "supportedGenerationMethods": ["generateContent"] },
+                        { "name": "models/gemini-ok", "displayName": "Gemini OK", "supportedGenerationMethods": ["generateContent"] }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/g-chat",
+            post(|Json(body): Json<Value>| async move {
+                let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                if model == "gemini-zero" {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!([{
+                            "error": {
+                                "code": 429,
+                                "message": "You exceeded your current quota, limit: 0 for this model.\nPlease check your plan.",
+                                "details": [{ "quotaValue": "0" }]
+                            }
+                        }])),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "choices": [{ "message": { "content": "ok" } }] })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/or-models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        { "id": "openrouter/m1:free", "name": "M1" },
+                        { "id": "openrouter/m2:free", "name": "M2" },
+                        { "id": "openrouter/m3:free", "name": "M3" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/or-chat",
+            post(move || {
+                let hits = or_hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({
+                            "error": {
+                                "code": 429,
+                                "message": "Rate limit exceeded: free-models-per-day.\nAdd 10 credits to unlock 1000 free model requests per day"
+                            }
+                        })),
+                    )
+                }
+            }),
+        );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "google".to_owned(),
+        ov(
+            Some(format!("http://{up_addr}/g-models")),
+            Some(format!("http://{up_addr}/g-chat")),
+        ),
+    );
+    overrides.insert(
+        "openrouter".to_owned(),
+        ov(
+            Some(format!("http://{up_addr}/or-models")),
+            Some(format!("http://{up_addr}/or-chat")),
+        ),
+    );
+    let mut env = make_env("prober-quota-split", overrides).await;
+    env.handles.push(up_handle);
+
+    // Part A: Google ModelQuotaZero (`limit: 0`) marks ONLY gemini-zero Unavailable, probes gemini-ok,
+    // and keeps the API key Active.
+    let g_key = env
+        .add_key("google", "AIzaSyProberModelQuotaZeroTest123456")
+        .await;
+    refresh_provider_core(&env.app, "google", false)
+        .await
+        .expect("google refresh");
+    {
+        let st = env.app.state.read().unwrap();
+        let rec = st.providers["google"]
+            .keys
+            .iter()
+            .find(|k| k.key_id == g_key)
+            .unwrap();
+        assert_eq!(rec.status, KeyStatus::Active, "limit: 0 must NOT cool down the key");
+        assert!(rec.cooldown_until_ms.is_none());
+        let zero = rec.models.iter().find(|m| m.id == "gemini-zero").unwrap();
+        let ok = rec.models.iter().find(|m| m.id == "gemini-ok").unwrap();
+        assert_eq!(zero.status, ModelProbeStatus::Unavailable);
+        assert_eq!(ok.status, ModelProbeStatus::Ok);
+    }
+
+    // Part B: OpenRouter DailyQuotaExhausted (`free-models-per-day`) aborts immediately after 1st probe,
+    // puts the key in long Cooldown, and saves a clean 1-line last_error.
+    let or_key = env
+        .add_key("openrouter", "sk-or-v1-ProberDailyQuotaExhausted12345")
+        .await;
+    refresh_provider_core(&env.app, "openrouter", false)
+        .await
+        .expect("openrouter refresh");
+    assert_eq!(
+        or_hits.load(Ordering::SeqCst),
+        1,
+        "daily quota exhaustion must abort remaining probes immediately after the first model"
+    );
+    {
+        let st = env.app.state.read().unwrap();
+        let rec = st.providers["openrouter"]
+            .keys
+            .iter()
+            .find(|k| k.key_id == or_key)
+            .unwrap();
+        assert_eq!(rec.status, KeyStatus::Cooldown);
+        assert!(rec.cooldown_until_ms.is_some());
+        let err = rec.last_error.as_deref().expect("clean last_error");
+        assert!(err.starts_with("HTTP 429:"));
+        assert!(!err.contains('\n') && !err.contains('{') && !err.contains('['));
+        assert!(err.len() <= 140);
+    }
+
+    env.cleanup();
+}
+
+#[test]
+fn expanded_non_chat_filter_excludes_lyria_computer_use_antigravity_gliner_starcoder2_ising() {
+    let excluded = [
+        "google/lyria-4",
+        "gemini-2.5-computer-use-preview-10-2025",
+        "antigravity-preview-05-2026",
+        "fastino/gliner2-pii",
+        "nvidia/ising-calibration-1.5-31b",
+        "bigcode/starcoder2-15b",
+    ];
+    for id in excluded {
+        assert!(
+            crate::providers::is_non_chat_model(id),
+            "expected {id} to be excluded as non-chat"
+        );
+    }
+    for chat_id in [
+        "gemini-2.5-flash",
+        "meta/llama-3.3-70b-instruct",
+        "qwen/qwen3-coder:free",
+    ] {
+        assert!(
+            !crate::providers::is_non_chat_model(chat_id),
+            "expected chat model {chat_id} to remain allowed"
+        );
+    }
+
+    let google_payload = json!({
+        "models": [
+            { "name": "models/lyria-4", "supportedGenerationMethods": ["generateContent"] },
+            { "name": "models/gemini-2.5-computer-use-preview-10-2025", "supportedGenerationMethods": ["generateContent"] },
+            { "name": "models/antigravity-preview-05-2026", "supportedGenerationMethods": ["generateContent"] },
+            { "name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"] }
+        ]
+    });
+    let parsed_g = crate::providers::parse_provider_models("google", &google_payload);
+    assert_eq!(parsed_g.len(), 1);
+    assert_eq!(parsed_g[0].id, "gemini-2.5-flash");
+
+    let nim_payload = json!({
+        "data": [
+            { "id": "fastino/gliner2-pii" },
+            { "id": "nvidia/ising-calibration-1.5-31b" },
+            { "id": "bigcode/starcoder2-15b" },
+            { "id": "meta/llama-3.3-70b-instruct" }
+        ]
+    });
+    let parsed_nim = crate::providers::parse_provider_models("nvidia-nim", &nim_payload);
+    assert_eq!(parsed_nim.len(), 1);
+    assert_eq!(parsed_nim[0].id, "meta/llama-3.3-70b-instruct");
+}
+
+#[tokio::test]
+async fn revolver_distinguishes_daily_quota_model_quota_zero_transient_429_and_clear_cooldown() {
+    let or_models_hit: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let or_hits_clone = or_models_hit.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/g-chat",
+            post(|Json(body): Json<Value>| async move {
+                let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                if model == "gemini-pro-zero" {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!([{
+                            "error": {
+                                "code": 429,
+                                "message": "You exceeded your current quota, limit: 0 for gemini-pro-zero"
+                            }
+                        }])),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{ "message": { "content": "ok-from-sibling-google" } }],
+                            "usage": { "prompt_tokens": 5, "completion_tokens": 4 }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/or-chat",
+            post(move |Json(body): Json<Value>| {
+                let hits = or_hits_clone.clone();
+                async move {
+                    let model = body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    hits.lock().unwrap().push(model);
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({
+                            "error": {
+                                "code": 429,
+                                "message": "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day"
+                            }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/groq-chat",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "choices": [{ "message": { "content": "ok-from-groq" } }],
+                        "usage": { "prompt_tokens": 6, "completion_tokens": 3 }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/cb-chat",
+            post(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "error": { "code": 429, "message": "Too Many Requests" } })),
+                )
+            }),
+        );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "google".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/g-chat"))),
+    );
+    overrides.insert(
+        "openrouter".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/or-chat"))),
+    );
+    overrides.insert(
+        "groq".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/groq-chat"))),
+    );
+    overrides.insert(
+        "cerebras".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/cb-chat"))),
+    );
+    let mut env = make_env("revolver-3way-429", overrides).await;
+    env.handles.push(up_handle);
+    env.app.set_daily_cooldown_secs(3600);
+
+    let g_key = env
+        .add_key("google", "AIzaSyRevolverThreeWayGoogle1234567")
+        .await;
+    let or_key = env
+        .add_key("openrouter", "sk-or-v1-RevolverThreeWayOr123456789")
+        .await;
+    let gr_key = env
+        .add_key("groq", "gsk_RevolverThreeWayGroq1234567890ab")
+        .await;
+    let cb_key = env
+        .add_key("cerebras", "csk-RevolverThreeWayCerebras123456")
+        .await;
+
+    env.set_models(
+        "google",
+        &g_key,
+        vec![
+            pm("gemini-pro-zero", Some(1_000_000), true),
+            pm("gemini-flash-ok", Some(1_000_000), false),
+        ],
+    );
+    env.set_models(
+        "openrouter",
+        &or_key,
+        vec![
+            pm("openrouter/m1:free", Some(128_000), false),
+            pm("openrouter/m2:free", Some(128_000), false),
+        ],
+    );
+    env.set_models("groq", &gr_key, vec![pm("llama-ok", Some(128_000), false)]);
+    env.set_models("cerebras", &cb_key, vec![pm("cb-model", Some(64_000), false)]);
+
+    // Case 1: ModelQuotaZero (`limit: 0`) rotates to sibling model on the SAME Google API key.
+    set_combo_core(
+        &env.app,
+        Some("g-sibling".into()),
+        "Google Sibling",
+        ComboRole::Worker,
+        &[
+            "google/gemini-pro-zero".to_owned(),
+            "google/gemini-flash-ok".to_owned(),
+        ],
+        ThinkingLevel::Low,
+    )
+    .unwrap();
+    let (s1, h1, _) = env.chat("combo/g-sibling", &[], json!({})).await;
+    assert_eq!(s1, 200);
+    assert_eq!(
+        h1.get("x-arccode-model").and_then(|v| v.to_str().ok()),
+        Some("gemini-flash-ok")
+    );
+    {
+        let st = env.app.state.read().unwrap();
+        let rec = &st.providers["google"].keys[0];
+        assert_eq!(rec.status, KeyStatus::Active, "ModelQuotaZero must keep key Active");
+        let cd_key = crate::state::candidate_cooldown_key("google", &g_key, "gemini-pro-zero");
+        assert!(st.candidate_cooldowns.contains_key(&cd_key));
+    }
+
+    // Case 2: DailyQuotaExhausted skips sibling OpenRouter model on the same key and applies long cooldown.
+    set_combo_core(
+        &env.app,
+        Some("or-daily".into()),
+        "OR Daily",
+        ComboRole::Worker,
+        &[
+            "openrouter/openrouter/m1:free".to_owned(),
+            "openrouter/openrouter/m2:free".to_owned(),
+            "groq/llama-ok".to_owned(),
+        ],
+        ThinkingLevel::Low,
+    )
+    .unwrap();
+    let (s2, h2, _) = env.chat("combo/or-daily", &[], json!({})).await;
+    assert_eq!(s2, 200);
+    assert_eq!(
+        h2.get("x-arccode-provider").and_then(|v| v.to_str().ok()),
+        Some("groq")
+    );
+    assert_eq!(
+        *or_models_hit.lock().unwrap(),
+        vec!["openrouter/m1:free".to_owned()],
+        "must skip sibling model on daily-exhausted key"
+    );
+    {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let st = env.app.state.read().unwrap();
+        let rec = &st.providers["openrouter"].keys[0];
+        assert_eq!(rec.status, KeyStatus::Cooldown);
+        let remaining_secs = (rec.cooldown_until_ms.unwrap() - now_ms) / 1000;
+        assert!(
+            remaining_secs > 1800,
+            "daily quota cooldown should be long (configured 3600s), got {remaining_secs}s"
+        );
+        let err = rec.last_error.as_deref().unwrap();
+        assert!(!err.contains('\n') && !err.contains('{'));
+    }
+
+    // Case 3: POST /clear-cooldown resets both key cooldown and candidate cooldowns.
+    let (clr_s, clr_body) = env
+        .post_json(
+            &format!("/api/v1/providers/openrouter/keys/{or_key}/clear-cooldown"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(clr_s, 200, "clear-cooldown failed: {clr_body}");
+    assert_eq!(clr_body["ok"], true);
+    let (clr_g, clr_g_body) = env
+        .post_json(
+            &format!("/api/v1/providers/google/keys/{g_key}/clear-cooldown"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(clr_g, 200);
+    assert_eq!(clr_g_body["cleared_candidate_cooldowns"], 1);
+    {
+        let st = env.app.state.read().unwrap();
+        let or_rec = &st.providers["openrouter"].keys[0];
+        assert_eq!(or_rec.status, KeyStatus::Active);
+        assert!(or_rec.cooldown_until_ms.is_none());
+        assert!(or_rec.last_error.is_none());
+        assert!(st.candidate_cooldowns.is_empty());
+    }
+
+    // Case 4: Generic transient 429 uses short bounded cooldown (<= MAX_COOLDOWN_SECS).
+    let (s4, _, _) = env.chat("cerebras/cb-model", &[], json!({})).await;
+    assert_eq!(s4, 503);
+    {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let st = env.app.state.read().unwrap();
+        let rec = &st.providers["cerebras"].keys[0];
+        assert_eq!(rec.status, KeyStatus::Cooldown);
+        let remaining_secs = (rec.cooldown_until_ms.unwrap() - now_ms) / 1000;
+        assert!(
+            remaining_secs <= MAX_COOLDOWN_SECS,
+            "transient 429 must stay bounded (<= {MAX_COOLDOWN_SECS}s), got {remaining_secs}s"
+        );
+    }
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn revolver_terminal_mixed_422_and_daily_429_returns_422_and_all_daily_quota_returns_402() {
+    let mock_router = Router::new()
+        .route(
+            "/nim-chat",
+            post(|| async {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": { "message": "input rejected by content safety screening" }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/g-chat",
+            post(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!([{
+                        "error": {
+                            "code": 429,
+                            "message": "You exceeded your current quota, please check your plan and billing details.\nhttps://ai.google.dev/gemini-api/docs/rate-limits"
+                        }
+                    }])),
+                )
+            }),
+        )
+        .route(
+            "/or-chat",
+            post(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": {
+                            "code": 429,
+                            "message": "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day"
+                        }
+                    })),
+                )
+            }),
+        );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "nvidia-nim".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/nim-chat"))),
+    );
+    overrides.insert(
+        "google".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/g-chat"))),
+    );
+    overrides.insert(
+        "openrouter".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/or-chat"))),
+    );
+    let mut env = make_env("terminal-mixed-422-402", overrides).await;
+    env.handles.push(up_handle);
+
+    let nim_key = env
+        .add_key("nvidia-nim", "nvapi-MixedTerminalNimKey1234567890ab")
+        .await;
+    let g_key = env
+        .add_key("google", "AIzaSyMixedTerminalGoogleKey12345678")
+        .await;
+    let or_key = env
+        .add_key("openrouter", "sk-or-v1-MixedTerminalOrKey123456789")
+        .await;
+    env.set_models("nvidia-nim", &nim_key, vec![pm("nim-a", Some(128_000), false)]);
+    env.set_models("google", &g_key, vec![pm("gemini-pro", Some(1_000_000), true)]);
+    env.set_models(
+        "openrouter",
+        &or_key,
+        vec![pm("openrouter/free-m:free", Some(128_000), false)],
+    );
+
+    // Subtest A: Mixed 422 (NIM) + 429 daily (Google) + 429 free-models-per-day (OpenRouter)
+    // -> terminal HTTP 422 with consolidated 3-provider summary.
+    set_combo_core(
+        &env.app,
+        Some("mixed-terminal".into()),
+        "Mixed Terminal",
+        ComboRole::Worker,
+        &[
+            "nvidia-nim/nim-a".to_owned(),
+            "google/gemini-pro".to_owned(),
+            "openrouter/openrouter/free-m:free".to_owned(),
+        ],
+        ThinkingLevel::Low,
+    )
+    .unwrap();
+    let (status_a, _, body_a) = env.chat("combo/mixed-terminal", &[], json!({})).await;
+    assert_eq!(status_a, 422, "mixed terminal 422 + daily 429 must return 422: {body_a}");
+    assert_eq!(body_a["error"]["code"], "content_safety_rejected");
+    assert_eq!(body_a["error"]["retryable"], false);
+    let msg_a = body_a["error"]["message"].as_str().unwrap();
+    assert!(msg_a.contains("nvidia-nim"), "missing nvidia-nim in summary: {msg_a}");
+    assert!(msg_a.contains("google"), "missing google in summary: {msg_a}");
+    assert!(msg_a.contains("openrouter"), "missing openrouter in summary: {msg_a}");
+    assert_eq!(body_a["error"]["provider_errors"].as_array().unwrap().len(), 3);
+
+    // Clear cooldowns for Subtest B: all-daily-quota-exhausted -> terminal HTTP 402.
+    let _ = env
+        .post_json(
+            &format!("/api/v1/providers/google/keys/{g_key}/clear-cooldown"),
+            json!({}),
+        )
+        .await;
+    let _ = env
+        .post_json(
+            &format!("/api/v1/providers/openrouter/keys/{or_key}/clear-cooldown"),
+            json!({}),
+        )
+        .await;
+
+    set_combo_core(
+        &env.app,
+        Some("daily-only".into()),
+        "Daily Only",
+        ComboRole::Worker,
+        &[
+            "google/gemini-pro".to_owned(),
+            "openrouter/openrouter/free-m:free".to_owned(),
+        ],
+        ThinkingLevel::Low,
+    )
+    .unwrap();
+    let (status_b, _, body_b) = env.chat("combo/daily-only", &[], json!({})).await;
+    assert_eq!(status_b, 402, "all daily quota exhausted must return 402: {body_b}");
+    assert_eq!(body_b["error"]["code"], "quota_exhausted");
+    assert_eq!(body_b["error"]["retryable"], false);
+    let msg_b = body_b["error"]["message"].as_str().unwrap();
+    assert!(msg_b.contains("google") && msg_b.contains("openrouter"), "{msg_b}");
+
+    env.cleanup();
+}
+
+#[test]
+fn format_concise_provider_error_cleans_multiline_google_json_array_and_caps_length() {
+    let raw_google = r#"[
+  {
+    "error": {
+      "code": 429,
+      "message": "You exceeded your current quota, please check your plan and billing details.\nFor more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits.",
+      "status": "RESOURCE_EXHAUSTED"
+    }
+  }
+]"#;
+    let clean = crate::prober::format_concise_provider_error(Some(429), raw_google);
+    assert!(clean.starts_with("HTTP 429: You exceeded your current quota"), "got: {clean}");
+    assert!(!clean.contains('\n') && !clean.contains('\r'), "must be 1 line: {clean}");
+    assert!(
+        !clean.contains('{') && !clean.contains('}') && !clean.contains('[') && !clean.contains(']'),
+        "must not contain raw JSON punctuation: {clean}"
+    );
+    assert!(clean.len() <= 140, "must be <= 140 bytes, got {}: {clean}", clean.len());
+
+    let truncated_raw = "[\n  {\n    \"error\": {\n      \"message\": \"Rate limit exceeded: free-models-per-day";
+    let clean_trunc = crate::prober::format_concise_provider_error(Some(429), truncated_raw);
+    assert!(clean_trunc.starts_with("HTTP 429: Rate limit exceeded: free-models-per-day"));
+    assert!(!clean_trunc.contains('{') && !clean_trunc.contains('[') && !clean_trunc.contains('\n'));
+    assert!(clean_trunc.len() <= 140);
+}
+
+#[tokio::test]
+async fn prober_ttl_cache_skips_recent_404_and_force_refresh_reprobes_and_clears_cooldown() {
+    let dead_hits = Arc::new(AtomicUsize::new(0));
+    let dead_hits_clone = dead_hits.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        { "id": "live-ok" },
+                        { "id": "dead-404" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/chat",
+            post(move |Json(body): Json<Value>| {
+                let hits = dead_hits_clone.clone();
+                async move {
+                    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                    if model == "dead-404" {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "error": { "message": "model not found" } })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "choices": [{ "message": { "content": "ok" } }] })),
+                        )
+                    }
+                }
+            }),
+        );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "cerebras".to_owned(),
+        ov(
+            Some(format!("http://{up_addr}/models")),
+            Some(format!("http://{up_addr}/chat")),
+        ),
+    );
+    let mut env = make_env("prober-ttl-force", overrides).await;
+    env.handles.push(up_handle);
+
+    let k1 = env
+        .add_key("cerebras", "csk-ProberTtlForceTestKey1234567890")
+        .await;
+    // First refresh probes dead-404 once.
+    let (s1, _) = env
+        .post_json("/api/v1/providers/cerebras/refresh", json!({}))
+        .await;
+    assert_eq!(s1, 200);
+    assert_eq!(dead_hits.load(Ordering::SeqCst), 1);
+
+    // Second normal refresh (force=false) MUST reuse 15-min TTL cache and NOT re-probe dead-404.
+    let (s2, _) = env
+        .post_json("/api/v1/providers/cerebras/refresh", json!({}))
+        .await;
+    assert_eq!(s2, 200);
+    assert_eq!(
+        dead_hits.load(Ordering::SeqCst),
+        1,
+        "normal refresh within 15m TTL must reuse cached 404"
+    );
+
+    // Put key into cooldown, then call force=true refresh: must clear cooldown AND re-probe dead-404.
+    {
+        let mut st = env.app.state.write().unwrap();
+        let rec = st.providers.get_mut("cerebras").unwrap()
+            .keys
+            .iter_mut()
+            .find(|k| k.key_id == k1)
+            .unwrap();
+        rec.status = KeyStatus::Cooldown;
+        rec.cooldown_until_ms = Some(chrono::Utc::now().timestamp_millis() + 3_600_000);
+    }
+    let (s3, _) = env
+        .post_json("/api/v1/providers/cerebras/refresh?force=true", json!({}))
+        .await;
+    assert_eq!(s3, 200);
+    assert_eq!(
+        dead_hits.load(Ordering::SeqCst),
+        2,
+        "force=true refresh must bypass 15m TTL cache and re-probe"
+    );
+    {
+        let st = env.app.state.read().unwrap();
+        let rec = st.providers["cerebras"]
+            .keys
+            .iter()
+            .find(|k| k.key_id == k1)
+            .unwrap();
+        assert_eq!(rec.status, KeyStatus::Active);
+        assert!(rec.cooldown_until_ms.is_none());
+    }
+
+    env.cleanup();
+}
+
+
 
 
 
