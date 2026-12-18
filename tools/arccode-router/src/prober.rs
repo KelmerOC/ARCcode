@@ -1,5 +1,6 @@
 use crate::providers::{
-    DiscoveredModel, ProviderSpec, effective_chat_url, effective_models_url, parse_provider_models,
+    DiscoveredModel, ProviderSpec, effective_chat_url, effective_models_url, is_non_chat_model,
+    parse_provider_models,
 };
 use crate::redact::SecretRedactor;
 use crate::state::{ModelProbeStatus, ProbedModel};
@@ -23,7 +24,7 @@ pub fn probe_policy_for(spec: &ProviderSpec) -> ProbePolicy {
     if spec.rps_limit == Some(1) {
         return ProbePolicy {
             max_concurrency: 1,
-            min_interval: Duration::from_millis(1050),
+            min_interval: Duration::from_millis(1150),
         };
     }
     match spec.id {
@@ -62,9 +63,28 @@ pub fn probe_policy_for(spec: &ProviderSpec) -> ProbePolicy {
     }
 }
 
+pub(crate) struct ProbePermit {
+    _semaphore_permit: OwnedSemaphorePermit,
+    next_slot: Arc<Mutex<Instant>>,
+    min_interval: Duration,
+    enforce_pace: bool,
+}
+
+impl Drop for ProbePermit {
+    fn drop(&mut self) {
+        if self.enforce_pace && !self.min_interval.is_zero() {
+            let mut next = self.next_slot.lock().unwrap_or_else(|e| e.into_inner());
+            let target = Instant::now() + self.min_interval;
+            if target > *next {
+                *next = target;
+            }
+        }
+    }
+}
+
 struct ProviderProbeLimiter {
     semaphore: Arc<Semaphore>,
-    next_slot: tokio::sync::Mutex<Instant>,
+    next_slot: Arc<Mutex<Instant>>,
     min_interval: Duration,
 }
 
@@ -72,12 +92,12 @@ impl ProviderProbeLimiter {
     fn new(policy: ProbePolicy) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(policy.max_concurrency.max(1))),
-            next_slot: tokio::sync::Mutex::new(Instant::now()),
+            next_slot: Arc::new(Mutex::new(Instant::now())),
             min_interval: policy.min_interval,
         }
     }
 
-    async fn acquire(&self, enforce_pace: bool) -> OwnedSemaphorePermit {
+    async fn acquire(&self, enforce_pace: bool) -> ProbePermit {
         let permit = self
             .semaphore
             .clone()
@@ -85,14 +105,22 @@ impl ProviderProbeLimiter {
             .await
             .expect("probe semaphore");
         if enforce_pace && !self.min_interval.is_zero() {
-            let mut next = self.next_slot.lock().await;
-            let now = Instant::now();
-            if *next > now {
-                tokio::time::sleep(*next - now).await;
+            let wait = {
+                let next = self.next_slot.lock().unwrap_or_else(|e| e.into_inner());
+                next.saturating_duration_since(Instant::now())
+            };
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
             }
+            let mut next = self.next_slot.lock().unwrap_or_else(|e| e.into_inner());
             *next = Instant::now() + self.min_interval;
         }
-        permit
+        ProbePermit {
+            _semaphore_permit: permit,
+            next_slot: self.next_slot.clone(),
+            min_interval: self.min_interval,
+            enforce_pace,
+        }
     }
 }
 
@@ -105,6 +133,15 @@ fn limiter_for_provider(spec: &'static ProviderSpec) -> Arc<ProviderProbeLimiter
         .entry(spec.id)
         .or_insert_with(|| Arc::new(ProviderProbeLimiter::new(probe_policy_for(spec))))
         .clone()
+}
+
+pub(crate) async fn acquire_probe_permit(
+    spec: &'static ProviderSpec,
+    overrides: &EndpointOverrides,
+) -> ProbePermit {
+    let limiter = limiter_for_provider(spec);
+    let enforce_pace = should_enforce_pace(spec, overrides);
+    limiter.acquire(enforce_pace).await
 }
 
 pub const OFFLINE_MARK: &str = "[offline] ";
@@ -126,14 +163,18 @@ pub(crate) fn should_enforce_pace(spec: &ProviderSpec, overrides: &EndpointOverr
     if std::env::var("ARCCODE_TEST_ENFORCE_PACE").as_deref() == Ok("1") {
         return true;
     }
-    if overrides.chat_url.is_some() {
+    if overrides.chat_url.is_some() || overrides.models_url.is_some() {
         return false;
     }
-    let env_key = format!(
+    let chat_env = format!(
         "ARCCODE_TEST_{}_CHAT_URL",
         spec.id.to_ascii_uppercase().replace('-', "_")
     );
-    std::env::var_os(&env_key).is_none()
+    let models_env = format!(
+        "ARCCODE_TEST_{}_MODELS_URL",
+        spec.id.to_ascii_uppercase().replace('-', "_")
+    );
+    std::env::var_os(&chat_env).is_none() && std::env::var_os(&models_env).is_none()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,16 +199,22 @@ pub struct KeyProbeOutcome {
     pub models: Vec<ProbedModel>,
 }
 
+fn parse_embedded_code(val: Option<&Value>) -> Option<u16> {
+    val.and_then(|c| {
+        c.as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&n| (400..=599).contains(&n))
+            .or_else(|| {
+                c.as_str()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|&n| (400..=599).contains(&n))
+            })
+    })
+}
+
 pub fn extract_hidden_body_error(body: &Value) -> Option<(u16, String)> {
     if let Some(err) = body.get("error") {
-        let code = err
-            .get("code")
-            .and_then(|c| {
-                c.as_u64()
-                    .map(|n| n as u16)
-                    .or_else(|| c.as_str().and_then(|s| s.parse::<u16>().ok()))
-            })
-            .unwrap_or(500);
+        let code = parse_embedded_code(err.get("code")).unwrap_or(500);
         let msg = err
             .get("message")
             .and_then(Value::as_str)
@@ -186,26 +233,116 @@ pub fn extract_hidden_body_error(body: &Value) -> Option<(u16, String)> {
         };
         return Some((normalized_code, msg));
     }
-    if body.get("type").and_then(Value::as_str) == Some("error") {
+    if body.get("object").and_then(Value::as_str) == Some("error")
+        || body.get("type").and_then(Value::as_str) == Some("error")
+    {
+        let code = parse_embedded_code(body.get("code")).unwrap_or(500);
         let msg = body
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("Upstream returned error payload")
             .to_owned();
-        return Some((500, msg));
+        let lower = msg.to_ascii_lowercase();
+        let normalized_code = if code == 429 || lower.contains("rate limit") || lower.contains("capacity") {
+            429
+        } else if code == 401 || lower.contains("unauthorized") || lower.contains("invalid api key") {
+            401
+        } else if code == 402 || lower.contains("payment") || lower.contains("billing") {
+            402
+        } else {
+            code
+        };
+        return Some((normalized_code, msg));
     }
     None
 }
 
+fn extract_error_reason(body_text: &str, redactor: &SecretRedactor) -> Option<String> {
+    let trimmed = body_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_msg: Option<String> = if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        val.pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| val.get("message").and_then(Value::as_str).map(str::to_owned))
+            .or_else(|| val.get("error").and_then(Value::as_str).map(str::to_owned))
+            .or_else(|| val.get("detail").and_then(Value::as_str).map(str::to_owned))
+            .or_else(|| {
+                val.get("detail")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|first| {
+                        first
+                            .get("msg")
+                            .and_then(Value::as_str)
+                            .or_else(|| first.as_str())
+                    })
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                val.pointer("/error/type")
+                    .and_then(Value::as_str)
+                    .or_else(|| val.get("type").and_then(Value::as_str))
+                    .map(str::to_owned)
+            })
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+            None
+        } else {
+            trimmed
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        }
+    };
+
+    let msg = raw_msg?;
+    let collapsed = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = redactor.redact(&collapsed);
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let char_count = clean.chars().count();
+    if char_count > 64 {
+        let truncated: String = clean.chars().take(63).collect();
+        Some(format!("{truncated}…"))
+    } else {
+        Some(clean.to_owned())
+    }
+}
+
+fn format_http_label(code: u16, detail: Option<&str>, fallback: Option<&str>) -> String {
+    if let Some(reason) = detail.filter(|s| !s.trim().is_empty()) {
+        format!("HTTP {code}: {reason}")
+    } else if let Some(fb) = fallback.filter(|s| !s.trim().is_empty()) {
+        format!("HTTP {code}: {fb}")
+    } else {
+        format!("HTTP {code}")
+    }
+}
+
 pub async fn fetch_provider_models(
     client: &Client,
-    spec: &ProviderSpec,
+    spec: &'static ProviderSpec,
     api_key: Option<&str>,
     overrides: &EndpointOverrides,
     redactor: &SecretRedactor,
 ) -> Result<Vec<DiscoveredModel>, String> {
+    let _permit = if spec.rps_limit == Some(1) {
+        Some(acquire_probe_permit(spec, overrides).await)
+    } else {
+        None
+    };
     let url = effective_models_url(spec, overrides.models_url.as_deref());
-    let mut req = client.get(&url).timeout(Duration::from_secs(15));
+    let mut req = client
+        .get(&url)
+        .header("accept", "application/json")
+        .timeout(Duration::from_secs(15));
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         if spec.id == "google" {
             req = req.header("x-goog-api-key", key);
@@ -240,6 +377,15 @@ pub async fn fetch_provider_models(
     Ok(parse_provider_models(spec.id, &payload))
 }
 
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    let secs = raw.parse::<f64>().ok()?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some(((secs * 1000.0).ceil() as u64).clamp(1200, 3000))
+}
+
 pub async fn probe_single_model(
     client: &Client,
     spec: &ProviderSpec,
@@ -251,18 +397,12 @@ pub async fn probe_single_model(
     redactor: &SecretRedactor,
 ) -> ProbedModel {
     let url = effective_chat_url(spec, overrides.chat_url.as_deref());
-    let started = Instant::now();
     let body = json!({
         "model": model.id,
         "messages": [{"role": "user", "content": "ping"}],
         "max_tokens": 1,
-        "temperature": 0,
         "stream": false
     });
-    let mut req = client.post(&url).timeout(timeout).json(&body);
-    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
-    }
 
     let now = Utc::now();
     let display_name = meta
@@ -273,30 +413,48 @@ pub async fn probe_single_model(
     let tools_supported = meta.and_then(|m| m.tools_supported).unwrap_or(true);
     let reasoning_supported = meta.and_then(|m| m.reasoning_supported).unwrap_or(false);
 
-    let send_res = req.send().await;
-    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+    let max_attempts: usize = if spec.rps_limit == Some(1) && should_enforce_pace(spec, overrides) {
+        2
+    } else {
+        1
+    };
 
-    match send_res {
-        Err(err) => {
-            if err.is_timeout() || started.elapsed() >= timeout {
-                ProbedModel {
-                    id: model.id.clone(),
-                    name: display_name,
-                    status: ModelProbeStatus::Timeout,
-                    status_label: "Sin respuesta (>20s)".to_owned(),
-                    latency_ms: None,
-                    context_limit,
-                    output_limit,
-                    tools_supported,
-                    reasoning_supported,
-                    checked_at: now,
+    for attempt in 0..max_attempts {
+        let started = Instant::now();
+        let mut req = client
+            .post(&url)
+            .header("accept", "application/json")
+            .timeout(timeout)
+            .json(&body);
+        if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+
+        let send_res = req.send().await;
+        let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+
+        match send_res {
+            Err(err) => {
+                if err.is_timeout() || started.elapsed() >= timeout {
+                    return ProbedModel {
+                        id: model.id.clone(),
+                        name: display_name,
+                        status: ModelProbeStatus::Timeout,
+                        status_label: "Sin respuesta (>20s)".to_owned(),
+                        latency_ms: None,
+                        context_limit,
+                        output_limit,
+                        tools_supported,
+                        reasoning_supported,
+                        checked_at: now,
+                    };
                 }
-            } else {
-                ProbedModel {
+                return ProbedModel {
                     id: model.id.clone(),
                     name: display_name,
                     status: ModelProbeStatus::Error,
-                    status_label: redactor.redact(&format!("Error de red: {err}"))
+                    status_label: redactor
+                        .redact(&format!("Error de red: {err}"))
                         .chars()
                         .take(90)
                         .collect(),
@@ -306,46 +464,57 @@ pub async fn probe_single_model(
                     tools_supported,
                     reasoning_supported,
                     checked_at: now,
-                }
+                };
             }
-        }
-        Ok(resp) => {
-            let code = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            if code >= 200 && code < 300 {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&text)
-                    && let Some((hidden_code, msg)) = extract_hidden_body_error(&parsed)
-                {
-                    return classify_http_failure(
-                        model,
-                        display_name,
-                        hidden_code,
-                        &msg,
-                        meta,
-                        redactor,
-                        now,
-                    );
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let retry_ms = if code == 429 {
+                    parse_retry_after_ms(resp.headers())
+                } else {
+                    None
+                };
+                let text = resp.text().await.unwrap_or_default();
+                if code == 429 && attempt + 1 < max_attempts {
+                    let wait_ms = retry_ms.unwrap_or(1500);
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    continue;
                 }
-                ProbedModel {
-                    id: model.id.clone(),
-                    name: display_name,
-                    status: ModelProbeStatus::Ok,
-                    status_label: format!("{:.1}s", (elapsed_ms as f64) / 1000.0),
-                    latency_ms: Some(elapsed_ms),
-                    context_limit,
-                    output_limit,
-                    tools_supported,
-                    reasoning_supported,
-                    checked_at: now,
+                if (200..300).contains(&code) {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&text)
+                        && let Some((hidden_code, msg)) = extract_hidden_body_error(&parsed)
+                    {
+                        return classify_http_failure(
+                            model,
+                            display_name,
+                            hidden_code,
+                            &msg,
+                            meta,
+                            redactor,
+                            now,
+                        );
+                    }
+                    return ProbedModel {
+                        id: model.id.clone(),
+                        name: display_name,
+                        status: ModelProbeStatus::Ok,
+                        status_label: format!("{:.1}s", (elapsed_ms as f64) / 1000.0),
+                        latency_ms: Some(elapsed_ms),
+                        context_limit,
+                        output_limit,
+                        tools_supported,
+                        reasoning_supported,
+                        checked_at: now,
+                    };
                 }
-            } else {
-                classify_http_failure(model, display_name, code, &text, meta, redactor, now)
+                return classify_http_failure(model, display_name, code, &text, meta, redactor, now);
             }
         }
     }
+
+    classify_http_failure(model, display_name, 429, "", meta, redactor, now)
 }
 
-fn classify_http_failure(
+pub(crate) fn classify_http_failure(
     model: &DiscoveredModel,
     display_name: String,
     code: u16,
@@ -354,22 +523,55 @@ fn classify_http_failure(
     redactor: &SecretRedactor,
     now: chrono::DateTime<Utc>,
 ) -> ProbedModel {
+    let detail = extract_error_reason(body_text, redactor);
     let lower = body_text.to_ascii_lowercase();
-    let (status, status_label) = if code == 401 || code == 403 {
-        if lower.contains("billing") || lower.contains("limit: 0") {
-            (ModelProbeStatus::Unavailable, "No disponible en free tier".to_owned())
-        } else {
-            (ModelProbeStatus::AuthError, "Clave invalida".to_owned())
+    let (status, status_label) = match code {
+        401 => (
+            ModelProbeStatus::AuthError,
+            format_http_label(401, detail.as_deref(), Some("Clave invalida")),
+        ),
+        402 => (
+            ModelProbeStatus::Unavailable,
+            format_http_label(402, detail.as_deref(), Some("Requiere saldo o plan")),
+        ),
+        403 => {
+            let is_model_or_plan_restriction = lower.contains("billing")
+                || lower.contains("limit: 0")
+                || lower.contains("credit")
+                || lower.contains("subscription")
+                || lower.contains("tier")
+                || lower.contains("plan")
+                || lower.contains("model")
+                || lower.contains("not allowed");
+            if is_model_or_plan_restriction {
+                (
+                    ModelProbeStatus::Unavailable,
+                    format_http_label(403, detail.as_deref(), Some("Sin acceso al modelo")),
+                )
+            } else {
+                (
+                    ModelProbeStatus::AuthError,
+                    format_http_label(403, detail.as_deref(), Some("Acceso denegado")),
+                )
+            }
         }
-    } else if code == 402 || lower.contains("billing required") || lower.contains("limit: 0") {
-        (ModelProbeStatus::Unavailable, "No disponible en free tier".to_owned())
-    } else if code == 429 {
-        (ModelProbeStatus::RateLimited, "Limite 429".to_owned())
-    } else {
-        (
+        429 => {
+            if lower.contains("limit: 0") || lower.contains("billing required") {
+                (
+                    ModelProbeStatus::Unavailable,
+                    format_http_label(429, detail.as_deref(), Some("Cuota en 0")),
+                )
+            } else {
+                (
+                    ModelProbeStatus::RateLimited,
+                    format_http_label(429, detail.as_deref(), Some("Limite 429")),
+                )
+            }
+        }
+        _ => (
             ModelProbeStatus::Error,
-            redactor.redact(&format!("HTTP {code}")),
-        )
+            format_http_label(code, detail.as_deref(), None),
+        ),
     };
     ProbedModel {
         id: model.id.clone(),
@@ -396,7 +598,12 @@ pub async fn probe_key_models(
     overrides: &EndpointOverrides,
     redactor: &SecretRedactor,
 ) -> KeyProbeOutcome {
-    if discovered.is_empty() {
+    let chat_candidates: Vec<DiscoveredModel> = discovered
+        .iter()
+        .filter(|m| !is_non_chat_model(&m.id))
+        .cloned()
+        .collect();
+    if chat_candidates.is_empty() {
         return KeyProbeOutcome {
             key_valid: true,
             error: None,
@@ -408,7 +615,7 @@ pub async fn probe_key_models(
     let enforce_pace = should_enforce_pace(spec, overrides);
 
     // Probe the first candidate sequentially to fail fast on 401/403 invalid API keys.
-    let first = &discovered[0];
+    let first = &chat_candidates[0];
     let first_res = {
         let _permit = limiter.acquire(enforce_pace).await;
         probe_single_model(
@@ -425,15 +632,16 @@ pub async fn probe_key_models(
     };
 
     if first_res.status == ModelProbeStatus::AuthError {
+        let auth_label = first_res.status_label.clone();
         let mut results = vec![first_res];
         let now = Utc::now();
-        for model in &discovered[1..] {
+        for model in &chat_candidates[1..] {
             let meta = catalog_meta.get(&model.id);
             results.push(ProbedModel {
                 id: model.id.clone(),
                 name: meta.and_then(|m| m.name.clone()).unwrap_or_else(|| model.name.clone()),
                 status: ModelProbeStatus::AuthError,
-                status_label: "Clave invalida".to_owned(),
+                status_label: auth_label.clone(),
                 latency_ms: None,
                 context_limit: meta.and_then(|m| m.context_limit),
                 output_limit: meta.and_then(|m| m.output_limit),
@@ -445,14 +653,14 @@ pub async fn probe_key_models(
         crate::state::sort_models(spec.id, &mut results, favorites);
         return KeyProbeOutcome {
             key_valid: false,
-            error: Some("Clave API rechazada (HTTP 401/403).".to_owned()),
+            error: Some(format!("Clave API rechazada ({auth_label}).")),
             models: results,
         };
     }
 
     let mut results = vec![first_res];
     let mut handles = Vec::new();
-    for model in discovered.iter().skip(1).cloned() {
+    for model in chat_candidates.into_iter().skip(1) {
         let limiter = limiter.clone();
         let client = client.clone();
         let meta = catalog_meta.get(&model.id).cloned();
@@ -491,7 +699,13 @@ pub async fn probe_key_models(
     crate::state::sort_models(spec.id, &mut results, favorites);
     KeyProbeOutcome {
         key_valid: !any_auth_error,
-        error: any_auth_error.then(|| "Clave API rechazada (HTTP 401/403).".to_owned()),
+        error: any_auth_error.then(|| {
+            let reason = results
+                .first()
+                .map(|m| m.status_label.as_str())
+                .unwrap_or("HTTP 401/403");
+            format!("Clave API rechazada ({reason}).")
+        }),
         models: results,
     }
 }
@@ -507,13 +721,102 @@ mod tests {
     #[test]
     fn provider_probe_policies_bound_free_tier_concurrency() {
         assert_eq!(probe_policy_for(find_provider("openrouter").unwrap()).max_concurrency, 1);
-        assert_eq!(probe_policy_for(find_provider("mistral").unwrap()).max_concurrency, 1);
+        let mistral_policy = probe_policy_for(find_provider("mistral").unwrap());
+        assert_eq!(mistral_policy.max_concurrency, 1);
+        assert!(mistral_policy.min_interval >= Duration::from_millis(1100));
         assert_eq!(probe_policy_for(find_provider("nvidia-nim").unwrap()).max_concurrency, 1);
         assert_eq!(probe_policy_for(find_provider("sambanova").unwrap()).max_concurrency, 1);
         assert_eq!(probe_policy_for(find_provider("ollama").unwrap()).max_concurrency, 1);
         assert_eq!(probe_policy_for(find_provider("google").unwrap()).max_concurrency, 2);
         assert_eq!(probe_policy_for(find_provider("cerebras").unwrap()).max_concurrency, 2);
         assert_eq!(probe_policy_for(find_provider("groq").unwrap()).max_concurrency, 2);
+    }
+
+    #[test]
+    fn classify_http_failure_preserves_real_http_code_and_reason() {
+        let model = DiscoveredModel {
+            id: "mistral-small-latest".to_owned(),
+            name: "Mistral Small".to_owned(),
+        };
+        let redactor = SecretRedactor::new();
+        redactor.register("mistral-secret-key-987654321");
+        let now = Utc::now();
+
+        let p402 = classify_http_failure(
+            &model,
+            model.name.clone(),
+            402,
+            r#"{"object":"error","message":"Payment required for this workspace","type":"payment_required","code":"1300"}"#,
+            None,
+            &redactor,
+            now,
+        );
+        assert_eq!(p402.status, ModelProbeStatus::Unavailable);
+        assert_eq!(p402.status_label, "HTTP 402: Payment required for this workspace");
+        assert!(!p402.status_label.contains("No disponible en free tier"));
+
+        let p429 = classify_http_failure(
+            &model,
+            model.name.clone(),
+            429,
+            r#"{"object":"error","message":"Requests rate limit exceeded"}"#,
+            None,
+            &redactor,
+            now,
+        );
+        assert_eq!(p429.status, ModelProbeStatus::RateLimited);
+        assert_eq!(p429.status_label, "HTTP 429: Requests rate limit exceeded");
+
+        let p403_model = classify_http_failure(
+            &model,
+            model.name.clone(),
+            403,
+            r#"{"object":"error","message":"Model codestral-latest not allowed on current tier"}"#,
+            None,
+            &redactor,
+            now,
+        );
+        assert_eq!(p403_model.status, ModelProbeStatus::Unavailable);
+        assert!(p403_model.status_label.starts_with("HTTP 403: Model codestral-latest"));
+
+        let p400 = classify_http_failure(
+            &model,
+            model.name.clone(),
+            400,
+            r#"{"detail":"Invalid model parameters"}"#,
+            None,
+            &redactor,
+            now,
+        );
+        assert_eq!(p400.status, ModelProbeStatus::Error);
+        assert_eq!(p400.status_label, "HTTP 400: Invalid model parameters");
+
+        let p401 = classify_http_failure(
+            &model,
+            model.name.clone(),
+            401,
+            r#"{"message":"Unauthorized key mistral-secret-key-987654321"}"#,
+            None,
+            &redactor,
+            now,
+        );
+        assert_eq!(p401.status, ModelProbeStatus::AuthError);
+        assert!(p401.status_label.starts_with("HTTP 401:"));
+        assert!(!p401.status_label.contains("mistral-secret-key-987654321"));
+        assert!(p401.status_label.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn extract_hidden_body_error_recognizes_mistral_object_error() {
+        let payload = json!({
+            "object": "error",
+            "message": "Service tier capacity exceeded for this model.",
+            "type": "service_tier_capacity_exceeded",
+            "code": "429"
+        });
+        let extracted = extract_hidden_body_error(&payload).expect("mistral error");
+        assert_eq!(extracted.0, 429);
+        assert!(extracted.1.contains("Service tier capacity exceeded"));
     }
 
     #[derive(Clone, Default)]

@@ -2,7 +2,7 @@ use crate::prober::{
     CatalogModelMeta, EndpointOverrides, fetch_provider_models, is_offline_error, probe_key_models,
 };
 use crate::orchestration::{aggregate_caps, reasoning_capability_json};
-use crate::providers::{DiscoveredModel, find_provider, normalize_provider_id};
+use crate::providers::{DiscoveredModel, find_provider, is_non_chat_model, normalize_provider_id};
 use crate::redact::SecretRedactor;
 use crate::state::{
     AppPaths, KeyRecord, KeyStatus, LOCAL_OLLAMA_KEY_ID, ModelTarget, RouterState, sort_models,
@@ -110,6 +110,9 @@ pub fn extract_catalog_meta(
             .and_then(Value::as_str)
             .unwrap_or(raw_id)
             .to_owned();
+        if is_non_chat_model(&model_id) {
+            continue;
+        }
         if let Some(mtype) = entry.get("type").and_then(Value::as_str)
             && mtype != "chat"
         {
@@ -234,7 +237,7 @@ pub async fn refresh_provider_state(
     let fallback_for_provider = |fallback: Vec<DiscoveredModel>| {
         if spec.local { Vec::new() } else { fallback }
     };
-    let discovered = if first_secret.is_some() || !spec.requires_key_to_probe || spec.id == "openrouter" {
+    let mut discovered = if first_secret.is_some() || !spec.requires_key_to_probe || spec.id == "openrouter" {
         match fetch_provider_models(client, spec, first_secret, endpoints, redactor).await {
             Ok(list) if !list.is_empty() => list,
             Ok(_) => fallback_for_provider(catalog_fallback.clone()),
@@ -260,6 +263,7 @@ pub async fn refresh_provider_state(
     } else {
         Vec::new()
     };
+    discovered.retain(|m| !is_non_chat_model(&m.id));
 
     // Offline resilience: when the endpoint is unreachable keep the last known models untouched
     // (never wipe favorites/combos/selections because the network is down).

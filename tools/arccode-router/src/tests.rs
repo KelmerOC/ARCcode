@@ -1956,3 +1956,203 @@ async fn context_window_validation_skips_small_models_or_returns_409() {
     env.cleanup();
     h.abort();
 }
+
+#[test]
+fn non_chat_models_are_excluded_from_discovery_and_catalog() {
+    use crate::catalog::extract_catalog_meta;
+    use crate::providers::{is_non_chat_model, parse_provider_models};
+
+    for blocked in [
+        "mistral-embed",
+        "codestral-embed",
+        "mistral-ocr-latest",
+        "mistral-ocr-2503",
+        "voxtral-mini-latest",
+        "voxtral-mini-transcribe-2507",
+        "mistral-moderation-latest",
+        "gpt-4o-audio-preview",
+        "playai-tts",
+        "whisper-large-v3",
+        "llama-guard-3-8b",
+    ] {
+        assert!(is_non_chat_model(blocked), "expected {blocked} to be filtered out");
+    }
+
+    for allowed in [
+        "mistral-small-latest",
+        "ministral-8b-latest",
+        "mistral-medium-latest",
+        "codestral-latest",
+        "devstral-small-2505",
+    ] {
+        assert!(!is_non_chat_model(allowed), "expected {allowed} to remain eligible");
+    }
+
+    let mistral_payload = json!({
+        "object": "list",
+        "data": [
+            { "id": "mistral-embed", "capabilities": { "completion_chat": false } },
+            { "id": "codestral-embed" },
+            { "id": "mistral-ocr-latest", "capabilities": { "completion_chat": false } },
+            { "id": "voxtral-mini-latest" },
+            { "id": "voxtral-mini-transcribe-2507" },
+            { "id": "mistral-moderation-latest" },
+            { "id": "mistral-audio-2501" },
+            { "id": "mistral-tts-1" },
+            { "id": "whisper-large-v3" },
+            { "id": "custom-non-chat-tool", "capabilities": { "completion_chat": false } },
+            { "id": "mistral-small-latest", "capabilities": { "completion_chat": true } },
+            { "id": "ministral-8b-latest", "capabilities": { "completion_chat": true } },
+            { "id": "mistral-medium-latest", "capabilities": { "completion_chat": true } },
+            { "id": "codestral-latest", "capabilities": { "completion_chat": true } }
+        ]
+    });
+    let parsed = parse_provider_models("mistral", &mistral_payload);
+    let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "mistral-small-latest",
+            "ministral-8b-latest",
+            "mistral-medium-latest",
+            "codestral-latest",
+        ]
+    );
+
+    let models_dev_catalog = json!({
+        "mistral": {
+            "models": {
+                "mistral-embed": { "id": "mistral-embed", "name": "Mistral Embed" },
+                "mistral-ocr-latest": { "id": "mistral-ocr-latest", "name": "Mistral OCR" },
+                "voxtral-mini-latest": { "id": "voxtral-mini-latest", "name": "Voxtral Mini" },
+                "mistral-small-latest": { "id": "mistral-small-latest", "name": "Mistral Small" }
+            }
+        }
+    });
+    let (meta, fallback) = extract_catalog_meta(Some(&models_dev_catalog), "mistral");
+    assert!(meta.contains_key("mistral-small-latest"));
+    assert!(!meta.contains_key("mistral-embed"));
+    assert!(!meta.contains_key("mistral-ocr-latest"));
+    assert!(!meta.contains_key("voxtral-mini-latest"));
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].id, "mistral-small-latest");
+}
+
+#[tokio::test]
+async fn mistral_probe_filters_non_chat_uses_standard_payload_and_keeps_http_errors() {
+    let probed_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let saw_temperature = Arc::new(AtomicBool::new(false));
+    let probed_clone = probed_models.clone();
+    let temp_clone = saw_temperature.clone();
+
+    let (up, h) = spawn_mock(
+        Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({
+                        "object": "list",
+                        "data": [
+                            { "id": "mistral-embed", "capabilities": { "completion_chat": false } },
+                            { "id": "mistral-ocr-latest", "capabilities": { "completion_chat": false } },
+                            { "id": "voxtral-mini-latest" },
+                            { "id": "voxtral-mini-transcribe-2507" },
+                            { "id": "mistral-moderation-latest" },
+                            { "id": "mistral-small-latest", "capabilities": { "completion_chat": true } },
+                            { "id": "ministral-8b-latest", "capabilities": { "completion_chat": true } },
+                            { "id": "mistral-medium-latest", "capabilities": { "completion_chat": true } },
+                            { "id": "codestral-latest", "capabilities": { "completion_chat": true } }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let probed = probed_clone.clone();
+                    let temp_flag = temp_clone.clone();
+                    async move {
+                        let model = body
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if body.get("temperature").is_some() {
+                            temp_flag.store(true, Ordering::SeqCst);
+                        }
+                        probed.lock().unwrap().push(model.clone());
+                        match model.as_str() {
+                            "mistral-small-latest" | "ministral-8b-latest" | "codestral-latest" => {
+                                (StatusCode::OK, Json(ok_chat_json("pong")))
+                            }
+                            "mistral-medium-latest" => (
+                                StatusCode::PAYMENT_REQUIRED,
+                                Json(json!({
+                                    "object": "error",
+                                    "message": "Upgrade workspace to access mistral-medium-latest",
+                                    "type": "payment_required",
+                                    "code": "1300"
+                                })),
+                            ),
+                            _ => (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "object": "error", "message": "Unexpected non-chat model" })),
+                            ),
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "mistral".to_owned(),
+        ov(
+            Some(format!("http://{up}/v1/models")),
+            Some(format!("http://{up}/v1/chat/completions")),
+        ),
+    );
+    let env = make_env("mistral-probe", overrides).await;
+    let _key_id = env.add_key("mistral", "mistral-live-test-key-0123456789").await;
+
+    let summary = refresh_provider_core(&env.app, "mistral", false)
+        .await
+        .expect("refresh mistral");
+    assert_eq!(summary.discovered_models, 4);
+    assert_eq!(summary.green_models, 3);
+    assert!(
+        !saw_temperature.load(Ordering::SeqCst),
+        "Mistral chat probe must not send temperature"
+    );
+
+    let probed_list = probed_models.lock().unwrap().clone();
+    for forbidden in ["mistral-embed", "mistral-ocr-latest", "voxtral-mini-latest", "mistral-moderation-latest"] {
+        assert!(
+            !probed_list.iter().any(|m| m == forbidden),
+            "non-chat model {forbidden} must never be probed"
+        );
+    }
+
+    let st = env.app.state.read().unwrap();
+    let models = &st.providers["mistral"].keys[0].models;
+    assert_eq!(models.len(), 4);
+    for ok_id in ["mistral-small-latest", "ministral-8b-latest", "codestral-latest"] {
+        let m = models.iter().find(|m| m.id == ok_id).expect("chat model present");
+        assert_eq!(m.status, ModelProbeStatus::Ok, "{ok_id} should be green");
+    }
+    let medium = models
+        .iter()
+        .find(|m| m.id == "mistral-medium-latest")
+        .expect("mistral-medium-latest present");
+    assert_eq!(medium.status, ModelProbeStatus::Unavailable);
+    assert_eq!(
+        medium.status_label,
+        "HTTP 402: Upgrade workspace to access mistral-medium-latest"
+    );
+    assert!(!medium.status_label.contains("No disponible en free tier"));
+
+    drop(st);
+    env.cleanup();
+    h.abort();
+}

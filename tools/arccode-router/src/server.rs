@@ -4,8 +4,8 @@ use crate::orchestration::{
     shared_key_conflicts,
 };
 use crate::prober::{
-    DEFAULT_PROBE_TIMEOUT, EndpointOverrides, fetch_provider_models, is_auth_error,
-    is_offline_error, probe_single_model,
+    DEFAULT_PROBE_TIMEOUT, EndpointOverrides, acquire_probe_permit, fetch_provider_models,
+    is_auth_error, is_offline_error, probe_single_model,
 };
 use crate::providers::{PROVIDERS, find_provider, validate_key_prefix};
 use crate::redact::{SecretRedactor, mask_key};
@@ -1030,17 +1030,20 @@ async fn prevalidate_key(
     let Some(first) = discovered.first() else {
         return Ok(false);
     };
-    let probed = probe_single_model(
-        &app.http_client,
-        spec,
-        Some(key),
-        first,
-        None,
-        app.probe_timeout,
-        &endpoints,
-        &app.redactor,
-    )
-    .await;
+    let probed = {
+        let _permit = acquire_probe_permit(spec, &endpoints).await;
+        probe_single_model(
+            &app.http_client,
+            spec,
+            Some(key),
+            first,
+            None,
+            app.probe_timeout,
+            &endpoints,
+            &app.redactor,
+        )
+        .await
+    };
     if probed.status == ModelProbeStatus::AuthError {
         return Err(rejected());
     }

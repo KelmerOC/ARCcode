@@ -259,10 +259,29 @@ pub fn effective_chat_url(spec: &ProviderSpec, override_url: Option<&str>) -> St
         .unwrap_or_else(|| spec.default_chat_url.to_owned())
 }
 
+/// Returns `true` for non-chat models (embeddings, OCR, voice/audio/TTS/transcription,
+/// moderation, guardrails) that must not be listed as chat candidates or probed against
+/// `/chat/completions`.
+pub fn is_non_chat_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    const NON_CHAT_PATTERNS: &[&str] = &[
+        "embed",
+        "ocr",
+        "voxtral",
+        "transcribe",
+        "moderation",
+        "audio",
+        "tts",
+        "whisper",
+        "guard",
+    ];
+    NON_CHAT_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
 pub fn filter_google_chat_model(item: &Value) -> Option<DiscoveredModel> {
     let raw_name = item.get("name").and_then(Value::as_str)?;
     let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
-    if id.is_empty() {
+    if id.is_empty() || is_non_chat_model(id) {
         return None;
     }
     let lower = id.to_ascii_lowercase();
@@ -272,9 +291,6 @@ pub fn filter_google_chat_model(item: &Value) -> Option<DiscoveredModel> {
         "imagen-",
         "veo-",
         "lyria-",
-        "transcribe",
-        "-tts",
-        "embedding",
         "robotics-",
         "deep-research-",
         "-customtools",
@@ -340,6 +356,9 @@ pub fn parse_provider_models(provider_id: &str, payload: &Value) -> Vec<Discover
                 let Some(id) = item.get("id").and_then(Value::as_str) else {
                     continue;
                 };
+                if is_non_chat_model(id) {
+                    continue;
+                }
                 let is_free_id = id == "openrouter/free" || id.ends_with(":free");
                 let zero_cost = item.get("pricing").is_some_and(|p| {
                     is_zero_price(p.get("prompt")) && is_zero_price(p.get("completion"))
@@ -373,6 +392,9 @@ pub fn parse_provider_models(provider_id: &str, payload: &Value) -> Vec<Discover
                 else {
                     continue;
                 };
+                if is_non_chat_model(id) {
+                    continue;
+                }
                 if seen.insert(id.to_owned()) {
                     out.push(DiscoveredModel {
                         id: id.to_owned(),
@@ -390,12 +412,14 @@ pub fn parse_provider_models(provider_id: &str, payload: &Value) -> Vec<Discover
                 let Some(id) = item.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                let lower = id.to_ascii_lowercase();
-                if lower.contains("whisper")
-                    || lower.contains("tts")
-                    || lower.contains("guard")
-                    || lower.contains("embedding")
-                    || lower.contains("moderation")
+                if is_non_chat_model(id) {
+                    continue;
+                }
+                // Mistral /v1/models explicitly marks non-chat models with capabilities.completion_chat: false.
+                if item
+                    .pointer("/capabilities/completion_chat")
+                    .and_then(Value::as_bool)
+                    == Some(false)
                 {
                     continue;
                 }

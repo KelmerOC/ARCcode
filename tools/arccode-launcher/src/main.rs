@@ -132,25 +132,53 @@ fn parse_runtime_port(runtime_file: &Path) -> Option<u16> {
     digits.parse::<u16>().ok()
 }
 
-fn health_check(port: u16) -> bool {
+fn router_base_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+fn http_status_is_200(resp: &str) -> bool {
+    let Some(status_line) = resp.lines().next() else {
+        return false;
+    };
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    proto.starts_with("HTTP/") && code == "200"
+}
+
+fn http_get_local(port: u16, path: &str, bearer_token: Option<&str>) -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let auth_header = bearer_token
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("Authorization: Bearer {}\r\n", t.trim()))
+        .unwrap_or_default();
     let req = format!(
-        "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}Connection: close\r\n\r\n"
     );
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(512);
+    let _ = stream.take(4096).read_to_end(&mut buf);
+    if buf.is_empty() {
+        return None;
     }
-    let mut buf = [0u8; 512];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    resp.contains("200 OK") && resp.contains("\"ok\"")
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn health_check(port: u16) -> bool {
+    http_get_local(port, "/api/v1/health", None)
+        .is_some_and(|resp| http_status_is_200(&resp) && resp.contains("\"ok\""))
+}
+
+fn auth_check(port: u16, token: &str) -> bool {
+    http_get_local(port, "/api/v1/usage", Some(token))
+        .is_some_and(|resp| http_status_is_200(&resp))
+}
+
+fn router_ready(port: u16, token: &str) -> bool {
+    health_check(port) && auth_check(port, token)
 }
 
 fn ensure_router_running(bin_dir: &Path, arcapp_home: &Path) -> Option<(String, String)> {
@@ -168,10 +196,10 @@ fn ensure_router_running(bin_dir: &Path, arcapp_home: &Path) -> Option<(String, 
     let token_target = local_token_target(arcapp_home);
 
     if let Some(port) = parse_runtime_port(&runtime_file)
-        && health_check(port)
         && let Some(token) = read_win32_credential(&token_target)
+        && router_ready(port, &token)
     {
-        return Some((format!("http://127.0.0.1:{port}/v1"), token));
+        return Some((router_base_url(port), token));
     }
 
     let mut cmd = Command::new(&router_bin);
@@ -189,13 +217,13 @@ fn ensure_router_running(bin_dir: &Path, arcapp_home: &Path) -> Option<(String, 
         return None;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Some(port) = parse_runtime_port(&runtime_file)
-            && health_check(port)
             && let Some(token) = read_win32_credential(&token_target)
+            && router_ready(port, &token)
         {
-            return Some((format!("http://127.0.0.1:{port}/v1"), token));
+            return Some((router_base_url(port), token));
         }
         thread::sleep(Duration::from_millis(60));
     }
@@ -298,5 +326,27 @@ fn main() -> ExitCode {
             eprintln!("arccode: failed to start {}: {e}", core_bin.display());
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_base_url_omits_v1_suffix_for_api_routes() {
+        let url = router_base_url(18765);
+        assert_eq!(url, "http://127.0.0.1:18765");
+        assert!(!url.ends_with("/v1"));
+        assert_eq!(format!("{url}/api/v1/providers"), "http://127.0.0.1:18765/api/v1/providers");
+    }
+
+    #[test]
+    fn http_status_is_200_detects_ok_and_rejects_errors() {
+        assert!(http_status_is_200("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"ok\":true}"));
+        assert!(http_status_is_200("HTTP/1.0 200\r\n\r\n"));
+        assert!(!http_status_is_200("HTTP/1.1 401 Unauthorized\r\n\r\n"));
+        assert!(!http_status_is_200("HTTP/1.1 404 Not Found\r\n\r\n"));
+        assert!(!http_status_is_200(""));
     }
 }
