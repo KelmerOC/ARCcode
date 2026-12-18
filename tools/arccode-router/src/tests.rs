@@ -3497,6 +3497,812 @@ async fn memory_http_endpoints_enforce_auth_validation_secret_blocking_crud_and_
     env.cleanup();
 }
 
+// =============================================================================================
+// Block 1 Hotfixes (BUG-03, BUG-04, BUG-05, BUG-09) & Stage 7B (/grill-me)
+// =============================================================================================
+
+#[tokio::test]
+async fn bug03_sse_premature_cut_rotates_pre_commit_and_synthesizes_stop_post_commit() {
+    use axum::body::Body;
+    use bytes::Bytes;
+
+    let mock_router = Router::new().route(
+        "/or-chat",
+        post(|Json(body): Json<Value>| async move {
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+            tokio::spawn(async move {
+                match model.as_str() {
+                    "broken-empty:free" => {
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b": keepalive\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                            )))
+                            .await;
+                        // Abrupt EOF with zero useful tokens and no finish_reason.
+                    }
+                    "broken-mid:free" => {
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"pensando...\",\"content\":\"mitad\"}}]}\n\n",
+                            )))
+                            .await;
+                        // Abrupt EOF mid-sentence without finish_reason or [DONE].
+                    }
+                    _ => {
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"ok final\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                            )))
+                            .await;
+                    }
+                }
+            });
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+                .unwrap()
+        }),
+    );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "openrouter".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/or-chat"))),
+    );
+    let mut env = make_env("bug03-sse-cut", overrides).await;
+    env.handles.push(up_handle);
+
+    let key_id = env
+        .add_key("openrouter", "sk-or-v1-bug03SingleKey1234567890")
+        .await;
+    env.set_models(
+        "openrouter",
+        &key_id,
+        vec![
+            pm("broken-empty:free", Some(131_072), true),
+            pm("broken-mid:free", Some(131_072), true),
+            pm("healthy:free", Some(131_072), true),
+        ],
+    );
+
+    set_combo_core(
+        &env.app,
+        Some("cut-pre".into()),
+        "Cut Pre",
+        ComboRole::Worker,
+        &[
+            "openrouter/broken-empty:free".to_owned(),
+            "openrouter/healthy:free".to_owned(),
+        ],
+        ThinkingLevel::Medium,
+    )
+    .unwrap();
+    set_combo_core(
+        &env.app,
+        Some("cut-post".into()),
+        "Cut Post",
+        ComboRole::Worker,
+        &[
+            "openrouter/broken-mid:free".to_owned(),
+            "openrouter/healthy:free".to_owned(),
+        ],
+        ThinkingLevel::Medium,
+    )
+    .unwrap();
+
+    // Part A: premature EOF before useful content -> rotates automatically to healthy sibling model.
+    let res_pre = env
+        .client
+        .post(format!("http://{}/v1/chat/completions", env.addr))
+        .bearer_auth(&env.token)
+        .json(&json!({
+            "model": "combo/cut-pre",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hola" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_pre.status(), StatusCode::OK);
+    assert_eq!(
+        res_pre
+            .headers()
+            .get("x-arccode-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("healthy:free")
+    );
+    assert_eq!(
+        res_pre
+            .headers()
+            .get("x-arccode-model-fallbacks")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let body_pre = res_pre.text().await.unwrap();
+    assert!(body_pre.contains("ok final"), "body_pre={body_pre}");
+
+    {
+        let st = env.app.state.read().unwrap();
+        let ck = crate::state::candidate_cooldown_key("openrouter", &key_id, "broken-empty:free");
+        assert!(
+            st.candidate_cooldowns.contains_key(&ck),
+            "broken-empty must enter per-candidate cooldown"
+        );
+        assert_eq!(
+            st.providers["openrouter"].keys[0].status,
+            KeyStatus::Active,
+            "sibling models on the same API key must remain active"
+        );
+    }
+
+    // Part B: premature EOF AFTER emitting tokens -> emits single synthetic finish_reason + single [DONE]
+    // and applies per-candidate cooldown so the next request rotates directly to healthy sibling.
+    let res_post1 = env
+        .client
+        .post(format!("http://{}/v1/chat/completions", env.addr))
+        .bearer_auth(&env.token)
+        .json(&json!({
+            "model": "combo/cut-post",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hola" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_post1.status(), StatusCode::OK);
+    assert_eq!(
+        res_post1
+            .headers()
+            .get("x-arccode-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("broken-mid:free")
+    );
+    let body_post1 = res_post1.text().await.unwrap();
+    assert!(body_post1.contains("mitad"), "body_post1={body_post1}");
+    assert_eq!(
+        body_post1.matches("\"finish_reason\":\"stop\"").count(),
+        1,
+        "must synthesize exactly one finish_reason=stop chunk: {body_post1}"
+    );
+    assert_eq!(
+        body_post1.matches("data: [DONE]").count(),
+        1,
+        "must emit exactly one [DONE] marker: {body_post1}"
+    );
+
+    // Give spawned stream finalizer a moment to write candidate cooldown.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    {
+        let st = env.app.state.read().unwrap();
+        let ck = crate::state::candidate_cooldown_key("openrouter", &key_id, "broken-mid:free");
+        assert!(
+            st.candidate_cooldowns.contains_key(&ck),
+            "broken-mid must enter per-candidate cooldown after post-token cut"
+        );
+    }
+
+    // Next turn on the same combo must skip cooling broken-mid and hit healthy directly.
+    let res_post2 = env
+        .client
+        .post(format!("http://{}/v1/chat/completions", env.addr))
+        .bearer_auth(&env.token)
+        .json(&json!({
+            "model": "combo/cut-post",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "siguiente" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_post2.status(), StatusCode::OK);
+    assert_eq!(
+        res_post2
+            .headers()
+            .get("x-arccode-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("healthy:free")
+    );
+    assert_eq!(
+        res_post2
+            .headers()
+            .get("x-arccode-rotated-count")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn bug04_timeout_puts_only_failed_model_in_cooldown_and_rotates_same_key() {
+    let slow_hits = Arc::new(AtomicUsize::new(0));
+    let slow_hits_clone = slow_hits.clone();
+
+    let mock_router = Router::new().route(
+        "/or-chat",
+        post(move |Json(body): Json<Value>| {
+            let hits = slow_hits_clone.clone();
+            async move {
+                let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                if model == "slow-timeout:free" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "choices": [{ "message": { "content": "too late" } }] })),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{ "message": { "content": "fast ok" } }],
+                            "usage": { "prompt_tokens": 12, "completion_tokens": 5 }
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "openrouter".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/or-chat"))),
+    );
+    let mut env = make_env("bug04-timeout", overrides).await;
+    env.handles.push(up_handle);
+    env.app
+        .set_revolver_timeouts(Duration::from_millis(180), Duration::from_millis(180));
+
+    let key_id = env
+        .add_key("openrouter", "sk-or-v1-bug04SingleKey1234567890")
+        .await;
+    env.set_models(
+        "openrouter",
+        &key_id,
+        vec![
+            pm("slow-timeout:free", Some(131_072), false),
+            pm("fast-ok:free", Some(131_072), false),
+        ],
+    );
+    set_combo_core(
+        &env.app,
+        Some("or-timeout".into()),
+        "OR Timeout",
+        ComboRole::Worker,
+        &[
+            "openrouter/slow-timeout:free".to_owned(),
+            "openrouter/fast-ok:free".to_owned(),
+        ],
+        ThinkingLevel::Low,
+    )
+    .unwrap();
+
+    // Call 1: slow-timeout exceeds 180ms -> enters per-candidate cooldown -> rotates to fast-ok on SAME key.
+    let (s1, h1, v1) = env.chat("combo/or-timeout", &[], json!({})).await;
+    assert_eq!(s1, 200, "first call failed: {v1}");
+    assert_eq!(
+        h1.get("x-arccode-model").and_then(|v| v.to_str().ok()),
+        Some("fast-ok:free")
+    );
+    assert_eq!(
+        h1.get("x-arccode-model-fallbacks")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+
+    {
+        let st = env.app.state.read().unwrap();
+        let ck = crate::state::candidate_cooldown_key("openrouter", &key_id, "slow-timeout:free");
+        assert!(st.candidate_cooldowns.contains_key(&ck));
+        assert_eq!(st.providers["openrouter"].keys[0].status, KeyStatus::Active);
+    }
+
+    // Call 2: skips cooling slow-timeout immediately without waiting another timeout.
+    let (s2, h2, v2) = env.chat("combo/or-timeout", &[], json!({})).await;
+    assert_eq!(s2, 200, "second call failed: {v2}");
+    assert_eq!(
+        h2.get("x-arccode-model").and_then(|v| v.to_str().ok()),
+        Some("fast-ok:free")
+    );
+    assert_eq!(
+        h2.get("x-arccode-rotated-count")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        slow_hits.load(Ordering::SeqCst),
+        1,
+        "cooling model must not be re-hit on the second request"
+    );
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn bug05_concurrent_provider_refresh_never_clobbers_live_usage_or_context_window() {
+    let mock_router = Router::new()
+        .route(
+            "/google-models",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(260)).await;
+                Json(json!({
+                    "data": [{ "id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro" }]
+                }))
+            }),
+        )
+        .route(
+            "/google-chat",
+            post(|| async {
+                Json(json!({
+                    "choices": [{ "message": { "content": "from google" } }],
+                    "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+                }))
+            }),
+        )
+        .route(
+            "/or-chat",
+            post(|| async {
+                Json(json!({
+                    "choices": [{ "message": { "content": "from openrouter" } }],
+                    "usage": { "prompt_tokens": 55, "completion_tokens": 15 }
+                }))
+            }),
+        );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "google".to_owned(),
+        ov(
+            Some(format!("http://{up_addr}/google-models")),
+            Some(format!("http://{up_addr}/google-chat")),
+        ),
+    );
+    overrides.insert(
+        "openrouter".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/or-chat"))),
+    );
+    let mut env = make_env("bug05-usage-merge", overrides).await;
+    env.handles.push(up_handle);
+
+    let g_key = env
+        .add_key("google", "AIzaSyBug05GoogleTestKey1234567890")
+        .await;
+    let or_key = env
+        .add_key("openrouter", "sk-or-v1-Bug05OpenRouterKey123456")
+        .await;
+    env.set_models(
+        "google",
+        &g_key,
+        vec![pm("gemini-2.5-pro", Some(1_000_000), true)],
+    );
+    env.set_models(
+        "openrouter",
+        &or_key,
+        vec![pm("qwen-coder:free", Some(131_072), true)],
+    );
+
+    // Turn 1: Google (1M context) becomes last_provider.
+    let (s1, _, v1) = env.chat("google/gemini-2.5-pro", &[], json!({})).await;
+    assert_eq!(s1, 200, "google turn failed: {v1}");
+    let u1 = env.get_json("/api/v1/usage").await;
+    assert_eq!(u1["usage"]["last_provider"], "google");
+    assert_eq!(u1["usage"]["last_context_window"], 1_000_000);
+
+    // Concurrently start a slow Google catalog refresh (snapshots old `last_provider=google`)
+    // AND execute a real OpenRouter turn (131_072 context) while the refresh is in-flight.
+    let app_for_refresh = env.app.clone();
+    let refresh_task = tokio::spawn(async move {
+        refresh_provider_core(&app_for_refresh, "google", true)
+            .await
+            .expect("refresh google")
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let (s2, _, v2) = env.chat("openrouter/qwen-coder:free", &[], json!({})).await;
+    assert_eq!(s2, 200, "openrouter turn failed: {v2}");
+
+    refresh_task.await.unwrap();
+
+    // After the slow refresh finishes, live telemetry MUST still reflect OpenRouter + 131_072!
+    let u2 = env.get_json("/api/v1/usage").await;
+    assert_eq!(u2["usage"]["last_provider"], "openrouter");
+    assert_eq!(u2["usage"]["last_model"], "qwen-coder:free");
+    assert_eq!(u2["usage"]["last_key_id"], or_key);
+    assert_eq!(u2["usage"]["last_context_window"], 131_072);
+    assert!(u2["usage"]["last_updated_at_ms"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(u2["usage"]["total_requests"], 2);
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn bug09_orchestrator_vs_worker_routes_audit_separation_and_solo_warning() {
+    let mock_router = Router::new()
+        .route(
+            "/g-chat",
+            post(|| async {
+                Json(json!({
+                    "choices": [{ "message": { "content": "plan" } }],
+                    "usage": { "prompt_tokens": 40, "completion_tokens": 10 }
+                }))
+            }),
+        )
+        .route(
+            "/c-chat",
+            post(|| async {
+                Json(json!({
+                    "choices": [{ "message": { "content": "patch" } }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 30 }
+                }))
+            }),
+        );
+    let (up_addr, up_handle) = spawn_mock(mock_router).await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "google".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/g-chat"))),
+    );
+    overrides.insert(
+        "cerebras".to_owned(),
+        ov(None, Some(format!("http://{up_addr}/c-chat"))),
+    );
+    let mut env = make_env("bug09-orch-audit", overrides).await;
+    env.handles.push(up_handle);
+
+    let g_key = env
+        .add_key("google", "AIzaSyBug09OrchGoogleKey1234567890")
+        .await;
+    let c_key = env
+        .add_key("cerebras", "csk-Bug09WorkerCerebrasKey1234567")
+        .await;
+    env.set_models(
+        "google",
+        &g_key,
+        vec![pm("gemini-2.5-pro", Some(1_000_000), true)],
+    );
+    env.set_models(
+        "cerebras",
+        &c_key,
+        vec![pm("llama-3.3-70b", Some(128_000), false)],
+    );
+
+    let (s_orch, v_orch) = env
+        .post_json(
+            "/api/v1/orchestrators",
+            json!({
+                "id": "dev-team",
+                "name": "Dev Team",
+                "orchestrators": [{ "provider": "google", "model": "gemini-2.5-pro", "key_id": g_key }],
+                "workers": [{ "provider": "cerebras", "model": "llama-3.3-70b", "key_id": c_key }],
+                "allow_shared_key": false
+            }),
+        )
+        .await;
+    assert_eq!(s_orch, 200, "create orch: {v_orch}");
+    assert_eq!(v_orch["orchestrator"]["orchestrator_route"], "orch/dev-team");
+    assert_eq!(v_orch["orchestrator"]["worker_route"], "orch-worker/dev-team");
+    assert_eq!(v_orch["orchestrator"]["worker_combos_available"], 1);
+    assert_eq!(v_orch["orchestrator"]["solo_mode"], false);
+    assert!(v_orch["orchestrator"]["warning"].is_null());
+
+    // Execute 2 orchestrator turns and 1 worker turn under the same session.
+    let (s_o1, _, _) = env
+        .chat("orch/dev-team", &[("x-arccode-session", "s-bug09")], json!({}))
+        .await;
+    let (s_o2, _, _) = env
+        .chat("orch/dev-team", &[("x-arccode-session", "s-bug09")], json!({}))
+        .await;
+    let (s_w1, _, _) = env
+        .chat(
+            "orch-worker/dev-team",
+            &[("x-arccode-session", "s-bug09")],
+            json!({}),
+        )
+        .await;
+    assert_eq!((s_o1, s_o2, s_w1), (200, 200, 200));
+
+    let audit = env.get_json("/api/v1/audit?session=s-bug09").await;
+    assert_eq!(audit["totals"]["requests"], 3);
+    assert_eq!(audit["totals"]["orchestrator_calls"], 2);
+    assert_eq!(audit["totals"]["worker_calls"], 1);
+    assert_eq!(audit["totals"]["worker_solo_calls"], 0);
+
+    // Put the worker key into cooldown -> status reports solo_mode=true and readable warning.
+    {
+        let mut st = env.app.state.write().unwrap();
+        let rec = &mut st.providers.get_mut("cerebras").unwrap().keys[0];
+        rec.status = KeyStatus::Cooldown;
+        rec.cooldown_until_ms = Some(chrono::Utc::now().timestamp_millis() + 60_000);
+    }
+    let status = env.get_json("/api/v1/orchestrators/dev-team/status").await;
+    assert_eq!(status["orchestrator_route"], "orch/dev-team");
+    assert_eq!(status["worker_route"], "orch-worker/dev-team");
+    assert_eq!(status["worker_combos_available"], 0);
+    assert_eq!(status["solo_mode"], true);
+    assert!(
+        status["warning"]
+            .as_str()
+            .is_some_and(|w| !w.trim().is_empty()),
+        "expected non-empty solo mode warning: {status}"
+    );
+
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn grill_me_http_lifecycle_frozen_profile_secrets_and_memory_promotion() {
+    let env = make_env("grill-http", BTreeMap::new()).await;
+
+    // 1. All /api/v1/grill/* endpoints require Bearer authentication.
+    let unauth_endpoints = [
+        (reqwest::Method::GET, "/api/v1/grill/sessions"),
+        (reqwest::Method::POST, "/api/v1/grill/sessions"),
+        (reqwest::Method::GET, "/api/v1/grill/sessions/demo"),
+        (reqwest::Method::POST, "/api/v1/grill/sessions/demo/turn"),
+        (reqwest::Method::POST, "/api/v1/grill/sessions/demo/complete"),
+        (
+            reqwest::Method::POST,
+            "/api/v1/grill/sessions/demo/prompt-pack",
+        ),
+    ];
+    for (method, path) in unauth_endpoints {
+        let res = env
+            .client
+            .request(method, format!("http://{}{path}", env.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "path={path}");
+    }
+
+    // 2. Missing repo_path and project_hash -> 400 missing_project_ref.
+    let (s_miss, _, v_miss) = env
+        .req(reqwest::Method::GET, "/api/v1/grill/sessions", None, &[])
+        .await;
+    assert_eq!(s_miss, 400);
+    assert_eq!(v_miss["error"]["code"], "missing_project_ref");
+
+    let repo_win = r"D:\Repos\GrillDemo";
+    let repo_alt = "d:/repos/grilldemo/";
+
+    // 3. Secret in frozen_profile is blocked with 400 secret_detected.
+    let (s_sec, v_sec) = env
+        .post_json(
+            "/api/v1/grill/sessions",
+            json!({
+                "repo_path": repo_win,
+                "goal": "Definir flujo de entrevistas",
+                "frozen_profile": ["No filtrar AIzaSyFakeGoogleSecretValue1234567890"]
+            }),
+        )
+        .await;
+    assert_eq!(s_sec, 400);
+    assert_eq!(v_sec["error"]["code"], "secret_detected");
+
+    // 4. Create clean session with immutable frozen_profile.
+    let (s_create, v_create) = env
+        .post_json(
+            "/api/v1/grill/sessions",
+            json!({
+                "id": "arquitectura-7b",
+                "repo_path": repo_win,
+                "goal": "Diseñar motor /grill-me con memoria persistente 🚀",
+                "mode": "strict",
+                "frozen_profile": [
+                    "Cero crates nuevos en Cargo.toml",
+                    "Bloqueo estricto de secretos antes de persistir",
+                    "Una sola pregunta abierta por turno"
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(s_create, 200, "create grill: {v_create}");
+    assert_eq!(v_create["ok"], true);
+    let project_hash = v_create["session"]["project_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(v_create["session"]["id"], "arquitectura-7b");
+    assert_eq!(v_create["session"]["mode"], "strict");
+    assert_eq!(v_create["session"]["status"], "active");
+    assert_eq!(
+        v_create["session"]["frozen_profile"].as_array().unwrap().len(),
+        3
+    );
+
+    // 5. GET list with Windows/POSIX variant path + GET single by project_hash.
+    let list = env
+        .get_json(&format!(
+            "/api/v1/grill/sessions?repo_path={repo_alt}&status=active"
+        ))
+        .await;
+    assert_eq!(list["ok"], true);
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 1);
+    let single = env
+        .get_json(&format!(
+            "/api/v1/grill/sessions/arquitectura-7b?project_hash={project_hash}"
+        ))
+        .await;
+    assert_eq!(single["session"]["id"], "arquitectura-7b");
+
+    // 6. Reject mutating frozen_profile and invalid question/answer combinations in /turn.
+    let (s_imm, v_imm) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/turn",
+            json!({
+                "project_hash": project_hash,
+                "question": "P1",
+                "frozen_profile": ["intento de cambio"]
+            }),
+        )
+        .await;
+    assert_eq!(s_imm, 400);
+    assert_eq!(v_imm["error"]["code"], "frozen_profile_immutable");
+
+    let (s_both, v_both) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/turn",
+            json!({
+                "project_hash": project_hash,
+                "question": "P1",
+                "answer": "R1"
+            }),
+        )
+        .await;
+    assert_eq!(s_both, 400);
+    assert_eq!(v_both["error"]["code"], "invalid_turn");
+
+    let (s_none, v_none) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/turn",
+            json!({ "project_hash": project_hash }),
+        )
+        .await;
+    assert_eq!(s_none, 400);
+    assert_eq!(v_none["error"]["code"], "invalid_turn");
+
+    // 7. Ask Q1, reject Q2 (409 pending_question), reject secret in answer, then answer Q1 cleanly.
+    let (s_q1, v_q1) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/turn",
+            json!({
+                "project_hash": project_hash,
+                "question": "¿Cuándo queda congelado frozen_profile?",
+                "recommended_option": "Inmutable al crear la sesión"
+            }),
+        )
+        .await;
+    assert_eq!(s_q1, 200, "ask q1: {v_q1}");
+    assert_eq!(v_q1["session"]["qa_log"].as_array().unwrap().len(), 1);
+
+    let (s_q2, v_q2) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/turn",
+            json!({
+                "project_hash": project_hash,
+                "question": "¿Segunda pregunta simultánea?"
+            }),
+        )
+        .await;
+    assert_eq!(s_q2, 409);
+    assert_eq!(v_q2["error"]["code"], "pending_question");
+
+    let (s_asec, v_asec) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/turn",
+            json!({
+                "project_hash": project_hash,
+                "answer": "Usar clave sk-1234567890abcdefghijklmnop"
+            }),
+        )
+        .await;
+    assert_eq!(s_asec, 400);
+    assert_eq!(v_asec["error"]["code"], "secret_detected");
+
+    let (s_a1, v_a1) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/turn",
+            json!({
+                "project_hash": project_hash,
+                "answer": "Inmutable desde la creación, validado con 400 en /turn."
+            }),
+        )
+        .await;
+    assert_eq!(s_a1, 200, "answer q1: {v_a1}");
+    assert_eq!(
+        v_a1["session"]["qa_log"][0]["answer"],
+        "Inmutable desde la creación, validado con 400 en /turn."
+    );
+
+    // 8. Prompt-pack respects max_bytes strictly on multibyte UTF-8 boundary.
+    let (s_pack, v_pack) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/prompt-pack",
+            json!({
+                "project_hash": project_hash,
+                "max_bytes": 512
+            }),
+        )
+        .await;
+    assert_eq!(s_pack, 200, "prompt-pack: {v_pack}");
+    assert_eq!(v_pack["ok"], true);
+    let md = v_pack["markdown"].as_str().unwrap();
+    let bytes = v_pack["bytes"].as_u64().unwrap() as usize;
+    assert_eq!(bytes, md.len());
+    assert!(bytes <= 512);
+    assert!(md.contains("Reglas congeladas"));
+
+    // 9. /complete blocks secret in summary BEFORE persisting or promoting.
+    let (s_csec, v_csec) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/complete",
+            json!({
+                "project_hash": project_hash,
+                "summary": "Resumen con sk-1234567890abcdefghijklmnop",
+                "promote_to_memory": true
+            }),
+        )
+        .await;
+    assert_eq!(s_csec, 400);
+    assert_eq!(v_csec["error"]["code"], "secret_detected");
+
+    // 10. Complete cleanly with promote_to_memory: true -> creates entry in memory.rs (source == "grill_me").
+    let (s_done, v_done) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/complete",
+            json!({
+                "project_hash": project_hash,
+                "summary": "Se aprobó el perfil congelado inmutable y bloqueo estricto de secretos.",
+                "promote_to_memory": true,
+                "memory_kind": "decision",
+                "memory_tags": ["stage-7b"],
+                "memory_pinned": true
+            }),
+        )
+        .await;
+    assert_eq!(s_done, 200, "complete grill: {v_done}");
+    assert_eq!(v_done["ok"], true);
+    assert_eq!(v_done["session"]["status"], "completed");
+    let promoted = v_done["promoted_memory_ids"].as_array().unwrap();
+    assert_eq!(promoted.len(), 1);
+    let promoted_id = promoted[0].as_str().unwrap().to_owned();
+
+    // Verify promoted memory entry is visible via Stage 7A GET /api/v1/memory.
+    let mem = env
+        .get_json(&format!("/api/v1/memory?project_hash={project_hash}"))
+        .await;
+    assert_eq!(mem["ok"], true);
+    let entries = mem["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], promoted_id);
+    assert_eq!(entries[0]["source"], "grill_me");
+    assert_eq!(entries[0]["kind"], "decision");
+    assert_eq!(entries[0]["pinned"], true);
+
+    // 11. Completing again returns 409 already_closed.
+    let (s_again, v_again) = env
+        .post_json(
+            "/api/v1/grill/sessions/arquitectura-7b/complete",
+            json!({ "project_hash": project_hash }),
+        )
+        .await;
+    assert_eq!(s_again, 409);
+    assert_eq!(v_again["error"]["code"], "already_closed");
+
+    env.cleanup();
+}
+
 
 
 

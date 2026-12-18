@@ -331,6 +331,21 @@ pub struct ProviderUsage {
     pub estimated_cost_usd: f64,
 }
 
+/// Per-candidate `(provider, key_id, model)` cooldown entry for timeouts, stalls, and broken SSE streams.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CandidateCooldown {
+    pub cooldown_until_ms: i64,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub last_reason: Option<String>,
+}
+
+/// Canonical lookup key for a `(provider, key_id, model)` candidate cooldown entry.
+pub fn candidate_cooldown_key(provider: &str, key_id: &str, model: &str) -> String {
+    format!("{provider}/{key_id}/{model}")
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageTotals {
     pub total_requests: u64,
@@ -343,6 +358,12 @@ pub struct UsageTotals {
     pub last_provider: Option<String>,
     pub last_model: Option<String>,
     pub last_key_slot: Option<String>,
+    #[serde(default)]
+    pub last_key_id: Option<String>,
+    #[serde(default)]
+    pub last_context_window: Option<u64>,
+    #[serde(default)]
+    pub last_updated_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -361,6 +382,8 @@ pub struct RouterState {
     pub orchestrators: Vec<OrchestratorConfig>,
     #[serde(default)]
     pub audit: Vec<TurnAuditEntry>,
+    #[serde(default)]
+    pub candidate_cooldowns: BTreeMap<String, CandidateCooldown>,
 }
 
 fn default_version() -> u32 {
@@ -377,6 +400,7 @@ impl Default for RouterState {
             usage: UsageTotals::default(),
             orchestrators: Vec::new(),
             audit: Vec::new(),
+            candidate_cooldowns: BTreeMap::new(),
         }
     }
 }
@@ -397,6 +421,7 @@ pub struct AppPaths {
     pub packs_dir: PathBuf,
     pub sandboxes_dir: PathBuf,
     pub memory_dir: PathBuf,
+    pub grill_dir: PathBuf,
     pub state_file: PathBuf,
     pub runtime_file: PathBuf,
     pub models_dev_cache: PathBuf,
@@ -414,6 +439,7 @@ impl AppPaths {
         let packs_dir = arccode_root.join("packs");
         let sandboxes_dir = arcapp_home.join("sandboxes");
         let memory_dir = arcapp_home.join("memory");
+        let grill_dir = arcapp_home.join("grill");
         let canonical_str = arcapp_home.to_string_lossy().to_ascii_lowercase();
         let scope = fnv1a_hex(canonical_str.as_bytes());
         Self {
@@ -427,6 +453,7 @@ impl AppPaths {
             packs_dir,
             sandboxes_dir,
             memory_dir,
+            grill_dir,
             arcapp_home,
             scope,
         }
@@ -469,6 +496,8 @@ impl AppPaths {
             .map_err(|e| format!("No se pudo crear {}: {e}", self.sandboxes_dir.display()))?;
         fs::create_dir_all(&self.memory_dir)
             .map_err(|e| format!("No se pudo crear {}: {e}", self.memory_dir.display()))?;
+        fs::create_dir_all(&self.grill_dir)
+            .map_err(|e| format!("No se pudo crear {}: {e}", self.grill_dir.display()))?;
         Ok(())
     }
 

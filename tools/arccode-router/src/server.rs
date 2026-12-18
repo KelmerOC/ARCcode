@@ -1,4 +1,9 @@
 use crate::catalog::{refresh_provider_state, sync_opencode_config};
+use crate::grill::{
+    CompleteGrillRequest, CreateGrillSessionRequest, GrillError, GrillPromptPackRequest,
+    GrillTurnRequest, build_grill_prompt_pack, complete_grill_session, create_grill_session,
+    get_grill_session, list_grill_sessions, record_grill_turn,
+};
 use crate::memory::{
     CreateMemoryRequest, ListMemoryFilter, MemoryContextRequest, MemoryError, UpdateMemoryRequest,
     build_memory_context, create_memory_entry, delete_memory_entry, list_memory,
@@ -18,7 +23,7 @@ use crate::prober::{
 };
 use crate::providers::{PROVIDERS, find_provider, validate_key_prefix};
 use crate::redact::{SecretRedactor, mask_key};
-use crate::revolver::{DEFAULT_KEEPALIVE_INTERVAL, execute_chat_completion};
+use crate::revolver::{DEFAULT_KEEPALIVE_INTERVAL, execute_chat_completion, timeouts_for_scope};
 use crate::sandbox::{
     CreateSandboxRequest, ExecSandboxRequest, KillSandboxRequest, PolicyCheckRequest,
     PromoteSandboxRequest, SandboxError, check_policy, create_sandbox, diff_sandbox,
@@ -66,6 +71,15 @@ impl AppServerState {
         self.paths.save_state(&snapshot)?;
         sync_opencode_config(&self.paths, base_url, &snapshot)?;
         Ok(())
+    }
+
+    pub fn revolver_timeouts(&self) -> (Duration, Duration) {
+        timeouts_for_scope(&self.paths.scope)
+    }
+
+    #[cfg(test)]
+    pub fn set_revolver_timeouts(&self, upstream: Duration, stall: Duration) {
+        crate::revolver::set_timeouts_for_scope(&self.paths.scope, upstream, stall);
     }
 }
 
@@ -870,6 +884,11 @@ async fn handle_audit(
     matching.drain(0..skip);
     let prompt: u64 = matching.iter().map(|e| e.prompt_tokens).sum();
     let completion: u64 = matching.iter().map(|e| e.completion_tokens).sum();
+    let orchestrator_calls = matching.iter().filter(|e| e.role == "orchestrator").count();
+    let worker_calls = matching.iter().filter(|e| e.role == "worker").count();
+    let worker_solo_calls = matching.iter().filter(|e| e.role == "worker_solo").count();
+    let combo_calls = matching.iter().filter(|e| e.role == "combo").count();
+    let direct_calls = matching.iter().filter(|e| e.role == "direct").count();
     Json(json!({
         "entries": matching,
         "totals": {
@@ -877,6 +896,11 @@ async fn handle_audit(
             "prompt_tokens": prompt,
             "completion_tokens": completion,
             "errors": matching.iter().filter(|e| e.status != "ok").count(),
+            "orchestrator_calls": orchestrator_calls,
+            "worker_calls": worker_calls,
+            "worker_solo_calls": worker_solo_calls,
+            "combo_calls": combo_calls,
+            "direct_calls": direct_calls,
         }
     }))
     .into_response()
@@ -959,6 +983,7 @@ async fn handle_chat_completions(
     if let Err(r) = check_auth(&headers, &app.local_token) {
         return r;
     }
+    let (upstream_timeout, stream_stall_timeout) = app.revolver_timeouts();
     let resp = execute_chat_completion(
         &app.http_client,
         app.vault.as_ref(),
@@ -968,6 +993,8 @@ async fn handle_chat_completions(
         &headers,
         payload,
         app.keepalive_interval,
+        upstream_timeout,
+        stream_stall_timeout,
     )
     .await;
     // Persist updated active slot, cooldowns, and usage counters safely after execution.
@@ -1648,6 +1675,221 @@ async fn handle_memory_context(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// /grill-me Interview Engine & Frozen Session Profile (Stage 7B)
+// ---------------------------------------------------------------------------------------------
+
+fn grill_error_response(app: &AppServerState, err: GrillError) -> Response {
+    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let err_obj = json!({
+        "message": app.redactor.redact(&err.message),
+        "code": err.code,
+        "status": status.as_u16(),
+    });
+    (status, Json(json!({ "error": err_obj }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct ListGrillSessionsQuery {
+    repo_path: Option<String>,
+    project_hash: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GetGrillSessionQuery {
+    repo_path: Option<String>,
+    project_hash: Option<String>,
+}
+
+async fn handle_create_grill_session(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: CreateGrillSessionRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    let redactor = app.redactor.clone();
+    match tokio::task::spawn_blocking(move || create_grill_session(&paths, req, &redactor)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => grill_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error creando sesion /grill-me: {e}"),
+        ),
+    }
+}
+
+async fn handle_list_grill_sessions(
+    State(app): State<Arc<AppServerState>>,
+    axum::extract::Query(query): axum::extract::Query<ListGrillSessionsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || {
+        list_grill_sessions(
+            &paths,
+            query.repo_path.as_deref(),
+            query.project_hash.as_deref(),
+            query.status.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => grill_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error listando sesiones /grill-me: {e}"),
+        ),
+    }
+}
+
+async fn handle_get_grill_session(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<GetGrillSessionQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || {
+        get_grill_session(
+            &paths,
+            &id,
+            query.repo_path.as_deref(),
+            query.project_hash.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => grill_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error consultando sesion /grill-me: {e}"),
+        ),
+    }
+}
+
+async fn handle_grill_turn(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: GrillTurnRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    let redactor = app.redactor.clone();
+    match tokio::task::spawn_blocking(move || record_grill_turn(&paths, &id, req, &redactor)).await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => grill_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error registrando turno /grill-me: {e}"),
+        ),
+    }
+}
+
+async fn handle_complete_grill_session(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: CompleteGrillRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    let redactor = app.redactor.clone();
+    match tokio::task::spawn_blocking(move || complete_grill_session(&paths, &id, req, &redactor))
+        .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => grill_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error completando sesion /grill-me: {e}"),
+        ),
+    }
+}
+
+async fn handle_grill_prompt_pack(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let req: GrillPromptPackRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                &app,
+                StatusCode::BAD_REQUEST,
+                &format!("[invalid_request] {e}"),
+            );
+        }
+    };
+    let paths = app.paths.clone();
+    match tokio::task::spawn_blocking(move || build_grill_prompt_pack(&paths, &id, req)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => grill_error_response(&app, err),
+        Err(e) => api_error(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Error generando prompt-pack /grill-me: {e}"),
+        ),
+    }
+}
+
 pub fn build_router(app: Arc<AppServerState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(handle_health))
@@ -1707,6 +1949,20 @@ pub fn build_router(app: Arc<AppServerState>) -> Router {
         .route(
             "/api/v1/memory/{id}",
             patch(handle_update_memory).delete(handle_delete_memory),
+        )
+        .route(
+            "/api/v1/grill/sessions",
+            get(handle_list_grill_sessions).post(handle_create_grill_session),
+        )
+        .route("/api/v1/grill/sessions/{id}", get(handle_get_grill_session))
+        .route("/api/v1/grill/sessions/{id}/turn", post(handle_grill_turn))
+        .route(
+            "/api/v1/grill/sessions/{id}/complete",
+            post(handle_complete_grill_session),
+        )
+        .route(
+            "/api/v1/grill/sessions/{id}/prompt-pack",
+            post(handle_grill_prompt_pack),
         )
         .route("/api/v1/audit", get(handle_audit))
         .route("/api/v1/usage", get(handle_usage))
@@ -1935,8 +2191,74 @@ pub async fn refresh_provider_core(
     .await?;
 
     {
+        // BUG-05 fix: surgically merge ONLY the refreshed provider and its ghost-model pruning
+        // so concurrent Revolver turns (usage, last_provider/model/context_window, audit,
+        // other providers and per-candidate cooldowns) are NEVER clobbered by a stale snapshot.
         let mut guard = app.state.write().expect("state lock");
-        *guard = working_state;
+        let refreshed_prov_opt = working_state.providers.remove(spec.id);
+        let live_model_ids: std::collections::BTreeSet<String> = refreshed_prov_opt
+            .as_ref()
+            .map(|p| {
+                p.keys
+                    .iter()
+                    .flat_map(|k| k.models.iter().map(|m| m.id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(mut refreshed_prov) = refreshed_prov_opt {
+            if let Some(existing_prov) = guard.providers.get(spec.id) {
+                for existing_key in &existing_prov.keys {
+                    if !refreshed_prov
+                        .keys
+                        .iter()
+                        .any(|k| k.key_id == existing_key.key_id)
+                    {
+                        refreshed_prov.keys.push(existing_key.clone());
+                    }
+                }
+            }
+            guard.providers.insert(spec.id.to_owned(), refreshed_prov);
+        }
+
+        if !summary.offline && (summary.discovered_models > 0 || !summary.removed_models.is_empty())
+        {
+            let removed_set: std::collections::BTreeSet<&str> =
+                summary.removed_models.iter().map(String::as_str).collect();
+            let is_ghost_model = |model_id: &str| {
+                removed_set.contains(model_id)
+                    || (!live_model_ids.is_empty() && !live_model_ids.contains(model_id))
+            };
+            guard.favorites.retain(|fav| {
+                let Some((p, m)) = fav.split_once('/') else {
+                    return true;
+                };
+                p != spec.id || !is_ghost_model(m)
+            });
+            for combo in &mut guard.combos {
+                combo
+                    .models
+                    .retain(|t| t.provider != spec.id || !is_ghost_model(&t.model));
+            }
+            for orch in &mut guard.orchestrators {
+                orch.orchestrators
+                    .retain(|t| t.provider != spec.id || !is_ghost_model(&t.model));
+                orch.workers
+                    .retain(|t| t.provider != spec.id || !is_ghost_model(&t.model));
+            }
+            guard.candidate_cooldowns.retain(|key, _cd| {
+                let mut parts = key.splitn(3, '/');
+                let Some(prov) = parts.next() else {
+                    return true;
+                };
+                let Some(_key_id) = parts.next() else {
+                    return true;
+                };
+                let Some(model) = parts.next() else {
+                    return true;
+                };
+                prov != spec.id || !is_ghost_model(model)
+            });
+        }
     }
     app.persist_and_sync(None)?;
     Ok(summary)

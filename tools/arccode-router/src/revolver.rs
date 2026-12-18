@@ -3,8 +3,8 @@ use crate::prober::{EndpointOverrides, extract_hidden_body_error, should_enforce
 use crate::providers::{ProviderSpec, effective_chat_url, find_provider, normalize_provider_id};
 use crate::redact::SecretRedactor;
 use crate::state::{
-    KeyStatus, LOCAL_OLLAMA_KEY_ID, ModelTarget, OrchestratorConfig, RouterState, ThinkingLevel,
-    TurnAuditEntry, push_audit,
+    CandidateCooldown, KeyStatus, LOCAL_OLLAMA_KEY_ID, ModelTarget, OrchestratorConfig,
+    RouterState, ThinkingLevel, TurnAuditEntry, candidate_cooldown_key, push_audit,
 };
 use crate::vault::VaultBackend;
 use axum::body::Body;
@@ -21,9 +21,32 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const MAX_COOLDOWN_SECS: i64 = 900;
 const BASE_429_COOLDOWN_SECS: i64 = 30;
+const CANDIDATE_COOLDOWN_BASE_SECS: i64 = 45;
+const PRECOMMIT_SSE_BUFFER_CAP: usize = 65_536;
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Max time a request waits in the sequential queue of a shared API key.
 const QUEUE_WAIT_LIMIT: Duration = Duration::from_secs(300);
+
+static SCOPE_TIMEOUTS: OnceLock<RwLock<BTreeMap<String, (Duration, Duration)>>> = OnceLock::new();
+
+/// Returns `(upstream_timeout, stream_stall_timeout)` for a router `scope` (defaults to 60s / 45s).
+pub fn timeouts_for_scope(scope: &str) -> (Duration, Duration) {
+    SCOPE_TIMEOUTS
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .and_then(|map| map.get(scope).copied())
+        .unwrap_or((DEFAULT_UPSTREAM_TIMEOUT, DEFAULT_STREAM_STALL_TIMEOUT))
+}
+
+#[cfg(test)]
+pub fn set_timeouts_for_scope(scope: &str, upstream: Duration, stall: Duration) {
+    let lock = SCOPE_TIMEOUTS.get_or_init(|| RwLock::new(BTreeMap::new()));
+    if let Ok(mut map) = lock.write() {
+        map.insert(scope.to_owned(), (upstream, stall));
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -54,8 +77,9 @@ enum AttemptOutcome {
     },
     SuccessStream {
         status: StatusCode,
-        first_chunk: Bytes,
+        initial_chunks: Vec<Bytes>,
         upstream: reqwest::Response,
+        upstream_eof: bool,
     },
     RotateKey {
         reason: String,
@@ -69,6 +93,9 @@ enum FailureKind {
     InvalidKey,
     RateLimited,
     Transient,
+    /// Timeout, stream stall, or premature SSE drop without finish_reason:
+    /// penalizes only `(provider, key_id, model)` so sibling models on the same API key stay ready.
+    ModelTimeoutOrCut,
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<i64> {
@@ -299,19 +326,77 @@ struct KeyOrderOpts<'a> {
     busy: &'a HashSet<String>,
 }
 
+fn candidate_cooldown_until(
+    state: &RouterState,
+    provider_id: &str,
+    key_id: &str,
+    model_id: &str,
+    now_ms: i64,
+) -> Option<i64> {
+    let key = candidate_cooldown_key(provider_id, key_id, model_id);
+    state
+        .candidate_cooldowns
+        .get(&key)
+        .map(|c| c.cooldown_until_ms)
+        .filter(|&until| until > now_ms)
+}
+
+pub fn apply_candidate_cooldown_in_state(
+    state: &mut RouterState,
+    provider_id: &str,
+    key_id: &str,
+    model_id: &str,
+    reason: &str,
+    redactor: &SecretRedactor,
+    now_ms: i64,
+) {
+    state
+        .candidate_cooldowns
+        .retain(|_, v| v.cooldown_until_ms > now_ms);
+    let key = candidate_cooldown_key(provider_id, key_id, model_id);
+    let prev_failures = state
+        .candidate_cooldowns
+        .get(&key)
+        .map(|c| c.consecutive_failures)
+        .unwrap_or(0);
+    let next_failures = prev_failures.saturating_add(1);
+    let secs = CANDIDATE_COOLDOWN_BASE_SECS
+        .saturating_mul(1i64 << next_failures.saturating_sub(1).min(4))
+        .min(MAX_COOLDOWN_SECS);
+    state.candidate_cooldowns.insert(
+        key,
+        CandidateCooldown {
+            cooldown_until_ms: now_ms + secs * 1000,
+            consecutive_failures: next_failures,
+            last_reason: Some(redactor.redact(reason)),
+        },
+    );
+}
+
+fn clear_candidate_cooldown_in_state(
+    state: &mut RouterState,
+    provider_id: &str,
+    key_id: &str,
+    model_id: &str,
+) {
+    let key = candidate_cooldown_key(provider_id, key_id, model_id);
+    state.candidate_cooldowns.remove(&key);
+}
+
 fn select_key_order(
     state: &RouterState,
     provider_id: &str,
+    model_id: &str,
     attempted_keys: &HashSet<String>,
     now_ms: i64,
     opts: &KeyOrderOpts<'_>,
-) -> Vec<KeyCand> {
+) -> (Vec<KeyCand>, Vec<(KeyCand, i64)>) {
     let Some(prov) = state.providers.get(provider_id) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let len = prov.keys.len();
     if len == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let mut ready: Vec<(KeyCand, bool, bool)> = Vec::new();
@@ -329,15 +414,27 @@ fn select_key_order(
         if opts.pinned.is_some_and(|p| p != rec.key_id) {
             continue;
         }
-        let cooldown_until = rec.cooldown_until_ms.unwrap_or(0);
+        let key_cd_until = if rec.status == KeyStatus::Cooldown {
+            rec.cooldown_until_ms.filter(|&u| u > now_ms)
+        } else {
+            None
+        };
+        let model_cd_until =
+            candidate_cooldown_until(state, provider_id, &rec.key_id, model_id, now_ms);
+        let effective_cd = match (key_cd_until, model_cd_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let cand = KeyCand {
             key_id: rec.key_id.clone(),
             label: rec.label.clone(),
             credential_target: rec.credential_target.clone(),
             fingerprint: rec.fingerprint.clone(),
         };
-        if cooldown_until > now_ms && rec.status == KeyStatus::Cooldown {
-            cooling.push((cand, cooldown_until));
+        if let Some(until) = effective_cd {
+            cooling.push((cand, until));
         } else {
             let avoid = opts.avoid.contains(&rec.key_id);
             let busy = opts.busy.contains(&rec.key_id);
@@ -357,12 +454,8 @@ fn select_key_order(
         ready.insert(0, item);
     }
 
-    // Half-Open safety valve: if all remaining keys are in cooldown, try the earliest-expiring one once.
     cooling.sort_by_key(|e| e.1);
-    if ready.is_empty() && !cooling.is_empty() {
-        ready.push(cooling.remove(0).0);
-    }
-    ready
+    (ready, cooling)
 }
 
 pub fn apply_bounded_cooldown(
@@ -383,12 +476,34 @@ fn update_key_failure_in_state(
     state: &mut RouterState,
     provider_id: &str,
     key_id: &str,
+    model_id: &str,
     kind: FailureKind,
     retry_after_secs: Option<i64>,
     reason: &str,
     redactor: &SecretRedactor,
     now_ms: i64,
 ) {
+    if kind == FailureKind::ModelTimeoutOrCut {
+        apply_candidate_cooldown_in_state(
+            state,
+            provider_id,
+            key_id,
+            model_id,
+            reason,
+            redactor,
+            now_ms,
+        );
+        if let Some(prov) = state.providers.get_mut(provider_id)
+            && let Some(pos) = prov.keys.iter().position(|k| k.key_id == key_id)
+        {
+            prov.keys[pos].last_error = Some(redactor.redact(reason));
+            if prov.keys.len() > 1 {
+                prov.active_index = (pos + 1) % prov.keys.len();
+            }
+        }
+        return;
+    }
+
     let Some(prov) = state.providers.get_mut(provider_id) else {
         return;
     };
@@ -414,6 +529,7 @@ fn update_key_failure_in_state(
             rec.status = KeyStatus::Cooldown;
             rec.cooldown_until_ms = Some(now_ms + 15_000);
         }
+        FailureKind::ModelTimeoutOrCut => unreachable!(),
     }
     if len > 1 {
         prov.active_index = (pos + 1) % len;
@@ -426,11 +542,13 @@ fn update_key_success_in_state(
     key_id: &str,
     key_label: &str,
     model_id: &str,
+    context_window: Option<u64>,
     prompt_tokens: u64,
     completion_tokens: u64,
     rotations: u64,
     model_fallbacks: u64,
 ) {
+    clear_candidate_cooldown_in_state(state, provider_id, key_id, model_id);
     if let Some(prov) = state.providers.get_mut(provider_id)
         && let Some((pos, rec)) = prov
             .keys
@@ -462,6 +580,9 @@ fn update_key_success_in_state(
     state.usage.last_provider = Some(provider_id.to_owned());
     state.usage.last_model = Some(model_id.to_owned());
     state.usage.last_key_slot = Some(key_label.to_owned());
+    state.usage.last_key_id = Some(key_id.to_owned());
+    state.usage.last_context_window = context_window;
+    state.usage.last_updated_at_ms = Some(Utc::now().timestamp_millis());
 
     let p_usage = state
         .usage
@@ -627,9 +748,11 @@ async fn try_upstream_once(
     payload: &Value,
     want_stream: bool,
     session_hint: Option<&str>,
+    upstream_timeout: Duration,
     redactor: &SecretRedactor,
 ) -> AttemptOutcome {
-    let mut req = client.post(url).timeout(Duration::from_secs(120)).json(payload);
+    let deadline = Instant::now() + upstream_timeout;
+    let mut req = client.post(url).json(payload);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
@@ -637,12 +760,27 @@ async fn try_upstream_once(
         req = req.header("x-session-id", sess);
     }
 
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
+    let resp = match tokio::time::timeout(upstream_timeout, req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let kind = if e.is_timeout() {
+                FailureKind::ModelTimeoutOrCut
+            } else {
+                FailureKind::Transient
+            };
             return AttemptOutcome::RotateKey {
                 reason: redactor.redact(&format!("Error de red upstream: {e}")),
-                kind: FailureKind::Transient,
+                kind,
+                retry_after_secs: None,
+            };
+        }
+        Err(_) => {
+            return AttemptOutcome::RotateKey {
+                reason: format!(
+                    "Timeout ({}s) esperando respuesta inicial del proveedor.",
+                    upstream_timeout.as_secs()
+                ),
+                kind: FailureKind::ModelTimeoutOrCut,
                 retry_after_secs: None,
             };
         }
@@ -653,7 +791,12 @@ async fn try_upstream_once(
 
     if !status.is_success() {
         let code = status.as_u16();
-        let err_body = resp.text().await.unwrap_or_default();
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let err_body = tokio::time::timeout(rem, resp.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         let kind = if code == 401 || code == 403 {
             FailureKind::InvalidKey
         } else if code == 429 {
@@ -672,12 +815,27 @@ async fn try_upstream_once(
     }
 
     if want_stream {
-        // Peek the first chunk BEFORE returning HTTP 200 to the client so hidden errors
-        // inside a 200 OK payload trigger seamless key/model rotation.
+        // Buffer initial chunks BEFORE committing HTTP 200 to the client so hidden errors
+        // inside a 200 OK payload or premature EOF without useful tokens trigger seamless rotation.
         let mut resp = resp;
+        let mut buffered: Vec<Bytes> = Vec::new();
+        let mut buffered_len: usize = 0;
+        let mut pre_scanner = StreamUsageScanner::default();
+
         loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return AttemptOutcome::RotateKey {
+                    reason: format!(
+                        "Timeout ({}s) esperando primer contenido util del stream SSE.",
+                        upstream_timeout.as_secs()
+                    ),
+                    kind: FailureKind::ModelTimeoutOrCut,
+                    retry_after_secs: None,
+                };
+            }
+            match tokio::time::timeout(remaining, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
                     if chunk.is_empty() {
                         continue;
                     }
@@ -703,35 +861,81 @@ async fn try_upstream_once(
                             };
                         }
                     }
-                    return AttemptOutcome::SuccessStream {
-                        status,
-                        first_chunk: chunk,
-                        upstream: resp,
-                    };
+                    pre_scanner.feed(&chunk);
+                    buffered_len = buffered_len.saturating_add(chunk.len());
+                    buffered.push(chunk);
+                    if pre_scanner.saw_useful_content
+                        || pre_scanner.saw_finish_reason
+                        || pre_scanner.saw_done
+                        || buffered_len >= PRECOMMIT_SSE_BUFFER_CAP
+                    {
+                        return AttemptOutcome::SuccessStream {
+                            status,
+                            initial_chunks: buffered,
+                            upstream: resp,
+                            upstream_eof: false,
+                        };
+                    }
                 }
-                Ok(None) => {
+                Ok(Ok(None)) => {
+                    pre_scanner.finish();
+                    if pre_scanner.saw_useful_content || pre_scanner.saw_finish_reason {
+                        return AttemptOutcome::SuccessStream {
+                            status,
+                            initial_chunks: buffered,
+                            upstream: resp,
+                            upstream_eof: true,
+                        };
+                    }
                     return AttemptOutcome::RotateKey {
-                        reason: "Stream vacio cerrado por el proveedor.".to_owned(),
-                        kind: FailureKind::Transient,
+                        reason: "Stream SSE cerrado prematuramente sin finish_reason ni contenido util."
+                            .to_owned(),
+                        kind: FailureKind::ModelTimeoutOrCut,
                         retry_after_secs: None,
                     };
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     return AttemptOutcome::RotateKey {
                         reason: redactor.redact(&format!("Error leyendo stream: {e}")),
-                        kind: FailureKind::Transient,
+                        kind: FailureKind::ModelTimeoutOrCut,
+                        retry_after_secs: None,
+                    };
+                }
+                Err(_) => {
+                    return AttemptOutcome::RotateKey {
+                        reason: format!(
+                            "Timeout ({}s) esperando primer contenido util del stream SSE.",
+                            upstream_timeout.as_secs()
+                        ),
+                        kind: FailureKind::ModelTimeoutOrCut,
                         retry_after_secs: None,
                     };
                 }
             }
         }
     } else {
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let bytes = match tokio::time::timeout(remaining, resp.bytes()).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                let kind = if e.is_timeout() {
+                    FailureKind::ModelTimeoutOrCut
+                } else {
+                    FailureKind::Transient
+                };
                 return AttemptOutcome::RotateKey {
                     reason: redactor.redact(&format!("Error leyendo respuesta JSON: {e}")),
-                    kind: FailureKind::Transient,
+                    kind,
+                    retry_after_secs: None,
+                };
+            }
+            Err(_) => {
+                return AttemptOutcome::RotateKey {
+                    reason: format!(
+                        "Timeout ({}s) leyendo respuesta JSON del proveedor.",
+                        upstream_timeout.as_secs()
+                    ),
+                    kind: FailureKind::ModelTimeoutOrCut,
                     retry_after_secs: None,
                 };
             }
@@ -776,16 +980,19 @@ async fn try_upstream_once(
 }
 
 // ---------------------------------------------------------------------------------------------
-// SSE usage scanning
+// SSE usage & completion scanning
 // ---------------------------------------------------------------------------------------------
 
-/// Incrementally scans an SSE byte stream for the final `usage` chunk.
+/// Incrementally scans an SSE byte stream for usage, useful assistant deltas, `finish_reason`, and `[DONE]`.
 #[derive(Default)]
 pub struct StreamUsageScanner {
     buf: String,
     pub prompt: u64,
     pub completion: u64,
     pub seen: bool,
+    pub saw_useful_content: bool,
+    pub saw_finish_reason: bool,
+    pub saw_done: bool,
 }
 
 impl StreamUsageScanner {
@@ -810,21 +1017,53 @@ impl StreamUsageScanner {
             return;
         };
         let data = data.trim();
-        if !data.contains("usage") {
+        if data == "[DONE]" {
+            self.saw_done = true;
             return;
         }
         let Ok(val) = serde_json::from_str::<Value>(data) else {
             return;
         };
-        let Some(usage) = val.get("usage").filter(|u| u.is_object()) else {
-            return;
-        };
-        let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
-        let completion = usage.get("completion_tokens").and_then(Value::as_u64);
-        if prompt.is_some() || completion.is_some() {
-            self.prompt = prompt.unwrap_or(self.prompt);
-            self.completion = completion.unwrap_or(self.completion);
-            self.seen = true;
+        if let Some(usage) = val.get("usage").filter(|u| u.is_object()) {
+            let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
+            let completion = usage.get("completion_tokens").and_then(Value::as_u64);
+            if prompt.is_some() || completion.is_some() {
+                self.prompt = prompt.unwrap_or(self.prompt);
+                self.completion = completion.unwrap_or(self.completion);
+                self.seen = true;
+            }
+        }
+        if let Some(choices) = val.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                if choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| !r.is_empty())
+                {
+                    self.saw_finish_reason = true;
+                }
+                if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                    let has_str = |k: &str| {
+                        delta
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                    };
+                    let has_tools = delta
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    let has_fn = delta.get("function_call").is_some_and(|v| !v.is_null());
+                    if has_str("content")
+                        || has_str("reasoning")
+                        || has_str("reasoning_content")
+                        || has_tools
+                        || has_fn
+                    {
+                        self.saw_useful_content = true;
+                    }
+                }
+            }
         }
     }
 }
@@ -928,10 +1167,12 @@ pub async fn execute_chat_completion(
     vault: &dyn VaultBackend,
     state_lock: &Arc<RwLock<RouterState>>,
     overrides_by_provider: &BTreeMap<String, EndpointOverrides>,
-    redactor: &SecretRedactor,
+    redactor: &Arc<SecretRedactor>,
     headers: &HeaderMap,
     payload: Value,
     keepalive_interval: Duration,
+    upstream_timeout: Duration,
+    stream_stall_timeout: Duration,
 ) -> Response {
     let started = Instant::now();
     let header_str = |name: &str| -> Option<String> {
@@ -1061,340 +1302,482 @@ pub async fn execute_chat_completion(
     let mut last_model = String::new();
     let mut local_offline = false;
 
-    for (model_idx, target) in chain.iter().enumerate() {
-        if model_idx > 0 {
-            model_fallbacks += 1;
-        }
-        let prov_id = normalize_provider_id(&target.provider);
-        let Ok(spec) = find_provider(&prov_id) else {
-            continue;
-        };
-        let overrides = overrides_by_provider
-            .get(&prov_id)
-            .cloned()
-            .unwrap_or_default();
-        let url = effective_chat_url(spec, overrides.chat_url.as_deref());
-        last_provider = prov_id.clone();
-        last_model = target.model.clone();
+    // Pass 1: try all non-cooling (target, key) candidates across the entire chain first so a
+    // cooling model on a shared key (e.g. OpenRouter free model timeout) rotates cleanly to sibling
+    // models without stalling on the cooling entry.
+    // Pass 2 (Half-Open safety valve): if EVERY candidate across the entire chain was already in
+    // cooldown and nothing was attempted yet, try the single earliest-expiring cooling candidate once.
+    let mut attempted_pairs: HashSet<(usize, String)> = HashSet::new();
+    let mut cooling_pool: Vec<(usize, KeyCand, i64)> = Vec::new();
+    let mut attempted_any_model = false;
 
-        let mut attempted_keys: HashSet<String> = HashSet::new();
-
-        loop {
-            let now_ms = Utc::now().timestamp_millis();
-            let busy = if queue { busy_key_ids(&prov_id) } else { HashSet::new() };
-            let mut candidates = {
-                let guard = state_lock.read().expect("state lock");
-                select_key_order(
-                    &guard,
-                    &prov_id,
-                    &attempted_keys,
-                    now_ms,
-                    &KeyOrderOpts {
-                        preferred: preferred_key_id.as_deref(),
-                        pinned: target.key_id.as_deref(),
-                        avoid: &plan.avoid_key_ids,
-                        busy: &busy,
-                    },
-                )
-            };
-            if candidates.is_empty()
-                && spec.local
-                && !attempted_keys.contains(LOCAL_OLLAMA_KEY_ID)
-                && target
-                    .key_id
-                    .as_deref()
-                    .is_none_or(|k| k == LOCAL_OLLAMA_KEY_ID)
-            {
-                // Keyless local provider that was never refreshed: synthesize the virtual key.
-                candidates.push(KeyCand {
-                    key_id: LOCAL_OLLAMA_KEY_ID.to_owned(),
-                    label: "Local (Ollama)".to_owned(),
-                    credential_target: String::new(),
-                    fingerprint: "local".to_owned(),
-                });
-            }
-            let Some(cand) = candidates.into_iter().next() else {
+    for pass in 0..2 {
+        if pass == 1 {
+            if !attempted_pairs.is_empty() || cooling_pool.is_empty() {
                 break;
-            };
-            let key_id = cand.key_id.clone();
-            attempted_keys.insert(key_id.clone());
+            }
+            cooling_pool.sort_by_key(|(_, _, until)| *until);
+            cooling_pool.truncate(1);
+        }
 
-            let api_key = if spec.local || cand.credential_target.is_empty() {
-                String::new()
-            } else {
-                match vault.read(&cand.credential_target) {
-                    Ok(Some(secret)) => {
-                        redactor.register(&secret);
-                        secret
+        let target_indices: Vec<usize> = if pass == 0 {
+            (0..chain.len()).collect()
+        } else {
+            cooling_pool.iter().map(|(idx, _, _)| *idx).collect()
+        };
+
+        for model_idx in target_indices {
+            let target = &chain[model_idx];
+            let prov_id = normalize_provider_id(&target.provider);
+            let Ok(spec) = find_provider(&prov_id) else {
+                continue;
+            };
+            let overrides = overrides_by_provider
+                .get(&prov_id)
+                .cloned()
+                .unwrap_or_default();
+            let url = effective_chat_url(spec, overrides.chat_url.as_deref());
+            last_provider = prov_id.clone();
+            last_model = target.model.clone();
+
+            let mut attempted_keys: HashSet<String> = attempted_pairs
+                .iter()
+                .filter(|(idx, _)| *idx == model_idx)
+                .map(|(_, k)| k.clone())
+                .collect();
+            let mut tried_this_target = false;
+
+            loop {
+                let now_ms = Utc::now().timestamp_millis();
+                let cand = if pass == 0 {
+                    let busy = if queue { busy_key_ids(&prov_id) } else { HashSet::new() };
+                    let (mut ready, cooling) = {
+                        let guard = state_lock.read().expect("state lock");
+                        select_key_order(
+                            &guard,
+                            &prov_id,
+                            &target.model,
+                            &attempted_keys,
+                            now_ms,
+                            &KeyOrderOpts {
+                                preferred: preferred_key_id.as_deref(),
+                                pinned: target.key_id.as_deref(),
+                                avoid: &plan.avoid_key_ids,
+                                busy: &busy,
+                            },
+                        )
+                    };
+                    for (cc, until) in cooling {
+                        if !cooling_pool
+                            .iter()
+                            .any(|(i, c, _)| *i == model_idx && c.key_id == cc.key_id)
+                        {
+                            cooling_pool.push((model_idx, cc, until));
+                        }
                     }
-                    Ok(None) => {
+                    if ready.is_empty()
+                        && cooling_pool.iter().all(|(i, _, _)| *i != model_idx)
+                        && spec.local
+                        && !attempted_keys.contains(LOCAL_OLLAMA_KEY_ID)
+                        && target
+                            .key_id
+                            .as_deref()
+                            .is_none_or(|k| k == LOCAL_OLLAMA_KEY_ID)
+                    {
+                        // Keyless local provider that was never refreshed: synthesize the virtual key.
+                        ready.push(KeyCand {
+                            key_id: LOCAL_OLLAMA_KEY_ID.to_owned(),
+                            label: "Local (Ollama)".to_owned(),
+                            credential_target: String::new(),
+                            fingerprint: "local".to_owned(),
+                        });
+                    }
+                    match ready.into_iter().next() {
+                        Some(c) => c,
+                        None => break,
+                    }
+                } else {
+                    match cooling_pool
+                        .iter()
+                        .find(|(i, c, _)| *i == model_idx && !attempted_keys.contains(&c.key_id))
+                        .map(|(_, c, _)| c.clone())
+                    {
+                        Some(c) => c,
+                        None => break,
+                    }
+                };
+
+                if !tried_this_target {
+                    if attempted_any_model {
+                        model_fallbacks += 1;
+                    }
+                    tried_this_target = true;
+                    attempted_any_model = true;
+                }
+
+                let key_id = cand.key_id.clone();
+                attempted_keys.insert(key_id.clone());
+                attempted_pairs.insert((model_idx, key_id.clone()));
+
+                let api_key = if spec.local || cand.credential_target.is_empty() {
+                    String::new()
+                } else {
+                    match vault.read(&cand.credential_target) {
+                        Ok(Some(secret)) => {
+                            redactor.register(&secret);
+                            secret
+                        }
+                        Ok(None) => {
+                            let mut guard = state_lock.write().expect("state lock");
+                            update_key_failure_in_state(
+                                &mut guard,
+                                &prov_id,
+                                &key_id,
+                                &target.model,
+                                FailureKind::InvalidKey,
+                                None,
+                                "Clave ausente en Windows Credential Manager.",
+                                redactor,
+                                now_ms,
+                            );
+                            last_error = "Clave ausente en Windows Credential Manager.".to_owned();
+                            rotations += 1;
+                            saw_failure = true;
+                            all_rate_limited = false;
+                            continue;
+                        }
+                        Err(e) => {
+                            last_error = redactor.redact(&e);
+                            rotations += 1;
+                            saw_failure = true;
+                            all_rate_limited = false;
+                            continue;
+                        }
+                    }
+                };
+
+                // Shared-key sequential queue + RPS pacing (calls on distinct keys stay parallel).
+                let gate_id = format!("{prov_id}/{key_id}");
+                let mut queued_ms = 0u64;
+                let mut permit: Option<OwnedSemaphorePermit> = None;
+                if queue {
+                    let gate = gate_for(&gate_id);
+                    let wait_started = Instant::now();
+                    match tokio::time::timeout(QUEUE_WAIT_LIMIT, gate.sem.clone().acquire_owned())
+                        .await
+                    {
+                        Ok(Ok(p)) => permit = Some(p),
+                        _ => {
+                            last_error = "La cola de la API compartida tardo demasiado.".to_owned();
+                            rotations += 1;
+                            saw_failure = true;
+                            all_rate_limited = false;
+                            continue;
+                        }
+                    }
+                    queued_ms = wait_started.elapsed().as_millis() as u64;
+                }
+                if let Some(interval) = pace_interval(spec, &overrides) {
+                    wait_pace(&gate_for(&gate_id), interval).await;
+                }
+
+                // Per-candidate payload shaping.
+                let meta = {
+                    let guard = state_lock.read().expect("state lock");
+                    lookup_candidate_meta(&guard, &prov_id, &key_id, &target.model)
+                };
+                let mut upstream_payload = prepare_upstream_payload(
+                    &payload,
+                    target,
+                    session_hint.as_deref(),
+                    session_hint.is_some(),
+                );
+                match meta.reasoning_supported {
+                    Some(false) => strip_reasoning_params(&mut upstream_payload),
+                    Some(true) => {
+                        if let Some(level) = &plan.thinking {
+                            apply_thinking_default(&mut upstream_payload, level);
+                        }
+                    }
+                    None => {}
+                }
+
+                match try_upstream_once(
+                    client,
+                    &url,
+                    &api_key,
+                    &upstream_payload,
+                    want_stream,
+                    session_hint.as_deref(),
+                    upstream_timeout,
+                    redactor,
+                )
+                .await
+                {
+                    AttemptOutcome::RotateKey {
+                        reason,
+                        kind,
+                        retry_after_secs,
+                    } => {
+                        drop(permit);
+                        saw_failure = true;
+                        if kind != FailureKind::RateLimited {
+                            all_rate_limited = false;
+                        }
+                        // Local providers have no credentials to invalidate.
+                        let kind = if spec.local && kind == FailureKind::InvalidKey {
+                            FailureKind::Transient
+                        } else {
+                            kind
+                        };
+                        if spec.local && reason.contains("Error de red") {
+                            local_offline = true;
+                            last_error =
+                                "Ollama (Local) no responde: inicia Ollama o elige otro modelo."
+                                    .to_owned();
+                        } else {
+                            last_error = reason.clone();
+                        }
                         let mut guard = state_lock.write().expect("state lock");
                         update_key_failure_in_state(
                             &mut guard,
                             &prov_id,
                             &key_id,
-                            FailureKind::InvalidKey,
-                            None,
-                            "Clave ausente en Windows Credential Manager.",
+                            &target.model,
+                            kind,
+                            retry_after_secs,
+                            &reason,
                             redactor,
-                            now_ms,
+                            Utc::now().timestamp_millis(),
                         );
-                        last_error = "Clave ausente en Windows Credential Manager.".to_owned();
                         rotations += 1;
-                        saw_failure = true;
-                        all_rate_limited = false;
-                        continue;
                     }
-                    Err(e) => {
-                        last_error = redactor.redact(&e);
-                        rotations += 1;
-                        saw_failure = true;
-                        all_rate_limited = false;
-                        continue;
-                    }
-                }
-            };
-
-            // Shared-key sequential queue + RPS pacing (calls on distinct keys stay parallel).
-            let gate_id = format!("{prov_id}/{key_id}");
-            let mut queued_ms = 0u64;
-            let mut permit: Option<OwnedSemaphorePermit> = None;
-            if queue {
-                let gate = gate_for(&gate_id);
-                let wait_started = Instant::now();
-                match tokio::time::timeout(QUEUE_WAIT_LIMIT, gate.sem.clone().acquire_owned()).await
-                {
-                    Ok(Ok(p)) => permit = Some(p),
-                    _ => {
-                        last_error = "La cola de la API compartida tardo demasiado.".to_owned();
-                        rotations += 1;
-                        saw_failure = true;
-                        all_rate_limited = false;
-                        continue;
-                    }
-                }
-                queued_ms = wait_started.elapsed().as_millis() as u64;
-            }
-            if let Some(interval) = pace_interval(spec, &overrides) {
-                wait_pace(&gate_for(&gate_id), interval).await;
-            }
-
-            // Per-candidate payload shaping.
-            let meta = {
-                let guard = state_lock.read().expect("state lock");
-                lookup_candidate_meta(&guard, &prov_id, &key_id, &target.model)
-            };
-            let mut upstream_payload = prepare_upstream_payload(
-                &payload,
-                target,
-                session_hint.as_deref(),
-                session_hint.is_some(),
-            );
-            match meta.reasoning_supported {
-                Some(false) => strip_reasoning_params(&mut upstream_payload),
-                Some(true) => {
-                    if let Some(level) = &plan.thinking {
-                        apply_thinking_default(&mut upstream_payload, level);
-                    }
-                }
-                None => {}
-            }
-            let _ = meta.context_limit;
-
-            match try_upstream_once(
-                client,
-                &url,
-                &api_key,
-                &upstream_payload,
-                want_stream,
-                session_hint.as_deref(),
-                redactor,
-            )
-            .await
-            {
-                AttemptOutcome::RotateKey {
-                    reason,
-                    kind,
-                    retry_after_secs,
-                } => {
-                    drop(permit);
-                    saw_failure = true;
-                    if kind != FailureKind::RateLimited {
-                        all_rate_limited = false;
-                    }
-                    // Local providers have no credentials to invalidate.
-                    let kind = if spec.local && kind == FailureKind::InvalidKey {
-                        FailureKind::Transient
-                    } else {
-                        kind
-                    };
-                    if spec.local && reason.contains("Error de red") {
-                        local_offline = true;
-                        last_error = "Ollama (Local) no responde: inicia Ollama o elige otro modelo.".to_owned();
-                    } else {
-                        last_error = reason.clone();
-                    }
-                    let mut guard = state_lock.write().expect("state lock");
-                    update_key_failure_in_state(
-                        &mut guard,
-                        &prov_id,
-                        &key_id,
-                        kind,
-                        retry_after_secs,
-                        &reason,
-                        redactor,
-                        Utc::now().timestamp_millis(),
-                    );
-                    rotations += 1;
-                }
-                AttemptOutcome::SuccessJson {
-                    status,
-                    body,
-                    prompt_tokens,
-                    completion_tokens,
-                } => {
-                    drop(permit);
-                    let mut entry = audit_ctx.entry("ok", status.as_u16());
-                    entry.provider = prov_id.clone();
-                    entry.model = target.model.clone();
-                    entry.key_id = Some(key_id.clone());
-                    entry.masked_api = cand.fingerprint.clone();
-                    entry.queued_ms = queued_ms;
-                    entry.rotations = rotations;
-                    entry.model_fallbacks = model_fallbacks;
-                    entry.prompt_tokens = prompt_tokens;
-                    entry.completion_tokens = completion_tokens;
-                    let audit_id = entry.id.clone();
-                    {
-                        let mut guard = state_lock.write().expect("state lock");
-                        update_key_success_in_state(
-                            &mut guard,
-                            &prov_id,
-                            &key_id,
-                            &cand.label,
-                            &target.model,
-                            prompt_tokens,
-                            completion_tokens,
-                            rotations,
-                            model_fallbacks,
-                        );
-                        push_audit(&mut guard, entry);
-                    }
-                    let mut resp = Response::builder()
-                        .status(status)
-                        .header(axum::http::header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(body))
-                        .expect("response");
-                    attach_route_headers(
-                        resp.headers_mut(),
-                        &RouteHeaders {
-                            provider: &prov_id,
-                            model: &target.model,
-                            key_slot: &cand.label,
-                            masked_api: &cand.fingerprint,
-                            rotations,
-                            model_fallbacks,
-                            queued_ms,
-                            context_skipped,
-                            audit_id: &audit_id,
-                        },
-                    );
-                    return resp;
-                }
-                AttemptOutcome::SuccessStream {
-                    status,
-                    first_chunk,
-                    mut upstream,
-                } => {
-                    let mut entry = audit_ctx.entry("ok", status.as_u16());
-                    entry.provider = prov_id.clone();
-                    entry.model = target.model.clone();
-                    entry.key_id = Some(key_id.clone());
-                    entry.masked_api = cand.fingerprint.clone();
-                    entry.queued_ms = queued_ms;
-                    entry.rotations = rotations;
-                    entry.model_fallbacks = model_fallbacks;
-                    let audit_id = entry.id.clone();
-                    {
-                        let mut guard = state_lock.write().expect("state lock");
-                        update_key_success_in_state(
-                            &mut guard,
-                            &prov_id,
-                            &key_id,
-                            &cand.label,
-                            &target.model,
-                            0,
-                            0,
-                            rotations,
-                            model_fallbacks,
-                        );
-                        push_audit(&mut guard, entry);
-                    }
-                    let stream_state = state_lock.clone();
-                    let stream_audit_id = audit_id.clone();
-                    let stream_provider = prov_id.clone();
-                    let stream_first = first_chunk.clone();
-                    let stream = async_stream_with_keepalive(first_chunk, async move |tx| {
-                        let _permit = permit; // keep the shared-key queue slot until the stream ends
-                        let mut scanner = StreamUsageScanner::default();
-                        scanner.feed(&stream_first);
-                        let mut last_activity = Instant::now();
-                        loop {
-                            let sleep = tokio::time::sleep_until(
-                                (last_activity + keepalive_interval).into(),
+                    AttemptOutcome::SuccessJson {
+                        status,
+                        body,
+                        prompt_tokens,
+                        completion_tokens,
+                    } => {
+                        drop(permit);
+                        let mut entry = audit_ctx.entry("ok", status.as_u16());
+                        entry.provider = prov_id.clone();
+                        entry.model = target.model.clone();
+                        entry.key_id = Some(key_id.clone());
+                        entry.masked_api = cand.fingerprint.clone();
+                        entry.queued_ms = queued_ms;
+                        entry.rotations = rotations;
+                        entry.model_fallbacks = model_fallbacks;
+                        entry.prompt_tokens = prompt_tokens;
+                        entry.completion_tokens = completion_tokens;
+                        let audit_id = entry.id.clone();
+                        {
+                            let mut guard = state_lock.write().expect("state lock");
+                            update_key_success_in_state(
+                                &mut guard,
+                                &prov_id,
+                                &key_id,
+                                &cand.label,
+                                &target.model,
+                                meta.context_limit,
+                                prompt_tokens,
+                                completion_tokens,
+                                rotations,
+                                model_fallbacks,
                             );
-                            tokio::select! {
-                                _ = sleep => {
-                                    if tx.send(Ok(Bytes::from_static(b": arccode-keepalive\n\n"))).await.is_err() {
-                                        break;
-                                    }
-                                    last_activity = Instant::now();
+                            push_audit(&mut guard, entry);
+                        }
+                        let mut resp = Response::builder()
+                            .status(status)
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .expect("response");
+                        attach_route_headers(
+                            resp.headers_mut(),
+                            &RouteHeaders {
+                                provider: &prov_id,
+                                model: &target.model,
+                                key_slot: &cand.label,
+                                masked_api: &cand.fingerprint,
+                                rotations,
+                                model_fallbacks,
+                                queued_ms,
+                                context_skipped,
+                                audit_id: &audit_id,
+                            },
+                        );
+                        return resp;
+                    }
+                    AttemptOutcome::SuccessStream {
+                        status,
+                        initial_chunks,
+                        mut upstream,
+                        upstream_eof,
+                    } => {
+                        let mut entry = audit_ctx.entry("ok", status.as_u16());
+                        entry.provider = prov_id.clone();
+                        entry.model = target.model.clone();
+                        entry.key_id = Some(key_id.clone());
+                        entry.masked_api = cand.fingerprint.clone();
+                        entry.queued_ms = queued_ms;
+                        entry.rotations = rotations;
+                        entry.model_fallbacks = model_fallbacks;
+                        let audit_id = entry.id.clone();
+                        {
+                            let mut guard = state_lock.write().expect("state lock");
+                            update_key_success_in_state(
+                                &mut guard,
+                                &prov_id,
+                                &key_id,
+                                &cand.label,
+                                &target.model,
+                                meta.context_limit,
+                                0,
+                                0,
+                                rotations,
+                                model_fallbacks,
+                            );
+                            push_audit(&mut guard, entry);
+                        }
+                        let stream_state = state_lock.clone();
+                        let stream_redactor = redactor.clone();
+                        let stream_audit_id = audit_id.clone();
+                        let stream_provider = prov_id.clone();
+                        let stream_key_id = key_id.clone();
+                        let stream_model = target.model.clone();
+                        let stream =
+                            async_stream_with_keepalive(initial_chunks, move |tx, initial| async move {
+                                let _permit = permit; // keep the shared-key queue slot until the stream ends
+                                let mut scanner = StreamUsageScanner::default();
+                                for chunk in &initial {
+                                    scanner.feed(chunk);
                                 }
-                                next = upstream.chunk() => {
-                                    match next {
-                                        Ok(Some(chunk)) => {
-                                            last_activity = Instant::now();
-                                            scanner.feed(&chunk);
-                                            if tx.send(Ok(chunk)).await.is_err() {
+                                let mut last_keepalive = Instant::now();
+                                let mut last_upstream_data = Instant::now();
+                                let mut client_disconnected = false;
+                                let mut stream_stalled = false;
+                                let mut stream_errored = false;
+                                let mut failure_reason: Option<String> = None;
+
+                                if !upstream_eof {
+                                    loop {
+                                        let keepalive_sleep = tokio::time::sleep_until(
+                                            (last_keepalive + keepalive_interval).into(),
+                                        );
+                                        let stall_sleep = tokio::time::sleep_until(
+                                            (last_upstream_data + stream_stall_timeout).into(),
+                                        );
+                                        tokio::select! {
+                                            _ = keepalive_sleep => {
+                                                if tx.send(Ok(Bytes::from_static(b": arccode-keepalive\n\n"))).await.is_err() {
+                                                    client_disconnected = true;
+                                                    break;
+                                                }
+                                                last_keepalive = Instant::now();
+                                            }
+                                            _ = stall_sleep => {
+                                                stream_stalled = true;
+                                                failure_reason = Some(format!(
+                                                    "Stream SSE detenido sin datos por {}s.",
+                                                    stream_stall_timeout.as_secs()
+                                                ));
                                                 break;
                                             }
+                                            next = upstream.chunk() => {
+                                                match next {
+                                                    Ok(Some(chunk)) => {
+                                                        last_keepalive = Instant::now();
+                                                        if !chunk.is_empty() {
+                                                            last_upstream_data = Instant::now();
+                                                        }
+                                                        scanner.feed(&chunk);
+                                                        if tx.send(Ok(chunk)).await.is_err() {
+                                                            client_disconnected = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                    Ok(None) => break,
+                                                    Err(e) => {
+                                                        stream_errored = true;
+                                                        failure_reason = Some(format!(
+                                                            "Stream SSE interrumpido: {e}"
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                            }
                                         }
-                                        Ok(None) => break,
-                                        Err(_) => break,
                                     }
                                 }
-                            }
-                        }
-                        scanner.finish();
-                        finalize_stream_usage(
-                            &stream_state,
-                            &stream_audit_id,
-                            &stream_provider,
-                            &scanner,
-                            started.elapsed().as_millis() as u64,
+
+                                scanner.finish();
+                                let premature_cut = !client_disconnected
+                                    && (stream_stalled
+                                        || stream_errored
+                                        || (!scanner.saw_finish_reason && !scanner.saw_done));
+
+                                if !client_disconnected {
+                                    if premature_cut && !scanner.saw_finish_reason && !scanner.saw_done {
+                                        let _ = tx
+                                            .send(Ok(Bytes::from_static(
+                                                b"data: {\"id\":\"arccode-synthetic-stop\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                            )))
+                                            .await;
+                                        scanner.saw_finish_reason = true;
+                                    }
+                                    if !scanner.saw_done && (premature_cut || scanner.saw_finish_reason) {
+                                        let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                                        scanner.saw_done = true;
+                                    }
+                                }
+
+                                if premature_cut {
+                                    let reason = failure_reason.unwrap_or_else(|| {
+                                        "Stream SSE cortado tras emitir tokens sin finish_reason."
+                                            .to_owned()
+                                    });
+                                    if let Ok(mut st) = stream_state.write() {
+                                        apply_candidate_cooldown_in_state(
+                                            &mut st,
+                                            &stream_provider,
+                                            &stream_key_id,
+                                            &stream_model,
+                                            &reason,
+                                            &stream_redactor,
+                                            Utc::now().timestamp_millis(),
+                                        );
+                                    }
+                                }
+
+                                finalize_stream_usage(
+                                    &stream_state,
+                                    &stream_audit_id,
+                                    &stream_provider,
+                                    &scanner,
+                                    started.elapsed().as_millis() as u64,
+                                );
+                            });
+                        let mut resp = Response::builder()
+                            .status(status)
+                            .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                            .header(axum::http::header::CACHE_CONTROL, "no-cache")
+                            .body(Body::from_stream(stream))
+                            .expect("stream response");
+                        attach_route_headers(
+                            resp.headers_mut(),
+                            &RouteHeaders {
+                                provider: &prov_id,
+                                model: &target.model,
+                                key_slot: &cand.label,
+                                masked_api: &cand.fingerprint,
+                                rotations,
+                                model_fallbacks,
+                                queued_ms,
+                                context_skipped,
+                                audit_id: &audit_id,
+                            },
                         );
-                    });
-                    let mut resp = Response::builder()
-                        .status(status)
-                        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
-                        .header(axum::http::header::CACHE_CONTROL, "no-cache")
-                        .body(Body::from_stream(stream))
-                        .expect("stream response");
-                    attach_route_headers(
-                        resp.headers_mut(),
-                        &RouteHeaders {
-                            provider: &prov_id,
-                            model: &target.model,
-                            key_slot: &cand.label,
-                            masked_api: &cand.fingerprint,
-                            rotations,
-                            model_fallbacks,
-                            queued_ms,
-                            context_skipped,
-                            audit_id: &audit_id,
-                        },
-                    );
-                    return resp;
+                        return resp;
+                    }
                 }
             }
         }
@@ -1505,18 +1888,23 @@ fn attach_route_headers(headers: &mut HeaderMap, h: &RouteHeaders<'_>) {
 }
 
 fn async_stream_with_keepalive<F, Fut>(
-    first_chunk: Bytes,
+    initial_chunks: Vec<Bytes>,
     producer: F,
 ) -> tokio_stream::wrappers::ReceiverStream<Result<Bytes, std::io::Error>>
 where
-    F: FnOnce(tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>) -> Fut + Send + 'static,
+    F: FnOnce(tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>, Vec<Bytes>) -> Fut
+        + Send
+        + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
-        if tx.send(Ok(first_chunk)).await.is_ok() {
-            producer(tx).await;
+        for chunk in &initial_chunks {
+            if tx.send(Ok(chunk.clone())).await.is_err() {
+                return;
+            }
         }
+        producer(tx, initial_chunks).await;
     });
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }

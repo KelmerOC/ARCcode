@@ -3,7 +3,7 @@
 
 use crate::state::{
     ComboConfig, KeyRecord, KeyStatus, LOCAL_OLLAMA_KEY_ID, ModelTarget, OrchestratorConfig,
-    RouterState,
+    RouterState, candidate_cooldown_key,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,6 +145,46 @@ pub fn shared_key_conflicts(
         .collect()
 }
 
+fn candidate_is_cooling(
+    state: &RouterState,
+    provider: &str,
+    key_id: &str,
+    model: &str,
+    now_ms: i64,
+) -> bool {
+    let ck = candidate_cooldown_key(provider, key_id, model);
+    state
+        .candidate_cooldowns
+        .get(&ck)
+        .is_some_and(|cd| cd.cooldown_until_ms > now_ms)
+}
+
+fn worker_delegation_summary(
+    state: &RouterState,
+    orch: &OrchestratorConfig,
+    now_ms: i64,
+) -> (usize, bool, Option<&'static str>) {
+    let worker_combos_available = orch
+        .workers
+        .iter()
+        .filter(|t| {
+            resolve_key_records(state, t).iter().any(|rec| {
+                key_is_usable(rec, now_ms)
+                    && !candidate_is_cooling(state, &t.provider, &rec.key_id, &t.model, now_ms)
+            })
+        })
+        .count();
+    let solo_mode = orch.workers.is_empty() || worker_combos_available == 0;
+    let warning = if orch.workers.is_empty() {
+        Some("El orquestador opera en modo solo: no tiene obreros configurados.")
+    } else if worker_combos_available == 0 {
+        Some("El orquestador opera en modo solo: todos los obreros estan en enfriamiento o sin API activa.")
+    } else {
+        None
+    };
+    (worker_combos_available, solo_mode, warning)
+}
+
 pub fn orchestrator_view(state: &RouterState, orch: &OrchestratorConfig, now_ms: i64) -> Value {
     let summary = summarize_targets(
         state,
@@ -152,6 +192,8 @@ pub fn orchestrator_view(state: &RouterState, orch: &OrchestratorConfig, now_ms:
         now_ms,
     );
     let conflicts = shared_key_conflicts(state, &orch.orchestrators, &orch.workers);
+    let (worker_combos_available, solo_mode, warning) =
+        worker_delegation_summary(state, orch, now_ms);
     let mut v = merge_summary(serde_json::to_value(orch).unwrap_or(Value::Null), &summary);
     if let Some(obj) = v.as_object_mut() {
         obj.insert("shared_key_conflicts".into(), json!(conflicts));
@@ -164,6 +206,18 @@ pub fn orchestrator_view(state: &RouterState, orch: &OrchestratorConfig, now_ms:
         obj.insert("reasoning_supported".into(), json!(caps_o.reasoning || caps_w.reasoning));
         obj.insert("orchestrator_context".into(), json!(caps_o.context));
         obj.insert("worker_context".into(), json!(caps_w.context));
+        obj.insert("orchestrator_route".into(), json!(format!("orch/{}", orch.id)));
+        obj.insert(
+            "worker_route".into(),
+            if orch.workers.is_empty() {
+                Value::Null
+            } else {
+                json!(format!("orch-worker/{}", orch.id))
+            },
+        );
+        obj.insert("worker_combos_available".into(), json!(worker_combos_available));
+        obj.insert("solo_mode".into(), json!(solo_mode));
+        obj.insert("warning".into(), json!(warning));
     }
     v
 }
@@ -291,20 +345,32 @@ pub fn orchestrator_status(state: &RouterState, orch: &OrchestratorConfig, now_m
     let orch_summary = summarize_targets(state, orch.orchestrators.iter(), now_ms);
     let orchestrator_has_quota = orch_summary.active_apis > 0;
     let all_cooling = total > 0 && available == 0;
+    let (worker_combos_available, solo_mode, warning) =
+        worker_delegation_summary(state, orch, now_ms);
+    let worker_route = if orch.workers.is_empty() {
+        Value::Null
+    } else {
+        json!(format!("orch-worker/{}", orch.id))
+    };
     json!({
         "id": orch.id,
         "name": orch.name,
         "workers_total": total,
         "workers_available": available,
+        "worker_combos_available": worker_combos_available,
         "workers_in_cooldown": cooling,
         "max_cooldown_secs": max_cd,
         "all_workers_cooling": all_cooling,
         "orchestrator_has_quota": orchestrator_has_quota,
+        "orchestrator_route": format!("orch/{}", orch.id),
+        "worker_route": worker_route,
         "options": if all_cooling {
             json!(["wait", "continue_solo", "switch_model"])
         } else {
             json!([])
         },
         "solo_available": orchestrator_has_quota,
+        "solo_mode": solo_mode,
+        "warning": warning,
     })
 }
