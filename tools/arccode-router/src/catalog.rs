@@ -1,10 +1,12 @@
 use crate::prober::{
-    CatalogModelMeta, EndpointOverrides, fetch_provider_models, probe_key_models,
+    CatalogModelMeta, EndpointOverrides, fetch_provider_models, is_offline_error, probe_key_models,
 };
+use crate::orchestration::{aggregate_caps, reasoning_capability_json};
 use crate::providers::{DiscoveredModel, find_provider, normalize_provider_id};
 use crate::redact::SecretRedactor;
 use crate::state::{
-    AppPaths, KeyStatus, RouterState, sort_models, write_atomic,
+    AppPaths, KeyRecord, KeyStatus, LOCAL_OLLAMA_KEY_ID, ModelTarget, RouterState, sort_models,
+    write_atomic,
 };
 use crate::vault::VaultBackend;
 use chrono::Utc;
@@ -170,6 +172,10 @@ pub struct RefreshSummary {
     pub green_models: usize,
     pub removed_ghost_models: usize,
     pub catalog_error: Option<String>,
+    pub offline: bool,
+    pub affected_combos: Vec<String>,
+    pub affected_orchestrators: Vec<String>,
+    pub removed_models: Vec<String>,
 }
 
 pub async fn refresh_provider_state(
@@ -191,6 +197,10 @@ pub async fn refresh_provider_state(
     let (catalog_meta, catalog_fallback) = extract_catalog_meta(catalog.as_ref(), spec.models_dev_id);
 
     let prov_state = state.providers.entry(norm_id.clone()).or_default();
+    if spec.local && !prov_state.keys.iter().any(|k| k.key_id == LOCAL_OLLAMA_KEY_ID) {
+        prov_state.keys.push(KeyRecord::new_local_virtual());
+    }
+    let had_models = prov_state.keys.iter().any(|k| !k.models.is_empty());
     let old_model_ids: BTreeSet<String> = prov_state
         .keys
         .iter()
@@ -203,6 +213,11 @@ pub async fn refresh_provider_state(
         if !key_rec.enabled {
             continue;
         }
+        if key_rec.is_virtual() {
+            // Virtual local key (Ollama): keyless, never touches the vault.
+            key_secrets.push((idx, Some(String::new())));
+            continue;
+        }
         let secret = vault.read(&key_rec.credential_target)?;
         if let Some(ref s) = secret {
             redactor.register(s);
@@ -213,39 +228,74 @@ pub async fn refresh_provider_state(
     // Query live /models using the first available key (or keyless for OpenRouter/Ollama).
     let first_secret = key_secrets
         .iter()
-        .find_map(|(_, s)| s.as_deref());
+        .find_map(|(_, s)| s.as_deref().filter(|s| !s.is_empty()));
     let mut catalog_error: Option<String> = None;
+    let mut offline = false;
+    let fallback_for_provider = |fallback: Vec<DiscoveredModel>| {
+        if spec.local { Vec::new() } else { fallback }
+    };
     let discovered = if first_secret.is_some() || !spec.requires_key_to_probe || spec.id == "openrouter" {
         match fetch_provider_models(client, spec, first_secret, endpoints, redactor).await {
             Ok(list) if !list.is_empty() => list,
-            Ok(_) => catalog_fallback.clone(),
+            Ok(_) => fallback_for_provider(catalog_fallback.clone()),
             Err(err) => {
+                offline = is_offline_error(&err);
                 catalog_error = Some(err);
                 // If an explicit live catalog call fails, try fallback keys before using models.dev cache.
                 let mut recovered = None;
                 for (_, s) in key_secrets.iter().skip(1) {
-                    if let Some(secret) = s.as_deref()
+                    if let Some(secret) = s.as_deref().filter(|s| !s.is_empty())
                         && let Ok(list) = fetch_provider_models(client, spec, Some(secret), endpoints, redactor).await
                         && !list.is_empty()
                     {
                         recovered = Some(list);
                         catalog_error = None;
+                        offline = false;
                         break;
                     }
                 }
-                recovered.unwrap_or(catalog_fallback)
+                recovered.unwrap_or_else(|| fallback_for_provider(catalog_fallback))
             }
         }
     } else {
         Vec::new()
     };
 
-    let current_ids: BTreeSet<String> = discovered.iter().map(|m| m.id.clone()).collect();
-    let removed_ghost_models = old_model_ids
-        .difference(&current_ids)
-        .count();
+    // Offline resilience: when the endpoint is unreachable keep the last known models untouched
+    // (never wipe favorites/combos/selections because the network is down).
+    if offline && had_models {
+        prov_state.catalog_error = catalog_error.clone();
+        prov_state.catalog_offline = true;
+        return Ok(RefreshSummary {
+            provider: norm_id,
+            keys_refreshed: 0,
+            discovered_models: 0,
+            green_models: prov_state
+                .keys
+                .iter()
+                .flat_map(|k| k.models.iter().filter(|m| m.status.is_green()).map(|m| m.id.clone()))
+                .collect::<BTreeSet<_>>()
+                .len(),
+            removed_ghost_models: 0,
+            catalog_error,
+            offline: true,
+            affected_combos: Vec::new(),
+            affected_orchestrators: Vec::new(),
+            removed_models: Vec::new(),
+        });
+    }
 
-    // Remove ghost models from favorites & combos for this provider when catalog shrinks.
+    let current_ids: BTreeSet<String> = discovered.iter().map(|m| m.id.clone()).collect();
+    let removed_models: Vec<String> = old_model_ids
+        .difference(&current_ids)
+        .cloned()
+        .collect();
+    let removed_ghost_models = if discovered.is_empty() { 0 } else { removed_models.len() };
+    let removed_models = if discovered.is_empty() { Vec::new() } else { removed_models };
+
+    // Remove ghost models from favorites, combos & orchestrators for this provider when catalog shrinks.
+    let mut affected_combos: Vec<String> = Vec::new();
+    let mut affected_orchestrators: Vec<String> = Vec::new();
     if !discovered.is_empty() {
         state.favorites.retain(|fav| {
             let Some((p, m)) = fav.split_once('/') else {
@@ -253,12 +303,22 @@ pub async fn refresh_provider_state(
             };
             p != norm_id || current_ids.contains(m)
         });
+        let is_ghost = |t: &ModelTarget| t.provider == norm_id && !current_ids.contains(&t.model);
         for combo in &mut state.combos {
-            combo.models.retain(|target| {
-                target.provider != norm_id || current_ids.contains(&target.model)
-            });
+            if combo.models.iter().any(is_ghost) {
+                affected_combos.push(combo.id.clone());
+                combo.models.retain(|t| !is_ghost(t));
+            }
+        }
+        for orch in &mut state.orchestrators {
+            if orch.orchestrators.iter().any(is_ghost) || orch.workers.iter().any(is_ghost) {
+                affected_orchestrators.push(orch.id.clone());
+                orch.orchestrators.retain(|t| !is_ghost(t));
+                orch.workers.retain(|t| !is_ghost(t));
+            }
         }
     }
+    let prov_state = state.providers.entry(norm_id.clone()).or_default();
 
     let mut refreshed_count = 0usize;
     let now = Utc::now();
@@ -273,7 +333,10 @@ pub async fn refresh_provider_state(
         };
         refreshed_count += 1;
 
-        if skip_probe {
+        // Local models are listed without chat probes: pinging every installed model would load
+        // each one into VRAM/RAM.
+        if skip_probe || spec.local {
+            let label = if spec.local { "Local" } else { "Catalogo" };
             let mut models: Vec<crate::state::ProbedModel> = discovered
                 .iter()
                 .map(|m| {
@@ -282,7 +345,7 @@ pub async fn refresh_provider_state(
                         id: m.id.clone(),
                         name: meta.and_then(|x| x.name.clone()).unwrap_or_else(|| m.name.clone()),
                         status: crate::state::ModelProbeStatus::Ok,
-                        status_label: "Catalogo".to_owned(),
+                        status_label: label.to_owned(),
                         latency_ms: Some(1),
                         context_limit: meta.and_then(|x| x.context_limit),
                         output_limit: meta.and_then(|x| x.output_limit),
@@ -334,12 +397,14 @@ pub async fn refresh_provider_state(
     if !discovered.is_empty() {
         for rec in &mut prov_state.keys {
             rec.models.retain(|m| current_ids.contains(&m.id));
+            rec.selected_models.retain(|m| current_ids.contains(m));
             sort_models(&norm_id, &mut rec.models, &state.favorites);
         }
     }
 
     prov_state.last_refreshed_at = Some(now);
     prov_state.catalog_error = catalog_error.clone();
+    prov_state.catalog_offline = offline;
 
     let green_models: BTreeSet<String> = prov_state
         .keys
@@ -354,6 +419,10 @@ pub async fn refresh_provider_state(
         green_models: green_models.len(),
         removed_ghost_models,
         catalog_error,
+        offline,
+        affected_combos,
+        affected_orchestrators,
+        removed_models,
     })
 }
 
@@ -448,15 +517,37 @@ pub fn sync_opencode_config(
             crate::state::ComboRole::Orchestrator => "Orquestador",
             crate::state::ComboRole::Worker => "Obreros",
         };
+        let caps = aggregate_caps(state, &combo.models);
         models_map.insert(
             combo_key,
             json!({
                 "name": format!("Combo {role_label}: {}", combo.name),
                 "cost": [{ "input": 0, "output": 0 }],
-                "limit": { "context": 128000, "output": 16384 },
-                "capabilities": { "tools": true }
+                "limit": { "context": caps.context, "output": caps.output },
+                "capabilities": { "tools": true, "reasoning": reasoning_capability_json(caps.reasoning) }
             }),
         );
+    }
+
+    for orch in &state.orchestrators {
+        for (prefix, label, targets) in [
+            ("orch", "Orquestador", &orch.orchestrators),
+            ("orch-worker", "Obreros", &orch.workers),
+        ] {
+            if targets.is_empty() {
+                continue;
+            }
+            let caps = aggregate_caps(state, targets);
+            models_map.insert(
+                format!("{prefix}/{}", orch.id),
+                json!({
+                    "name": format!("{label}: {}", orch.name),
+                    "cost": [{ "input": 0, "output": 0 }],
+                    "limit": { "context": caps.context, "output": caps.output },
+                    "capabilities": { "tools": true, "reasoning": reasoning_capability_json(caps.reasoning) }
+                }),
+            );
+        }
     }
 
     let providers_val = root_obj

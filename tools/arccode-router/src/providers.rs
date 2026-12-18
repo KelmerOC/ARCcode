@@ -203,6 +203,34 @@ pub fn find_provider(raw: &str) -> Result<&'static ProviderSpec, String> {
         .ok_or_else(|| format!("Proveedor desconocido '{raw}'. Soportados: {}", PROVIDERS.iter().map(|p| p.id).collect::<Vec<_>>().join(", ")))
 }
 
+/// Prefixes that unambiguously identify one provider. Providers without a guaranteed prefix
+/// (Mistral, SambaNova, ...) are never constrained.
+pub const KNOWN_KEY_PREFIXES: &[(&str, &str)] = &[
+    ("AIza", "google"),
+    ("sk-or-", "openrouter"),
+    ("gsk_", "groq"),
+    ("csk-", "cerebras"),
+    ("nvapi-", "nvidia-nim"),
+];
+
+/// Rejects keys whose prefix unambiguously belongs to a *different* known provider.
+pub fn validate_key_prefix(provider_id: &str, api_key: &str) -> Result<(), String> {
+    let key = api_key.trim();
+    for (prefix, owner) in KNOWN_KEY_PREFIXES {
+        if key.starts_with(prefix) && *owner != provider_id {
+            let owner_name = PROVIDERS
+                .iter()
+                .find(|p| p.id == *owner)
+                .map(|p| p.display_name)
+                .unwrap_or(owner);
+            return Err(format!(
+                "[invalid_key_prefix] La clave empieza con '{prefix}', propia de {owner_name}, no de '{provider_id}'. Revisa que la pegaste en el proveedor correcto."
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn effective_models_url(spec: &ProviderSpec, override_url: Option<&str>) -> String {
     if let Some(u) = override_url.filter(|s| !s.trim().is_empty()) {
         return u.trim().to_owned();

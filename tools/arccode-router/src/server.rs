@@ -1,13 +1,21 @@
 use crate::catalog::{refresh_provider_state, sync_opencode_config};
-use crate::prober::{DEFAULT_PROBE_TIMEOUT, EndpointOverrides};
-use crate::providers::{PROVIDERS, find_provider};
+use crate::orchestration::{
+    combo_view, key_impact, orchestrator_status, orchestrator_view, resolve_key_records,
+    shared_key_conflicts,
+};
+use crate::prober::{
+    DEFAULT_PROBE_TIMEOUT, EndpointOverrides, fetch_provider_models, is_auth_error,
+    is_offline_error, probe_single_model,
+};
+use crate::providers::{PROVIDERS, find_provider, validate_key_prefix};
 use crate::redact::{SecretRedactor, mask_key};
 use crate::revolver::{DEFAULT_KEEPALIVE_INTERVAL, execute_chat_completion};
 use crate::state::{
-    AppPaths, ComboConfig, ComboRole, KeyRecord, KeyStatus, ModelTarget, ProviderState,
-    RouterState, RuntimeInfo, ThinkingLevel, slugify_combo_id, sort_models,
+    AppPaths, ComboConfig, ComboRole, KeyRecord, KeyStatus, LOCAL_OLLAMA_KEY_ID, ModelProbeStatus,
+    ModelTarget, OrchestratorConfig, ProviderState, RouterState, RuntimeInfo, ThinkingLevel,
+    slugify_combo_id, sort_models,
 };
-use crate::vault::{VaultBackend, key_target, local_token_target};
+use crate::vault::{VaultBackend, key_target, local_token_target, validate_secret_size};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -89,12 +97,14 @@ pub fn build_providers_view(state: &RouterState) -> Value {
                                 "key_id": k.key_id,
                                 "label": k.label,
                                 "fingerprint": k.fingerprint,
+                                "virtual": k.is_virtual(),
                                 "active_slot": idx == p.active_index,
                                 "enabled": k.enabled,
                                 "status": k.status,
                                 "cooldown_until_ms": k.cooldown_until_ms,
                                 "last_error": k.last_error,
                                 "green_count": green_count,
+                                "selected_models": k.selected_models,
                                 "models": k.models.iter().map(|m| {
                                     let canonical = format!("{}/{}", spec.id, m.id);
                                     json!({
@@ -106,6 +116,7 @@ pub fn build_providers_view(state: &RouterState) -> Value {
                                         "status_label": m.status_label,
                                         "latency_ms": m.latency_ms,
                                         "favorite": state.favorites.contains(&canonical),
+                                        "selected": k.selected_models.contains(&m.id),
                                         "context_limit": m.context_limit,
                                         "output_limit": m.output_limit,
                                         "tools_supported": m.tools_supported,
@@ -117,6 +128,7 @@ pub fn build_providers_view(state: &RouterState) -> Value {
                         .collect()
                 })
                 .unwrap_or_default();
+            let configured = pstate.is_some_and(|p| p.keys.iter().any(|k| k.enabled));
             json!({
                 "id": spec.id,
                 "display_name": spec.display_name,
@@ -127,8 +139,10 @@ pub fn build_providers_view(state: &RouterState) -> Value {
                 "rps_limit": spec.rps_limit,
                 "tpm_warning": spec.tpm_warning,
                 "local": spec.local,
+                "configured": configured,
                 "last_refreshed_at": pstate.and_then(|p| p.last_refreshed_at),
                 "catalog_error": pstate.and_then(|p| p.catalog_error.as_ref()),
+                "catalog_offline": pstate.is_some_and(|p| p.catalog_offline),
                 "keys": keys,
             })
         })
@@ -184,6 +198,25 @@ struct RefreshQuery {
     skip_probe: Option<bool>,
 }
 
+/// Splits a `[code] message` encoded error into its machine code and human message.
+pub fn split_error_code(msg: &str) -> (Option<&str>, &str) {
+    if let Some(rest) = msg.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return (Some(&rest[..end]), rest[end + 1..].trim_start());
+    }
+    (None, msg)
+}
+
+fn api_error(app: &AppServerState, status: StatusCode, msg: &str) -> Response {
+    let (code, text) = split_error_code(msg);
+    let body = match code {
+        Some(c) => json!({ "error": { "message": app.redactor.redact(text), "code": c, "status": status.as_u16() } }),
+        None => json!({ "error": { "message": app.redactor.redact(msg), "code": status.as_u16() } }),
+    };
+    (status, Json(body)).into_response()
+}
+
 async fn handle_add_key(
     State(app): State<Arc<AppServerState>>,
     Path(raw_provider): Path<String>,
@@ -195,15 +228,67 @@ async fn handle_add_key(
     }
     match add_key_core(&app, &raw_provider, &req.api_key, req.label, req.skip_probe.unwrap_or(false)).await {
         Ok(val) => Json(val).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": app.redactor.redact(&msg), "code": 400 } })),
-        )
-            .into_response(),
+        Err(msg) => api_error(&app, StatusCode::BAD_REQUEST, &msg),
     }
 }
 
+#[derive(Deserialize)]
+struct DryRunQuery {
+    dry_run: Option<String>,
+}
+
+fn is_truthy(v: &Option<String>) -> bool {
+    v.as_deref()
+        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+}
+
 async fn handle_delete_key(
+    State(app): State<Arc<AppServerState>>,
+    Path((raw_provider, key_id)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<DryRunQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    if is_truthy(&query.dry_run) {
+        return key_impact_response(&app, &raw_provider, &key_id);
+    }
+    let impact = match find_provider(&raw_provider) {
+        Ok(spec) => {
+            let state = app.state.read().expect("state lock");
+            Some(key_impact(&state, spec.id, &key_id))
+        }
+        Err(_) => None,
+    };
+    match remove_key_core(&app, &raw_provider, &key_id) {
+        Ok(removed) => {
+            let mut body = json!({ "ok": true, "removed": removed });
+            if let (Some(obj), Some(imp)) = (body.as_object_mut(), impact) {
+                obj.insert("affected_combos".into(), imp["affected_combos"].clone());
+                obj.insert("affected_orchestrators".into(), imp["affected_orchestrators"].clone());
+            }
+            Json(body).into_response()
+        }
+        Err(msg) => api_error(&app, StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+fn key_impact_response(app: &AppServerState, raw_provider: &str, key_id: &str) -> Response {
+    let spec = match find_provider(raw_provider) {
+        Ok(s) => s,
+        Err(msg) => return api_error(app, StatusCode::BAD_REQUEST, &msg),
+    };
+    let state = app.state.read().expect("state lock");
+    let mut impact = key_impact(&state, spec.id, key_id);
+    if let Some(obj) = impact.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("dry_run".into(), json!(true));
+    }
+    Json(impact).into_response()
+}
+
+async fn handle_key_impact(
     State(app): State<Arc<AppServerState>>,
     Path((raw_provider, key_id)): Path<(String, String)>,
     headers: HeaderMap,
@@ -211,14 +296,134 @@ async fn handle_delete_key(
     if let Err(r) = check_auth(&headers, &app.local_token) {
         return r;
     }
-    match remove_key_core(&app, &raw_provider, &key_id) {
-        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": app.redactor.redact(&msg), "code": 400 } })),
-        )
-            .into_response(),
+    key_impact_response(&app, &raw_provider, &key_id)
+}
+
+#[derive(Deserialize)]
+struct SelectionReq {
+    model_id: Option<String>,
+    enabled: Option<bool>,
+    models: Option<Vec<String>>,
+}
+
+async fn handle_key_selection(
+    State(app): State<Arc<AppServerState>>,
+    Path((raw_provider, key_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(req): Json<SelectionReq>,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
     }
+    match set_key_selection_core(&app, &raw_provider, &key_id, &req) {
+        Ok(selected) => Json(json!({ "ok": true, "key_id": key_id, "selected_models": selected })).into_response(),
+        Err(msg) => api_error(&app, StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+fn set_key_selection_core(
+    app: &AppServerState,
+    raw_provider: &str,
+    key_id: &str,
+    req: &SelectionReq,
+) -> Result<Vec<String>, String> {
+    let spec = find_provider(raw_provider)?;
+    let selected = {
+        let mut state = app.state.write().expect("state lock");
+        let rec = state
+            .providers
+            .get_mut(spec.id)
+            .and_then(|p| p.keys.iter_mut().find(|k| k.key_id == key_id))
+            .ok_or_else(|| format!("[unknown_key] La API '{key_id}' no existe en {}.", spec.id))?;
+        let known: std::collections::BTreeSet<&str> =
+            rec.models.iter().map(|m| m.id.as_str()).collect();
+        if let Some(models) = &req.models {
+            let unknown: Vec<&String> = models.iter().filter(|m| !known.contains(m.as_str())).collect();
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "[unknown_model] Modelos desconocidos en esta API: {}",
+                    unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            rec.selected_models = models.iter().cloned().collect();
+        } else if let Some(model_id) = req.model_id.as_deref() {
+            if !known.contains(model_id) {
+                return Err(format!("[unknown_model] El modelo '{model_id}' no existe en esta API."));
+            }
+            if req.enabled.unwrap_or(true) {
+                rec.selected_models.insert(model_id.to_owned());
+            } else {
+                rec.selected_models.remove(model_id);
+            }
+        } else {
+            return Err("[invalid_request] Indica 'model_id' (+ 'enabled') o 'models'.".to_owned());
+        }
+        rec.selected_models.iter().cloned().collect::<Vec<_>>()
+    };
+    app.persist_and_sync(None)?;
+    Ok(selected)
+}
+
+#[derive(Deserialize)]
+struct CopySelectionReq {
+    target_key_ids: Vec<String>,
+}
+
+async fn handle_copy_selection(
+    State(app): State<Arc<AppServerState>>,
+    Path((raw_provider, key_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(req): Json<CopySelectionReq>,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    match copy_selection_core(&app, &raw_provider, &key_id, &req.target_key_ids) {
+        Ok(report) => Json(json!({ "ok": true, "source_key_id": key_id, "copied": report })).into_response(),
+        Err(msg) => api_error(&app, StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+fn copy_selection_core(
+    app: &AppServerState,
+    raw_provider: &str,
+    source_key_id: &str,
+    target_key_ids: &[String],
+) -> Result<Vec<Value>, String> {
+    let spec = find_provider(raw_provider)?;
+    let mut report = Vec::new();
+    {
+        let mut state = app.state.write().expect("state lock");
+        let prov = state
+            .providers
+            .get_mut(spec.id)
+            .ok_or_else(|| format!("[unknown_key] {} no tiene APIs configuradas.", spec.id))?;
+        let source = prov
+            .keys
+            .iter()
+            .find(|k| k.key_id == source_key_id)
+            .ok_or_else(|| format!("[unknown_key] La API origen '{source_key_id}' no existe."))?
+            .selected_models
+            .clone();
+        for tid in target_key_ids {
+            if tid == source_key_id {
+                continue;
+            }
+            let rec = prov
+                .keys
+                .iter_mut()
+                .find(|k| &k.key_id == tid)
+                .ok_or_else(|| format!("[unknown_key] La API destino '{tid}' no existe."))?;
+            let available: std::collections::BTreeSet<String> =
+                rec.models.iter().map(|m| m.id.clone()).collect();
+            let (copy, skipped): (Vec<String>, Vec<String>) =
+                source.iter().cloned().partition(|m| available.contains(m));
+            rec.selected_models = copy.iter().cloned().collect();
+            report.push(json!({ "key_id": tid, "copied": copy.len(), "skipped": skipped }));
+        }
+    }
+    app.persist_and_sync(None)?;
+    Ok(report)
 }
 
 async fn handle_refresh_provider(
@@ -231,12 +436,15 @@ async fn handle_refresh_provider(
         return r;
     }
     match refresh_provider_core(&app, &raw_provider, query.skip_probe.unwrap_or(false)).await {
-        Ok(summary) => Json(json!({ "ok": true, "summary": summary })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": app.redactor.redact(&msg), "code": 400 } })),
-        )
-            .into_response(),
+        Ok(summary) => Json(json!({
+            "ok": true,
+            "summary": summary,
+            "removed_ghost_models": summary.removed_ghost_models,
+            "affected_combos": summary.affected_combos,
+            "affected_orchestrators": summary.affected_orchestrators,
+        }))
+        .into_response(),
+        Err(msg) => api_error(&app, StatusCode::BAD_REQUEST, &msg),
     }
 }
 
@@ -298,40 +506,58 @@ async fn handle_list_combos(
         return r;
     }
     let state = app.state.read().expect("state lock");
-    Json(json!({ "combos": state.combos })).into_response()
+    let now_ms = Utc::now().timestamp_millis();
+    let combos: Vec<Value> = state
+        .combos
+        .iter()
+        .map(|c| combo_view(&state, c, now_ms))
+        .collect();
+    Json(json!({ "combos": combos })).into_response()
 }
 
 #[derive(Deserialize)]
 struct SetComboReq {
     id: Option<String>,
     name: String,
-    role: ComboRole,
-    models: Vec<String>,
+    /// Optional: orchestrators have their own entity now; kept for backwards compatibility.
+    #[serde(default)]
+    role: Option<ComboRole>,
+    /// `"provider/model"` strings or `{provider, key_id?, model_id}` objects.
+    #[serde(default)]
+    models: Vec<ModelTarget>,
+    #[serde(default)]
+    targets: Vec<ModelTarget>,
     thinking: Option<ThinkingLevel>,
 }
 
 async fn handle_set_combo(
     State(app): State<Arc<AppServerState>>,
     headers: HeaderMap,
-    Json(req): Json<SetComboReq>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(r) = check_auth(&headers, &app.local_token) {
         return r;
     }
-    match set_combo_core(
+    let req: SetComboReq = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(e) => return api_error(&app, StatusCode::BAD_REQUEST, &format!("[invalid_request] {e}")),
+    };
+    let mut targets = req.models;
+    targets.extend(req.targets);
+    match set_combo_targets_core(
         &app,
         req.id,
         &req.name,
-        req.role,
-        &req.models,
+        req.role.unwrap_or_default(),
+        targets,
         req.thinking.unwrap_or_default(),
     ) {
-        Ok(combo) => Json(json!({ "ok": true, "combo": combo })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": app.redactor.redact(&msg), "code": 400 } })),
-        )
-            .into_response(),
+        Ok(combo) => {
+            let state = app.state.read().expect("state lock");
+            let view = combo_view(&state, &combo, Utc::now().timestamp_millis());
+            Json(json!({ "ok": true, "combo": view })).into_response()
+        }
+        Err(msg) => api_error(&app, StatusCode::BAD_REQUEST, &msg),
     }
 }
 
@@ -351,6 +577,294 @@ async fn handle_delete_combo(
     };
     let _ = app.persist_and_sync(None);
     Json(json!({ "ok": true, "removed": removed })).into_response()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Orchestrators
+// ---------------------------------------------------------------------------------------------
+
+async fn handle_list_orchestrators(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let state = app.state.read().expect("state lock");
+    let now_ms = Utc::now().timestamp_millis();
+    let list: Vec<Value> = state
+        .orchestrators
+        .iter()
+        .map(|o| orchestrator_view(&state, o, now_ms))
+        .collect();
+    Json(json!({ "orchestrators": list })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SetOrchestratorReq {
+    id: Option<String>,
+    name: String,
+    favorite: Option<bool>,
+    #[serde(default)]
+    orchestrators: Vec<ModelTarget>,
+    #[serde(default)]
+    workers: Vec<ModelTarget>,
+    #[serde(default)]
+    allow_shared_key: bool,
+    thinking: Option<ThinkingLevel>,
+}
+
+pub enum OrchestratorError {
+    Invalid(String),
+    SharedKeyConflict(Vec<Value>),
+}
+
+pub fn set_orchestrator_core(
+    app: &AppServerState,
+    req_value: Value,
+) -> Result<(OrchestratorConfig, Vec<Value>), OrchestratorError> {
+    let req: SetOrchestratorReq = serde_json::from_value(req_value)
+        .map_err(|e| OrchestratorError::Invalid(format!("[invalid_request] {e}")))?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(OrchestratorError::Invalid(
+            "[invalid_request] El nombre del orquestador no puede estar vacio.".to_owned(),
+        ));
+    }
+    if req.orchestrators.is_empty() {
+        return Err(OrchestratorError::Invalid(
+            "[invalid_request] Debes elegir al menos un modelo Orquestador.".to_owned(),
+        ));
+    }
+    if req.workers.is_empty() {
+        return Err(OrchestratorError::Invalid(
+            "[invalid_request] Debes elegir al menos un modelo Obrero.".to_owned(),
+        ));
+    }
+    let dedupe = |targets: Vec<ModelTarget>| {
+        let mut out: Vec<ModelTarget> = Vec::new();
+        for t in targets {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    };
+    let orchestrators = dedupe(req.orchestrators);
+    let workers = dedupe(req.workers);
+
+    let (conflicts, id, favorite) = {
+        let state = app.state.read().expect("state lock");
+        for t in orchestrators.iter().chain(workers.iter()) {
+            find_provider(&t.provider).map_err(OrchestratorError::Invalid)?;
+            let recs = resolve_key_records(&state, t);
+            if t.key_id.is_some() && recs.is_empty() {
+                return Err(OrchestratorError::Invalid(format!(
+                    "[unknown_key] La API '{}' ya no existe en {} (Falta API).",
+                    t.key_id.as_deref().unwrap_or_default(),
+                    t.provider
+                )));
+            }
+            if !recs.iter().any(|k| k.models.iter().any(|m| m.id == t.model)) {
+                return Err(OrchestratorError::Invalid(format!(
+                    "[unknown_model] El modelo '{}/{}' no existe en las APIs configuradas.",
+                    t.provider, t.model
+                )));
+            }
+        }
+        let conflicts = shared_key_conflicts(&state, &orchestrators, &workers);
+        let id = req
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| slugify_combo_id(name));
+        let favorite = req.favorite.unwrap_or_else(|| {
+            state
+                .orchestrators
+                .iter()
+                .find(|o| o.id == id)
+                .is_some_and(|o| o.favorite)
+        });
+        (conflicts, id, favorite)
+    };
+    if !conflicts.is_empty() && !req.allow_shared_key {
+        return Err(OrchestratorError::SharedKeyConflict(conflicts));
+    }
+    let orch = OrchestratorConfig {
+        id: id.clone(),
+        name: name.to_owned(),
+        favorite,
+        orchestrators,
+        workers,
+        allow_shared_key: req.allow_shared_key,
+        thinking: req.thinking,
+        updated_at: Utc::now(),
+    };
+    {
+        let mut state = app.state.write().expect("state lock");
+        if let Some(existing) = state.orchestrators.iter_mut().find(|o| o.id == id) {
+            *existing = orch.clone();
+        } else {
+            state.orchestrators.push(orch.clone());
+        }
+    }
+    app.persist_and_sync(None).map_err(OrchestratorError::Invalid)?;
+    Ok((orch, conflicts))
+}
+
+async fn handle_set_orchestrator(
+    State(app): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    match set_orchestrator_core(&app, body) {
+        Ok((orch, conflicts)) => {
+            let state = app.state.read().expect("state lock");
+            let view = orchestrator_view(&state, &orch, Utc::now().timestamp_millis());
+            Json(json!({
+                "ok": true,
+                "orchestrator": view,
+                "sequential_queue": !conflicts.is_empty(),
+                "shared_key_conflicts": conflicts,
+                "warnings": if conflicts.is_empty() { json!([]) } else {
+                    json!(["Orquestador y obreros comparten API: las llamadas se encolaran en secuencia."])
+                },
+            }))
+            .into_response()
+        }
+        Err(OrchestratorError::Invalid(msg)) => api_error(&app, StatusCode::BAD_REQUEST, &msg),
+        Err(OrchestratorError::SharedKeyConflict(conflicts)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": {
+                "code": "shared_key_conflict",
+                "status": 409,
+                "message": "El Orquestador y los Obreros comparten la misma API. Marca 'allow_shared_key' para encolar las llamadas en secuencia o usa APIs distintas.",
+                "conflicts": conflicts,
+                "hint": "allow_shared_key",
+            } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_delete_orchestrator(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let removed = {
+        let mut state = app.state.write().expect("state lock");
+        let before = state.orchestrators.len();
+        state.orchestrators.retain(|o| o.id != id);
+        before != state.orchestrators.len()
+    };
+    let _ = app.persist_and_sync(None);
+    Json(json!({ "ok": true, "removed": removed })).into_response()
+}
+
+#[derive(Deserialize)]
+struct FavoriteOrchReq {
+    enabled: bool,
+}
+
+async fn handle_favorite_orchestrator(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<FavoriteOrchReq>,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let found = {
+        let mut state = app.state.write().expect("state lock");
+        match state.orchestrators.iter_mut().find(|o| o.id == id) {
+            Some(o) => {
+                o.favorite = req.enabled;
+                true
+            }
+            None => false,
+        }
+    };
+    if !found {
+        return api_error(&app, StatusCode::NOT_FOUND, &format!("Orquestador '{id}' no encontrado."));
+    }
+    let _ = app.persist_and_sync(None);
+    Json(json!({ "ok": true, "favorite": req.enabled })).into_response()
+}
+
+async fn handle_orchestrator_status(
+    State(app): State<Arc<AppServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let status = {
+        let state = app.state.read().expect("state lock");
+        state
+            .orchestrators
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| orchestrator_status(&state, o, Utc::now().timestamp_millis()))
+    };
+    match status {
+        Some(v) => Json(v).into_response(),
+        None => api_error(&app, StatusCode::NOT_FOUND, &format!("Orquestador '{id}' no encontrado.")),
+    }
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    session: Option<String>,
+    orch: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn handle_audit(
+    State(app): State<Arc<AppServerState>>,
+    axum::extract::Query(query): axum::extract::Query<AuditQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&headers, &app.local_token) {
+        return r;
+    }
+    let state = app.state.read().expect("state lock");
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let mut matching: Vec<&crate::state::TurnAuditEntry> = state
+        .audit
+        .iter()
+        .filter(|e| {
+            query
+                .session
+                .as_deref()
+                .is_none_or(|s| e.session_id.as_deref() == Some(s))
+                && query
+                    .orch
+                    .as_deref()
+                    .is_none_or(|o| e.orch_id.as_deref() == Some(o))
+        })
+        .collect();
+    let skip = matching.len().saturating_sub(limit);
+    matching.drain(0..skip);
+    let prompt: u64 = matching.iter().map(|e| e.prompt_tokens).sum();
+    let completion: u64 = matching.iter().map(|e| e.completion_tokens).sum();
+    Json(json!({
+        "entries": matching,
+        "totals": {
+            "requests": matching.len(),
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "errors": matching.iter().filter(|e| e.status != "ok").count(),
+        }
+    }))
+    .into_response()
 }
 
 async fn handle_usage(
@@ -403,6 +917,22 @@ async fn handle_v1_models(
             }));
         }
     }
+    for orch in &state.orchestrators {
+        if !orch.orchestrators.is_empty() {
+            data.push(json!({
+                "id": format!("orch/{}", orch.id),
+                "object": "model",
+                "owned_by": "arccode-revolver",
+            }));
+        }
+        if !orch.workers.is_empty() {
+            data.push(json!({
+                "id": format!("orch-worker/{}", orch.id),
+                "object": "model",
+                "owned_by": "arccode-revolver",
+            }));
+        }
+    }
     Json(json!({ "object": "list", "data": data })).into_response()
 }
 
@@ -438,14 +968,83 @@ pub fn build_router(app: Arc<AppServerState>) -> Router {
         .route("/api/v1/providers", get(handle_providers))
         .route("/api/v1/providers/{id}/keys", post(handle_add_key))
         .route("/api/v1/providers/{id}/keys/{key_id}", delete(handle_delete_key))
+        .route("/api/v1/providers/{id}/keys/{key_id}/impact", get(handle_key_impact))
+        .route(
+            "/api/v1/providers/{id}/keys/{key_id}/selection",
+            post(handle_key_selection),
+        )
+        .route(
+            "/api/v1/providers/{id}/keys/{key_id}/copy-selection",
+            post(handle_copy_selection),
+        )
         .route("/api/v1/providers/{id}/refresh", post(handle_refresh_provider))
         .route("/api/v1/favorites", post(handle_favorite))
         .route("/api/v1/combos", get(handle_list_combos).post(handle_set_combo))
         .route("/api/v1/combos/{id}", delete(handle_delete_combo))
+        .route(
+            "/api/v1/orchestrators",
+            get(handle_list_orchestrators).post(handle_set_orchestrator),
+        )
+        .route("/api/v1/orchestrators/{id}", delete(handle_delete_orchestrator))
+        .route(
+            "/api/v1/orchestrators/{id}/favorite",
+            post(handle_favorite_orchestrator),
+        )
+        .route(
+            "/api/v1/orchestrators/{id}/status",
+            get(handle_orchestrator_status),
+        )
+        .route("/api/v1/audit", get(handle_audit))
         .route("/api/v1/usage", get(handle_usage))
         .route("/v1/models", get(handle_v1_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .with_state(app)
+}
+
+/// Pre-validates a key against the live provider WITHOUT storing it anywhere.
+/// Returns `Ok(true)` when verified, `Ok(false)` when it could not be verified (offline/unknown)
+/// and `Err([invalid_api_key] ...)` when the provider rejected it with 401/403.
+async fn prevalidate_key(
+    app: &AppServerState,
+    spec: &'static crate::providers::ProviderSpec,
+    key: &str,
+) -> Result<bool, String> {
+    let endpoints = app
+        .endpoint_overrides
+        .get(spec.id)
+        .cloned()
+        .unwrap_or_default();
+    let rejected = || {
+        format!(
+            "[invalid_api_key] {} rechazo la clave (HTTP 401/403). Revisa que este completa y activa; no se guardo.",
+            spec.display_name
+        )
+    };
+    let discovered =
+        match fetch_provider_models(&app.http_client, spec, Some(key), &endpoints, &app.redactor).await {
+            Ok(list) => list,
+            Err(e) if is_auth_error(&e) => return Err(rejected()),
+            Err(e) if is_offline_error(&e) => return Ok(false),
+            Err(_) => return Ok(false),
+        };
+    let Some(first) = discovered.first() else {
+        return Ok(false);
+    };
+    let probed = probe_single_model(
+        &app.http_client,
+        spec,
+        Some(key),
+        first,
+        None,
+        app.probe_timeout,
+        &endpoints,
+        &app.redactor,
+    )
+    .await;
+    if probed.status == ModelProbeStatus::AuthError {
+        return Err(rejected());
+    }
+    Ok(true)
 }
 
 pub async fn add_key_core(
@@ -457,7 +1056,47 @@ pub async fn add_key_core(
 ) -> Result<Value, String> {
     let spec = find_provider(raw_provider)?;
     let trimmed = api_key.trim();
+    if spec.local {
+        return Err(format!(
+            "[local_provider] {} es local y no necesita clave API.",
+            spec.display_name
+        ));
+    }
+    if trimmed.is_empty() {
+        return Err("[invalid_api_key] La clave API no puede estar vacia.".to_owned());
+    }
+    validate_key_prefix(spec.id, trimmed)?;
+    validate_secret_size(trimmed)?;
     app.redactor.register(trimmed);
+
+    // Duplicate detection (same secret already configured for this provider).
+    {
+        let targets: Vec<String> = app
+            .state
+            .read()
+            .expect("state lock")
+            .providers
+            .get(spec.id)
+            .map(|p| p.keys.iter().map(|k| k.credential_target.clone()).collect())
+            .unwrap_or_default();
+        for t in targets.iter().filter(|t| !t.is_empty()) {
+            if app.vault.read(t)?.is_some_and(|existing| existing == trimmed) {
+                return Err(format!(
+                    "[duplicate_key] Esa clave ya esta configurada en {}.",
+                    spec.display_name
+                ));
+            }
+        }
+    }
+
+    // Authenticate BEFORE touching Credential Manager / state.json.
+    let validation = if skip_probe {
+        "skipped"
+    } else if prevalidate_key(app, spec, trimmed).await? {
+        "verified"
+    } else {
+        "unverified"
+    };
 
     let key_id = format!("k-{}", &Uuid::new_v4().simple().to_string()[..8]);
     let target = key_target(&app.paths.scope, spec.id, &key_id);
@@ -484,16 +1123,36 @@ pub async fn add_key_core(
             consecutive_429s: 0,
             last_error: None,
             models: Vec::new(),
+            selected_models: Default::default(),
             created_at: Utc::now(),
         });
     }
 
     let summary = refresh_provider_core(app, spec.id, skip_probe).await?;
+
+    // Safety net: the full probe may still reveal that every model rejected the key.
+    let rejected_after_probe = !skip_probe
+        && app
+            .state
+            .read()
+            .expect("state lock")
+            .providers
+            .get(spec.id)
+            .and_then(|p| p.keys.iter().find(|k| k.key_id == key_id))
+            .is_some_and(|k| k.status == KeyStatus::InvalidKey);
+    if rejected_after_probe {
+        let _ = remove_key_core(app, spec.id, &key_id);
+        return Err(format!(
+            "[invalid_api_key] {} rechazo la clave (HTTP 401/403). No se guardo.",
+            spec.display_name
+        ));
+    }
     Ok(json!({
         "ok": true,
         "provider": spec.id,
         "key_id": key_id,
         "fingerprint": fingerprint,
+        "validation": validation,
         "privacy_notice": spec.privacy_notice,
         "trains_on_free_prompts": spec.trains_on_free_prompts,
         "summary": summary,
@@ -506,6 +1165,11 @@ pub fn remove_key_core(
     key_id: &str,
 ) -> Result<bool, String> {
     let spec = find_provider(raw_provider)?;
+    if key_id == LOCAL_OLLAMA_KEY_ID {
+        return Err("[local_key] La conexion local de Ollama no se puede eliminar.".to_owned());
+    }
+    // Combos/orchestrators referencing this key are intentionally left intact: they report
+    // `missing_api` ("Falta API") instead of being rewritten or crashing.
     let target_to_delete = {
         let mut state = app.state.write().expect("state lock");
         let Some(prov) = state.providers.get_mut(spec.id) else {
@@ -520,7 +1184,9 @@ pub fn remove_key_core(
         }
         removed.credential_target
     };
-    let _ = app.vault.delete(&target_to_delete)?;
+    if !target_to_delete.is_empty() {
+        let _ = app.vault.delete(&target_to_delete)?;
+    }
     app.persist_and_sync(None)?;
     Ok(true)
 }
@@ -567,13 +1233,28 @@ pub fn set_combo_core(
     raw_models: &[String],
     thinking: ThinkingLevel,
 ) -> Result<ComboConfig, String> {
+    let mut targets = Vec::new();
+    for raw in raw_models {
+        targets.push(ModelTarget::parse(raw)?);
+    }
+    set_combo_targets_core(app, id, name, role, targets, thinking)
+}
+
+pub fn set_combo_targets_core(
+    app: &AppServerState,
+    id: Option<String>,
+    name: &str,
+    role: ComboRole,
+    raw_targets: Vec<ModelTarget>,
+    thinking: ThinkingLevel,
+) -> Result<ComboConfig, String> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err("El nombre del combo no puede estar vacio.".to_owned());
     }
-    let mut models = Vec::new();
-    for raw in raw_models {
-        let target = ModelTarget::parse(raw)?;
+    let mut models: Vec<ModelTarget> = Vec::new();
+    for target in raw_targets {
+        find_provider(&target.provider)?;
         if !models.contains(&target) {
             models.push(target);
         }
@@ -660,7 +1341,15 @@ pub async fn serve_daemon(
     })?;
     let _ = app_state.persist_and_sync(Some(&base_url));
 
-    let router = build_router(app_state);
+    let router = build_router(app_state.clone());
+
+    // Detect local Ollama in the background so it appears (or reports offline) without any cloud key.
+    {
+        let app = app_state.clone();
+        tokio::spawn(async move {
+            let _ = refresh_provider_core(&app, "ollama", false).await;
+        });
+    }
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

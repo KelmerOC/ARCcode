@@ -1,4 +1,5 @@
 mod catalog;
+mod orchestration;
 mod prober;
 mod providers;
 mod redact;

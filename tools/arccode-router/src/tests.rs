@@ -850,3 +850,1109 @@ async fn revolver_streams_sse_with_keepalive_during_reasoning_pause() {
     up_handle.abort();
     let _ = fs::remove_dir_all(&paths.arcapp_home);
 }
+
+
+// =============================================================================================
+// Checkpoint 1: per-API selection, validation, Ollama, orchestrators, queueing, audit
+// =============================================================================================
+
+use crate::state::{LOCAL_OLLAMA_KEY_ID, ProbedModel};
+use std::net::SocketAddr;
+use tokio::task::JoinHandle;
+
+async fn spawn_mock(app: Router) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, handle)
+}
+
+struct TestEnv {
+    app: Arc<AppServerState>,
+    addr: SocketAddr,
+    token: String,
+    paths: AppPaths,
+    client: Client,
+    handles: Vec<JoinHandle<()>>,
+}
+
+async fn make_env_with_state(
+    tag: &str,
+    overrides: BTreeMap<String, EndpointOverrides>,
+    keepalive: Duration,
+    initial: RouterState,
+) -> TestEnv {
+    let paths = temp_paths(tag);
+    let vault = Arc::new(MemoryVault::new());
+    let (md_addr, h0) = spawn_mock(
+        Router::new().route("/models-dev.json", get(|| async { Json(json!({})) })),
+    )
+    .await;
+    let local_token = ensure_local_token(&paths, vault.as_ref()).unwrap();
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(&local_token);
+    let app = Arc::new(AppServerState {
+        paths: paths.clone(),
+        vault,
+        http_client: Client::new(),
+        state: Arc::new(RwLock::new(initial)),
+        redactor,
+        local_token: local_token.clone(),
+        endpoint_overrides: overrides,
+        models_dev_url: Some(format!("http://{md_addr}/models-dev.json")),
+        probe_timeout: Duration::from_secs(2),
+        keepalive_interval: keepalive,
+    });
+    let (addr, h1) = spawn_mock(build_router(app.clone())).await;
+    TestEnv {
+        app,
+        addr,
+        token: local_token,
+        paths,
+        client: Client::new(),
+        handles: vec![h0, h1],
+    }
+}
+
+async fn make_env(tag: &str, overrides: BTreeMap<String, EndpointOverrides>) -> TestEnv {
+    make_env_with_state(tag, overrides, Duration::from_secs(15), RouterState::default()).await
+}
+
+fn ov(models: Option<String>, chat: Option<String>) -> EndpointOverrides {
+    EndpointOverrides {
+        models_url: models,
+        chat_url: chat,
+    }
+}
+
+impl TestEnv {
+    async fn req(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        extra: &[(&str, &str)],
+    ) -> (u16, reqwest::header::HeaderMap, Value) {
+        let mut rb = self
+            .client
+            .request(method, format!("http://{}{path}", self.addr))
+            .bearer_auth(&self.token);
+        for (k, v) in extra {
+            rb = rb.header(*k, *v);
+        }
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        let res = rb.send().await.unwrap();
+        let status = res.status().as_u16();
+        let headers = res.headers().clone();
+        let text = res.text().await.unwrap_or_default();
+        let val = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        (status, headers, val)
+    }
+
+    async fn get_json(&self, path: &str) -> Value {
+        self.req(reqwest::Method::GET, path, None, &[]).await.2
+    }
+
+    async fn post_json(&self, path: &str, body: Value) -> (u16, Value) {
+        let (s, _, v) = self.req(reqwest::Method::POST, path, Some(body), &[]).await;
+        (s, v)
+    }
+
+    async fn chat(
+        &self,
+        model: &str,
+        extra: &[(&str, &str)],
+        extra_body: Value,
+    ) -> (u16, reqwest::header::HeaderMap, Value) {
+        let mut body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "hola" }]
+        });
+        if let (Some(b), Some(e)) = (body.as_object_mut(), extra_body.as_object()) {
+            for (k, v) in e {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        self.req(reqwest::Method::POST, "/v1/chat/completions", Some(body), extra)
+            .await
+    }
+
+    async fn add_key(&self, provider: &str, secret: &str) -> String {
+        let res = add_key_core(&self.app, provider, secret, None, true)
+            .await
+            .unwrap();
+        res["key_id"].as_str().unwrap().to_owned()
+    }
+
+    fn set_models(&self, provider: &str, key_id: &str, models: Vec<ProbedModel>) {
+        let mut st = self.app.state.write().unwrap();
+        let rec = st
+            .providers
+            .get_mut(provider)
+            .unwrap()
+            .keys
+            .iter_mut()
+            .find(|k| k.key_id == key_id)
+            .unwrap();
+        rec.models = models;
+        rec.status = KeyStatus::Active;
+        drop(st);
+        self.app.persist_and_sync(None).unwrap();
+    }
+
+    fn cleanup(self) {
+        for h in &self.handles {
+            h.abort();
+        }
+        let _ = fs::remove_dir_all(&self.paths.arcapp_home);
+    }
+}
+
+fn pm(id: &str, ctx: Option<u64>, reasoning: bool) -> ProbedModel {
+    ProbedModel {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        status: ModelProbeStatus::Ok,
+        status_label: "0.1s".to_owned(),
+        latency_ms: Some(10),
+        context_limit: ctx,
+        output_limit: Some(4096),
+        tools_supported: true,
+        reasoning_supported: reasoning,
+        checked_at: chrono::Utc::now(),
+    }
+}
+
+fn ok_chat_json(text: &str) -> Value {
+    json!({
+        "choices": [{ "message": { "role": "assistant", "content": text } }],
+        "usage": { "prompt_tokens": 7, "completion_tokens": 3 }
+    })
+}
+
+#[test]
+fn key_prefix_rejects_foreign_provider_but_not_unprefixed_providers() {
+    use crate::providers::validate_key_prefix;
+    assert!(validate_key_prefix("google", "AIzaSyExampleKey123456789").is_ok());
+    assert!(validate_key_prefix("openrouter", "sk-or-v1-abcdef0123456789").is_ok());
+    assert!(validate_key_prefix("groq", "gsk_abcdef0123456789").is_ok());
+    assert!(validate_key_prefix("cerebras", "csk-abcdef0123456789").is_ok());
+    assert!(validate_key_prefix("nvidia-nim", "nvapi-abcdef0123456789").is_ok());
+
+    let err = validate_key_prefix("google", "gsk_abcdef0123456789").unwrap_err();
+    assert!(err.starts_with("[invalid_key_prefix]"), "{err}");
+    assert!(validate_key_prefix("mistral", "AIzaSyExampleKey123456789").is_err());
+    assert!(validate_key_prefix("cerebras", "sk-or-v1-abcdef0123456789").is_err());
+    // Providers with no guaranteed prefix accept anything that is not another provider's prefix.
+    assert!(validate_key_prefix("mistral", "plain-token-without-prefix").is_ok());
+    assert!(validate_key_prefix("sambanova", "9f2c-uuid-like-token").is_ok());
+}
+
+#[tokio::test]
+async fn invalid_prefix_and_401_keys_are_rejected_before_vault_and_state_are_written() {
+    let (up, h) = spawn_mock(
+        Router::new()
+            .route(
+                "/models",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": { "message": "bad key" } })),
+                    )
+                }),
+            )
+            .route("/chat", post(|| async { Json(ok_chat_json("x")) })),
+    )
+    .await;
+    let mut o = BTreeMap::new();
+    o.insert(
+        "cerebras".to_owned(),
+        ov(Some(format!("http://{up}/models")), Some(format!("http://{up}/chat"))),
+    );
+    let env = make_env("reject", o).await;
+
+    // Prefix of another provider (HTTP level).
+    let (s, v) = env
+        .post_json(
+            "/api/v1/providers/google/keys",
+            json!({ "api_key": "gsk_abcdef0123456789abcdef" }),
+        )
+        .await;
+    assert_eq!(s, 400);
+    assert_eq!(v["error"]["code"], "invalid_key_prefix");
+
+    // 401 from the provider (HTTP level): rejected, nothing stored.
+    let (s, v) = env
+        .post_json(
+            "/api/v1/providers/cerebras/keys",
+            json!({ "api_key": "csk-definitely-bad-key-000111" }),
+        )
+        .await;
+    assert_eq!(s, 400);
+    assert_eq!(v["error"]["code"], "invalid_api_key");
+    assert!(!v.to_string().contains("csk-definitely-bad-key"));
+
+    let targets = env.app.vault.list_targets("ARCapp/ArcCode/").unwrap();
+    assert!(
+        targets.iter().all(|t| !t.contains("/provider/")),
+        "no provider key may reach Credential Manager: {targets:?}"
+    );
+    assert!(env.app.state.read().unwrap().providers.is_empty());
+    assert!(!dir_contains_string(&env.paths.arcapp_home, "csk-definitely-bad-key"));
+
+    // Same key through the core API.
+    let err = add_key_core(&env.app, "cerebras", "csk-definitely-bad-key-000111", None, false)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("[invalid_api_key]"), "{err}");
+
+    env.cleanup();
+    h.abort();
+}
+
+#[tokio::test]
+async fn valid_key_is_verified_and_duplicates_are_rejected() {
+    let (up, h) = spawn_mock(
+        Router::new()
+            .route("/models", get(|| async { Json(json!({ "data": [{ "id": "llama" }] })) }))
+            .route("/chat", post(|| async { Json(ok_chat_json("pong")) })),
+    )
+    .await;
+    let mut o = BTreeMap::new();
+    o.insert(
+        "cerebras".to_owned(),
+        ov(Some(format!("http://{up}/models")), Some(format!("http://{up}/chat"))),
+    );
+    let env = make_env("valid", o).await;
+    let ok = add_key_core(&env.app, "cerebras", "csk-valid-key-0123456789", None, false)
+        .await
+        .unwrap();
+    assert_eq!(ok["validation"], "verified");
+    let dup = add_key_core(&env.app, "cerebras", "csk-valid-key-0123456789", None, false)
+        .await
+        .unwrap_err();
+    assert!(dup.starts_with("[duplicate_key]"), "{dup}");
+    assert!(
+        add_key_core(&env.app, "ollama", "whatever-key-123456", None, true)
+            .await
+            .unwrap_err()
+            .starts_with("[local_provider]")
+    );
+    env.cleanup();
+    h.abort();
+}
+
+#[tokio::test]
+async fn ollama_keyless_lists_models_streams_sse_and_reports_offline() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hola\"}}]}\n\n\
+               data: {\"choices\":[],\"usage\":{\"prompt_tokens\":21,\"completion_tokens\":8}}\n\n\
+               data: [DONE]\n\n";
+    let (up, h) = spawn_mock(
+        Router::new()
+            .route(
+                "/api/tags",
+                get(|| async {
+                    Json(json!({ "models": [{ "name": "qwen2.5-coder:7b" }, { "name": "llama3.2:3b" }] }))
+                }),
+            )
+            .route(
+                "/chat",
+                post(move || async move {
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                        .body(axum::body::Body::from(sse))
+                        .unwrap()
+                }),
+            ),
+    )
+    .await;
+    let mut o = BTreeMap::new();
+    o.insert(
+        "ollama".to_owned(),
+        ov(Some(format!("http://{up}/api/tags")), Some(format!("http://{up}/chat"))),
+    );
+    let env = make_env("ollama", o).await;
+
+    // 1) Never refreshed (no virtual key in state): keyless streaming must still work.
+    let res = env
+        .client
+        .post(format!("http://{}/v1/chat/completions", env.addr))
+        .bearer_auth(&env.token)
+        .header("x-arccode-session", "sess-ollama")
+        .json(&json!({
+            "model": "ollama/qwen2.5-coder:7b",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hola" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-arccode-provider").unwrap(), "ollama");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("hola") && body.contains("[DONE]"));
+    // Final usage chunk is parsed after the stream ends.
+    let mut parsed = false;
+    for _ in 0..40 {
+        {
+            let st = env.app.state.read().unwrap();
+            if st.audit.iter().any(|e| e.provider == "ollama" && e.prompt_tokens == 21 && e.completion_tokens == 8) {
+                assert_eq!(st.usage.total_requests, 1);
+                assert!(st.usage.total_prompt_tokens >= 21);
+                parsed = true;
+            }
+        }
+        if parsed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(parsed, "stream usage must populate UsageTotals + audit");
+
+    // 2) Refresh with ZERO cloud keys: Ollama appears through a virtual local key.
+    let summary = refresh_provider_core(&env.app, "ollama", false).await.unwrap();
+    assert_eq!(summary.green_models, 2);
+    let view = env.get_json("/api/v1/providers").await;
+    let ollama = view["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ollama")
+        .unwrap();
+    assert_eq!(ollama["configured"], true);
+    assert_eq!(ollama["keys"][0]["key_id"], LOCAL_OLLAMA_KEY_ID);
+    assert_eq!(ollama["keys"][0]["virtual"], true);
+    assert_eq!(ollama["keys"][0]["models"].as_array().unwrap().len(), 2);
+    let models = env.get_json("/v1/models").await;
+    assert!(models["data"].as_array().unwrap().iter().any(|m| m["id"] == "ollama/llama3.2:3b"));
+    let oc = fs::read_to_string(&env.paths.opencode_config_file).unwrap();
+    assert!(oc.contains("ollama/qwen2.5-coder:7b"));
+    // The virtual key can never be deleted and never touches the vault.
+    let (s, _, _) = env
+        .req(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/providers/ollama/keys/{LOCAL_OLLAMA_KEY_ID}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s, 400);
+
+    // 3) Ollama goes offline: last known models are preserved and the catalog is flagged offline.
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let snapshot = env.app.state.read().unwrap().clone();
+    let mut o2 = BTreeMap::new();
+    o2.insert(
+        "ollama".to_owned(),
+        ov(
+            Some(format!("http://127.0.0.1:{dead}/api/tags")),
+            Some(format!("http://127.0.0.1:{dead}/chat")),
+        ),
+    );
+    let env2 = make_env_with_state("ollama-off", o2, Duration::from_secs(15), snapshot).await;
+    let summary = refresh_provider_core(&env2.app, "ollama", false).await.unwrap();
+    assert!(summary.offline);
+    assert_eq!(summary.green_models, 2);
+    {
+        let st = env2.app.state.read().unwrap();
+        let p = &st.providers["ollama"];
+        assert!(p.catalog_offline);
+        assert!(p.catalog_error.as_deref().unwrap().starts_with("[offline]"));
+        assert_eq!(p.keys[0].models.len(), 2);
+    }
+    let (s, _, v) = env2.chat("ollama/llama3.2:3b", &[], json!({})).await;
+    assert_eq!(s, 503);
+    assert_eq!(v["error"]["type"], "local_provider_offline");
+
+    env.cleanup();
+    env2.cleanup();
+    h.abort();
+}
+
+#[tokio::test]
+async fn per_api_selection_copy_and_unknown_model_rejection() {
+    let (up, h) = spawn_mock(Router::new().route(
+        "/models",
+        get(|| async { Json(json!({ "data": [{ "id": "llama" }, { "id": "qwen" }, { "id": "glm" }] })) }),
+    ))
+    .await;
+    let mut o = BTreeMap::new();
+    o.insert("cerebras".to_owned(), ov(Some(format!("http://{up}/models")), None));
+    let env = make_env("selection", o).await;
+    let k1 = env.add_key("cerebras", "csk-selection-key-one-1111").await;
+    let k2 = env.add_key("cerebras", "csk-selection-key-two-2222").await;
+
+    let base = format!("/api/v1/providers/cerebras/keys/{k1}");
+    let (s, v) = env
+        .post_json(&format!("{base}/selection"), json!({ "models": ["llama", "qwen"] }))
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["selected_models"], json!(["llama", "qwen"]));
+    let (s, v) = env
+        .post_json(&format!("{base}/selection"), json!({ "model_id": "glm", "enabled": true }))
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["selected_models"], json!(["glm", "llama", "qwen"]));
+    let (s, v) = env
+        .post_json(&format!("{base}/selection"), json!({ "model_id": "qwen", "enabled": false }))
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["selected_models"], json!(["glm", "llama"]));
+    let (s, v) = env
+        .post_json(&format!("{base}/selection"), json!({ "model_id": "ghost-model" }))
+        .await;
+    assert_eq!(s, 400);
+    assert_eq!(v["error"]["code"], "unknown_model");
+
+    let (s, v) = env
+        .post_json(
+            &format!("{base}/copy-selection"),
+            json!({ "target_key_ids": [k2.clone()] }),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["copied"][0]["copied"], 2);
+
+    let view = env.get_json("/api/v1/providers").await;
+    let cerebras = view["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "cerebras")
+        .unwrap();
+    for key in cerebras["keys"].as_array().unwrap() {
+        assert_eq!(key["selected_models"], json!(["glm", "llama"]));
+        let selected_flags = key["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["selected"] == true)
+            .count();
+        assert_eq!(selected_flags, 2);
+    }
+    // Persisted to state.json.
+    let st = env.paths.load_state().unwrap();
+    assert_eq!(st.providers["cerebras"].keys[1].selected_models.len(), 2);
+
+    env.cleanup();
+    h.abort();
+}
+
+#[test]
+fn model_targets_deserialize_legacy_strings_legacy_objects_and_new_objects() {
+    let legacy = json!({
+        "combos": [{
+            "id": "a", "name": "A", "role": "worker", "thinking": "medium",
+            "models": [
+                { "provider": "google", "model": "gemini-2.5-pro" },
+                "cerebras/llama",
+                { "provider": "cerebras", "key_id": "k-1", "model_id": "qwen" }
+            ],
+            "updated_at": "2026-01-01T00:00:00Z"
+        }],
+        "providers": { "cerebras": { "keys": [{
+            "key_id": "k1", "label": "1ra API", "fingerprint": "x", "credential_target": "t",
+            "created_at": "2026-01-01T00:00:00Z"
+        }] } }
+    });
+    let st: RouterState = serde_json::from_value(legacy).unwrap();
+    let models = &st.combos[0].models;
+    assert_eq!(models[0].model, "gemini-2.5-pro");
+    assert!(models[0].key_id.is_none());
+    assert_eq!(models[1].provider, "cerebras");
+    assert_eq!(models[2].key_id.as_deref(), Some("k-1"));
+    assert!(st.providers["cerebras"].keys[0].selected_models.is_empty());
+    assert!(st.orchestrators.is_empty() && st.audit.is_empty());
+    let out = serde_json::to_value(&models[2]).unwrap();
+    assert_eq!(out["model"], "qwen");
+    assert_eq!(out["model_id"], "qwen");
+    assert_eq!(out["key_id"], "k-1");
+}
+
+#[tokio::test]
+async fn deleting_a_key_reports_impact_and_leaves_combos_with_missing_api() {
+    let (up, h) = spawn_mock(Router::new().route(
+        "/models",
+        get(|| async { Json(json!({ "data": [{ "id": "llama" }] })) }),
+    ))
+    .await;
+    let mut o = BTreeMap::new();
+    o.insert("cerebras".to_owned(), ov(Some(format!("http://{up}/models")), None));
+    let env = make_env("impact", o).await;
+    let k1 = env.add_key("cerebras", "csk-impact-key-one-1111").await;
+    let k2 = env.add_key("cerebras", "csk-impact-key-two-2222").await;
+
+    // Backwards compatible payload (strings + role) AND new targets payload.
+    let (s, _) = env
+        .post_json(
+            "/api/v1/combos",
+            json!({ "id": "legacy", "name": "Legacy", "role": "orchestrator",
+                    "models": ["cerebras/llama"], "thinking": "high" }),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, v) = env
+        .post_json(
+            "/api/v1/combos",
+            json!({ "id": "pinned", "name": "Pinned",
+                    "targets": [{ "provider": "cerebras", "key_id": k1, "model_id": "llama" }] }),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["combo"]["missing_api"], false);
+    assert_eq!(v["combo"]["total_apis"], 1);
+    assert_eq!(v["combo"]["active_apis"], 1);
+
+    let (s, _, imp) = env
+        .req(reqwest::Method::GET, &format!("/api/v1/providers/cerebras/keys/{k1}/impact"), None, &[])
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(imp["affected_combos"].as_array().unwrap().len(), 1);
+    assert_eq!(imp["affected_combos"][0]["id"], "pinned");
+    assert_eq!(imp["last_key_of_provider"], false);
+
+    // dry_run does not delete.
+    let (_, _, dry) = env
+        .req(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/providers/cerebras/keys/{k1}?dry_run=1"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(env.app.state.read().unwrap().providers["cerebras"].keys.len(), 2);
+
+    let (s, _, del) = env
+        .req(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/providers/cerebras/keys/{k1}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(del["removed"], true);
+    assert_eq!(del["affected_combos"][0]["id"], "pinned");
+
+    let combos = env.get_json("/api/v1/combos").await;
+    let pinned = combos["combos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "pinned")
+        .unwrap();
+    assert_eq!(pinned["missing_api"], true);
+    assert_eq!(pinned["models"].as_array().unwrap().len(), 1, "combo stays intact");
+    let legacy = combos["combos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "legacy")
+        .unwrap();
+    assert_eq!(legacy["missing_api"], false);
+
+    let (s, _, v) = env.chat("combo/pinned", &[], json!({})).await;
+    assert_eq!(s, 409);
+    assert_eq!(v["error"]["code"], "missing_api");
+    let _ = k2;
+    env.cleanup();
+    h.abort();
+}
+
+#[tokio::test]
+async fn orchestrator_crud_shared_key_conflict_models_and_ghost_cleanup() {
+    let phase = Arc::new(AtomicUsize::new(1));
+    let p2 = phase.clone();
+    let (up, h) = spawn_mock(Router::new().route(
+        "/models",
+        get(move || {
+            let p = p2.clone();
+            async move {
+                if p.load(Ordering::SeqCst) == 1 {
+                    Json(json!({ "data": [{ "id": "llama" }, { "id": "qwen" }] }))
+                } else {
+                    Json(json!({ "data": [{ "id": "llama" }] }))
+                }
+            }
+        }),
+    ))
+    .await;
+    let mut o = BTreeMap::new();
+    o.insert("cerebras".to_owned(), ov(Some(format!("http://{up}/models")), None));
+    let env = make_env("orch-crud", o).await;
+    let k1 = env.add_key("cerebras", "csk-orch-crud-key-one-111").await;
+    let k2 = env.add_key("cerebras", "csk-orch-crud-key-two-222").await;
+    for k in [&k1, &k2] {
+        env.set_models("cerebras", k, vec![pm("llama", Some(64_000), true), pm("qwen", Some(32_000), false)]);
+    }
+    let t = |k: &str, m: &str| json!({ "provider": "cerebras", "key_id": k, "model_id": m });
+
+    // Same API on both sides -> 409 shared_key_conflict (user must opt in to queueing).
+    let (s, v) = env
+        .post_json(
+            "/api/v1/orchestrators",
+            json!({ "name": "Equipo", "orchestrators": [t(&k1, "llama")], "workers": [t(&k1, "qwen")] }),
+        )
+        .await;
+    assert_eq!(s, 409);
+    assert_eq!(v["error"]["code"], "shared_key_conflict");
+    assert_eq!(v["error"]["conflicts"][0]["key_id"], k1);
+    assert!(env.app.state.read().unwrap().orchestrators.is_empty());
+
+    // Opt-in: allowed, flagged as sequential queue.
+    let (s, v) = env
+        .post_json(
+            "/api/v1/orchestrators",
+            json!({ "name": "Equipo", "allow_shared_key": true,
+                    "orchestrators": [t(&k1, "llama")], "workers": [t(&k1, "qwen")] }),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["sequential_queue"], true);
+    assert_eq!(v["orchestrator"]["id"], "equipo");
+
+    // Distinct APIs: no conflict. Same id => update. Unknown model => 400.
+    let (s, v) = env
+        .post_json(
+            "/api/v1/orchestrators",
+            json!({ "id": "equipo", "name": "Equipo", "favorite": true, "thinking": "high",
+                    "orchestrators": [t(&k1, "llama")],
+                    "workers": [t(&k2, "llama"), t(&k2, "qwen")] }),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["sequential_queue"], false);
+    assert_eq!(v["orchestrator"]["favorite"], true);
+    assert_eq!(env.app.state.read().unwrap().orchestrators.len(), 1);
+    let (s, v) = env
+        .post_json(
+            "/api/v1/orchestrators",
+            json!({ "name": "Malo", "orchestrators": [t(&k1, "llama")], "workers": [t(&k2, "nope")] }),
+        )
+        .await;
+    assert_eq!(s, 400);
+    assert_eq!(v["error"]["code"], "unknown_model");
+
+    // Listed in /v1/models and opencode.json with dynamic reasoning capability.
+    let models = env.get_json("/v1/models").await;
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"orch/equipo") && ids.contains(&"orch-worker/equipo"));
+    let oc: Value = serde_json::from_str(&fs::read_to_string(&env.paths.opencode_config_file).unwrap()).unwrap();
+    let m = &oc["providers"]["arccode-revolver"]["models"];
+    assert_eq!(m["orch/equipo"]["capabilities"]["reasoning"]["supported"], true);
+    assert_eq!(m["orch/equipo"]["capabilities"]["reasoning"]["effort"], json!(["low", "medium", "high"]));
+    assert_eq!(m["orch/equipo"]["limit"]["context"], 64_000);
+    assert_eq!(m["orch-worker/equipo"]["limit"]["context"], 32_000);
+    // Workers include a reasoning model -> supported; a pool with only non-reasoning is not.
+    env.post_json(
+        "/api/v1/orchestrators",
+        json!({ "id": "plain", "name": "Plain", "orchestrators": [t(&k1, "qwen")], "workers": [t(&k2, "qwen")] }),
+    )
+    .await;
+    let oc: Value = serde_json::from_str(&fs::read_to_string(&env.paths.opencode_config_file).unwrap()).unwrap();
+    let plain = &oc["providers"]["arccode-revolver"]["models"]["orch/plain"]["capabilities"]["reasoning"];
+    assert_eq!(plain["supported"], false);
+    assert!(plain.get("effort").is_none());
+
+    // Favorite endpoint + status.
+    let (s, _) = env
+        .post_json("/api/v1/orchestrators/equipo/favorite", json!({ "enabled": false }))
+        .await;
+    assert_eq!(s, 200);
+    let status = env.get_json("/api/v1/orchestrators/equipo/status").await;
+    assert_eq!(status["workers_total"], 1);
+    assert_eq!(status["orchestrator_has_quota"], true);
+    assert_eq!(status["all_workers_cooling"], false);
+
+    // Catalog shrinks: the ghost model is removed from the orchestrator and reported.
+    phase.store(2, Ordering::SeqCst);
+    let (s, v) = env.post_json("/api/v1/providers/cerebras/refresh?skip_probe=true", json!({})).await;
+    assert_eq!(s, 200);
+    assert!(v["removed_ghost_models"].as_u64().unwrap() >= 1);
+    let affected: Vec<&str> = v["affected_orchestrators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert!(affected.contains(&"equipo") && affected.contains(&"plain"));
+    {
+        let st = env.app.state.read().unwrap();
+        let eq = st.orchestrators.iter().find(|o| o.id == "equipo").unwrap();
+        assert_eq!(eq.workers.len(), 1);
+        assert_eq!(eq.workers[0].model, "llama");
+    }
+
+    let (s, _, v) = env
+        .req(reqwest::Method::DELETE, "/api/v1/orchestrators/equipo", None, &[])
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["removed"], true);
+    env.cleanup();
+    h.abort();
+}
+
+fn tracking_chat_router(
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: Arc<AtomicUsize>,
+    auths: Arc<Mutex<Vec<String>>>,
+    delay_ms: u64,
+) -> Router {
+    Router::new().route(
+        "/chat",
+        post(move |headers: axum::http::HeaderMap| {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            let auths = auths.clone();
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                auths.lock().unwrap().push(auth);
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Json(ok_chat_json("done"))
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn shared_api_calls_queue_sequentially_while_distinct_apis_run_in_parallel() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let auths = Arc::new(Mutex::new(Vec::new()));
+    let (up, h) = spawn_mock(tracking_chat_router(
+        in_flight.clone(),
+        max_in_flight.clone(),
+        auths.clone(),
+        220,
+    ))
+    .await;
+    let mut o = BTreeMap::new();
+    o.insert("cerebras".to_owned(), ov(None, Some(format!("http://{up}/chat"))));
+    let env = Arc::new(make_env("queue", o).await);
+    let k1 = env.add_key("cerebras", "csk-queue-key-ONE-1111111").await;
+    let k2 = env.add_key("cerebras", "csk-queue-key-TWO-2222222").await;
+    for k in [&k1, &k2] {
+        env.set_models("cerebras", k, vec![pm("llama", Some(64_000), false)]);
+    }
+    let pinned = |k: &str| json!({ "provider": "cerebras", "key_id": k, "model_id": "llama" });
+    let implicit = json!({ "provider": "cerebras", "model_id": "llama" });
+
+    // A) workers share ONE api (k2): two parallel worker calls must be serialized.
+    let (s, _) = env
+        .post_json(
+            "/api/v1/orchestrators",
+            json!({ "id": "a", "name": "A", "orchestrators": [pinned(&k1)], "workers": [pinned(&k2)] }),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let run_pair = |model: &'static str| {
+        let env = env.clone();
+        async move {
+            let e1 = env.clone();
+            let t1 = tokio::spawn(async move { e1.chat(model, &[], json!({})).await });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let e2 = env.clone();
+            let t2 = tokio::spawn(async move { e2.chat(model, &[], json!({})).await });
+            (t1.await.unwrap(), t2.await.unwrap())
+        }
+    };
+    let (r1, r2) = run_pair("orch-worker/a").await;
+    assert_eq!(r1.0, 200);
+    assert_eq!(r2.0, 200);
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1, "same api => sequential queue");
+    let queued: u64 = r2.1.get("x-arccode-queued-ms").unwrap().to_str().unwrap().parse().unwrap();
+    assert!(queued >= 100, "second call must have waited in queue, waited {queued}ms");
+
+    // B) workers span two APIs: parallel, and the orchestrator's own API (k1) is used last.
+    max_in_flight.store(0, Ordering::SeqCst);
+    auths.lock().unwrap().clear();
+    let (s, v) = env
+        .post_json(
+            "/api/v1/orchestrators",
+            json!({ "id": "b", "name": "B", "orchestrators": [pinned(&k1)], "workers": [implicit] }),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["sequential_queue"], false, "2 enabled keys: no hard conflict");
+    // Single call prefers the key the orchestrator is NOT using (k2).
+    let (s, _, _) = env.chat("orch-worker/b", &[], json!({})).await;
+    assert_eq!(s, 200);
+    assert!(auths.lock().unwrap().last().unwrap().contains("TWO"));
+    auths.lock().unwrap().clear();
+    let (r1, r2) = run_pair("orch-worker/b").await;
+    assert_eq!((r1.0, r2.0), (200, 200));
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 2, "distinct apis => parallel");
+    let used = auths.lock().unwrap().clone();
+    assert!(used.iter().any(|a| a.contains("ONE")) && used.iter().any(|a| a.contains("TWO")));
+
+    h.abort();
+    let env = Arc::try_unwrap(env).ok().expect("single env owner");
+    env.cleanup();
+}
+
+#[tokio::test]
+async fn worker_429_exposes_cooldown_options_solo_mode_and_per_turn_audit() {
+    let (up, h) = spawn_mock(Router::new().route(
+        "/chat",
+        post(|headers: axum::http::HeaderMap| async move {
+            let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if auth.contains("worker-key") {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "60")],
+                    Json(json!({ "error": { "code": 429, "message": "rate limit" } })),
+                )
+                    .into_response()
+            } else {
+                Json(ok_chat_json("orchestrator-answer")).into_response()
+            }
+        }),
+    ))
+    .await;
+    use axum::response::IntoResponse;
+    let mut o = BTreeMap::new();
+    o.insert("cerebras".to_owned(), ov(None, Some(format!("http://{up}/chat"))));
+    let env = make_env("cooldown", o).await;
+    let k1 = env.add_key("cerebras", "csk-orch-key-111111111").await;
+    let k2 = env.add_key("cerebras", "csk-worker-key-22222222").await;
+    for k in [&k1, &k2] {
+        env.set_models("cerebras", k, vec![pm("llama", Some(64_000), false)]);
+    }
+    let pinned = |k: &str| json!({ "provider": "cerebras", "key_id": k, "model_id": "llama" });
+    let (s, _) = env
+        .post_json(
+            "/api/v1/orchestrators",
+            json!({ "id": "team", "name": "Team", "orchestrators": [pinned(&k1)], "workers": [pinned(&k2)] }),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    let hdrs = [("x-arccode-session", "s10"), ("x-arccode-subtask", "escribir tests")];
+    let (s, h429, v) = env.chat("orch-worker/team", &hdrs, json!({})).await;
+    assert_eq!(s, 429);
+    assert_eq!(v["error"]["code"], "workers_cooling_down");
+    assert_eq!(v["error"]["options"], json!(["wait", "continue_solo", "switch_model"]));
+    assert_eq!(v["error"]["orchestrator_has_quota"], true);
+    assert_eq!(h429.get("retry-after").unwrap(), "60");
+
+    let status = env.get_json("/api/v1/orchestrators/team/status").await;
+    assert_eq!(status["all_workers_cooling"], true);
+    assert_eq!(status["workers_in_cooldown"].as_array().unwrap().len(), 1);
+    assert_eq!(status["workers_in_cooldown"][0]["key_id"], k2);
+    assert!(status["max_cooldown_secs"].as_i64().unwrap() > 0);
+    assert_eq!(status["orchestrator_has_quota"], true);
+    assert_eq!(status["options"], json!(["wait", "continue_solo", "switch_model"]));
+
+    // "Continuar solo con el Orquestador": same orch-worker model routed through orchestrator targets.
+    let solo_hdrs = [
+        ("x-arccode-session", "s10"),
+        ("x-arccode-subtask", "escribir tests"),
+        ("x-arccode-orch-solo", "1"),
+    ];
+    let (s, hs, v) = env.chat("orch-worker/team", &solo_hdrs, json!({})).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["choices"][0]["message"]["content"], "orchestrator-answer");
+    assert_eq!(hs.get("x-arccode-masked-api").unwrap().to_str().unwrap(), mask_key("csk-orch-key-111111111"));
+    // The orchestrator itself keeps working while the workers cool down.
+    let (s, _, _) = env.chat("orch/team", &[("x-arccode-session", "s10")], json!({})).await;
+    assert_eq!(s, 200);
+
+    // Per-turn audit.
+    let audit = env.get_json("/api/v1/audit?session=s10").await;
+    let entries = audit["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    let failed = entries.iter().find(|e| e["status"] == "rate_limited").unwrap();
+    assert_eq!(failed["role"], "worker");
+    assert_eq!(failed["subtask"], "escribir tests");
+    assert_eq!(failed["orch_id"], "team");
+    let solo = entries.iter().find(|e| e["role"] == "worker_solo").unwrap();
+    assert_eq!(solo["status"], "ok");
+    assert_eq!(solo["masked_api"], mask_key("csk-orch-key-111111111"));
+    assert_eq!(solo["prompt_tokens"], 7);
+    assert_eq!(solo["model"], "llama");
+    assert!(solo["timestamp_ms"].as_i64().unwrap() > 0);
+    assert!(solo.get("latency_ms").is_some());
+    let orch_entry = entries.iter().find(|e| e["role"] == "orchestrator").unwrap();
+    assert_eq!(orch_entry["session_id"], "s10");
+    assert_eq!(audit["totals"]["requests"], 3);
+    assert_eq!(audit["totals"]["errors"], 1);
+    assert_eq!(env.get_json("/api/v1/audit?session=other").await["entries"].as_array().unwrap().len(), 0);
+    assert!(!audit.to_string().contains("csk-orch-key-111111111"));
+
+    env.cleanup();
+    h.abort();
+}
+
+#[tokio::test]
+async fn mixed_thinking_models_strip_reasoning_params_only_for_non_reasoning_candidates() {
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let s1 = seen.clone();
+    let s2 = seen.clone();
+    let (up, h) = spawn_mock(
+        Router::new()
+            .route(
+                "/google",
+                post(move |Json(body): Json<Value>| {
+                    let s = s1.clone();
+                    async move {
+                        s.lock().unwrap().push(("google".into(), body));
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({ "error": { "code": 429, "message": "quota" } })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/cerebras",
+                post(move |Json(body): Json<Value>| {
+                    let s = s2.clone();
+                    async move {
+                        s.lock().unwrap().push(("cerebras".into(), body));
+                        Json(ok_chat_json("standard-answer"))
+                    }
+                }),
+            ),
+    )
+    .await;
+    let mut o = BTreeMap::new();
+    o.insert("google".to_owned(), ov(None, Some(format!("http://{up}/google"))));
+    o.insert("cerebras".to_owned(), ov(None, Some(format!("http://{up}/cerebras"))));
+    let env = make_env("thinking", o).await;
+    let gk = env.add_key("google", "AIzaSyMixedThinkingKey1234567890").await;
+    let ck = env.add_key("cerebras", "csk-mixed-thinking-key-1234").await;
+    env.set_models("google", &gk, vec![pm("gemini-think", Some(1_000_000), true)]);
+    env.set_models("cerebras", &ck, vec![pm("llama-plain", Some(128_000), false)]);
+    let (s, _) = env
+        .post_json(
+            "/api/v1/combos",
+            json!({ "id": "mix", "name": "Mix", "models": ["google/gemini-think", "cerebras/llama-plain"] }),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    let (s, hs, v) = env
+        .chat(
+            "combo/mix",
+            &[],
+            json!({
+                "reasoning_effort": "high",
+                "reasoning": { "effort": "high" },
+                "thinking": { "type": "enabled", "budget_tokens": 2048 },
+                "extra_body": { "thinking": { "type": "enabled" }, "keep_me": 1 }
+            }),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(hs.get("x-arccode-provider").unwrap(), "cerebras");
+    assert_eq!(hs.get("x-arccode-model-fallbacks").unwrap(), "1");
+    assert_eq!(v["choices"][0]["message"]["content"], "standard-answer");
+
+    let calls = seen.lock().unwrap().clone();
+    let google = calls.iter().find(|(p, _)| p == "google").unwrap();
+    assert_eq!(google.1["reasoning_effort"], "high", "reasoning model keeps thinking params");
+    assert!(google.1.get("thinking").is_some());
+    assert!(google.1["extra_body"].get("thinking").is_some());
+    let cerebras = calls.iter().find(|(p, _)| p == "cerebras").unwrap();
+    for field in ["reasoning_effort", "reasoning", "thinking"] {
+        assert!(cerebras.1.get(field).is_none(), "{field} must be stripped for standard models");
+    }
+    assert!(cerebras.1["extra_body"].get("thinking").is_none());
+    assert_eq!(cerebras.1["extra_body"]["keep_me"], 1);
+    env.cleanup();
+    h.abort();
+}
+
+#[test]
+fn strip_reasoning_params_drops_empty_extra_body_and_scanner_reads_split_usage() {
+    let mut p = json!({ "model": "m", "reasoning_effort": "low", "extra_body": { "thinking": {} } });
+    crate::revolver::strip_reasoning_params(&mut p);
+    assert_eq!(p, json!({ "model": "m" }));
+
+    let mut sc = crate::revolver::StreamUsageScanner::default();
+    sc.feed(b"data: {\"choices\":[{\"delta\":{}}]}\n\ndata: {\"usa");
+    assert!(!sc.seen);
+    sc.feed(b"ge\":{\"prompt_tokens\":12,\"completion_tokens\":34}}\n\ndata: [DONE]");
+    sc.finish();
+    assert!(sc.seen);
+    assert_eq!((sc.prompt, sc.completion), (12, 34));
+}
+
+#[tokio::test]
+async fn context_window_validation_skips_small_models_or_returns_409() {
+    let (up, h) = spawn_mock(
+        Router::new()
+            .route("/small", post(|| async { Json(ok_chat_json("from-small")) }))
+            .route("/big", post(|| async { Json(ok_chat_json("from-big")) })),
+    )
+    .await;
+    let mut o = BTreeMap::new();
+    o.insert("cerebras".to_owned(), ov(None, Some(format!("http://{up}/small"))));
+    o.insert("google".to_owned(), ov(None, Some(format!("http://{up}/big"))));
+    let env = make_env("context", o).await;
+    let ck = env.add_key("cerebras", "csk-context-key-0123456789").await;
+    let gk = env.add_key("google", "AIzaSyContextKey0123456789012").await;
+    env.set_models("cerebras", &ck, vec![pm("tiny", Some(1_000), false)]);
+    env.set_models("google", &gk, vec![pm("huge", Some(200_000), false)]);
+    env.post_json(
+        "/api/v1/combos",
+        json!({ "id": "both", "name": "Both", "models": ["cerebras/tiny", "google/huge"] }),
+    )
+    .await;
+    env.post_json(
+        "/api/v1/combos",
+        json!({ "id": "only-tiny", "name": "OnlyTiny", "models": ["cerebras/tiny"] }),
+    )
+    .await;
+    let big_prompt = json!({ "messages": [{ "role": "user", "content": "x".repeat(8_000) }] });
+
+    // The tiny model is skipped, the big one answers.
+    let (s, hs, v) = env.chat("combo/both", &[], big_prompt.clone()).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["choices"][0]["message"]["content"], "from-big");
+    assert_eq!(hs.get("x-arccode-context-skipped").unwrap(), "1");
+
+    // Nothing fits -> 409 context_window_too_small.
+    let (s, _, v) = env.chat("combo/only-tiny", &[], big_prompt.clone()).await;
+    assert_eq!(s, 409);
+    assert_eq!(v["error"]["code"], "context_window_too_small");
+    assert!(v["error"]["required_tokens"].as_u64().unwrap() >= 2_000);
+    assert_eq!(v["error"]["max_context"], 1_000);
+
+    // An explicit token count header overrides the estimate.
+    let (s, _, v) = env
+        .chat("combo/only-tiny", &[("x-arccode-prompt-tokens", "10")], big_prompt)
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["choices"][0]["message"]["content"], "from-small");
+
+    // Small prompts are unaffected.
+    let (s, _, _) = env.chat("combo/only-tiny", &[], json!({})).await;
+    assert_eq!(s, 200);
+    let st = env.app.state.read().unwrap();
+    assert!(st.audit.iter().any(|e| e.status == "context_window_too_small" && e.http_status == 409));
+    drop(st);
+    env.cleanup();
+    h.abort();
+}

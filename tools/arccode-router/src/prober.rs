@@ -107,7 +107,22 @@ fn limiter_for_provider(spec: &'static ProviderSpec) -> Arc<ProviderProbeLimiter
         .clone()
 }
 
-fn should_enforce_pace(spec: &ProviderSpec, overrides: &EndpointOverrides) -> bool {
+pub const OFFLINE_MARK: &str = "[offline] ";
+
+pub fn is_offline_error(msg: &str) -> bool {
+    msg.starts_with(OFFLINE_MARK)
+}
+
+/// True when a catalog error means the key itself was rejected (401/403, or Google's 400 invalid key).
+pub fn is_auth_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("api key not valid")
+        || lower.contains("api_key_invalid")
+}
+
+pub(crate) fn should_enforce_pace(spec: &ProviderSpec, overrides: &EndpointOverrides) -> bool {
     if std::env::var("ARCCODE_TEST_ENFORCE_PACE").as_deref() == Ok("1") {
         return true;
     }
@@ -201,7 +216,12 @@ pub async fn fetch_provider_models(
     let resp = req
         .send()
         .await
-        .map_err(|e| redactor.redact(&format!("Error consultando modelos de {}: {e}", spec.display_name)))?;
+        .map_err(|e| {
+            redactor.redact(&format!(
+                "{OFFLINE_MARK}Sin conexion con {} al listar modelos: {e}",
+                spec.display_name
+            ))
+        })?;
     let status = resp.status();
     let text = resp
         .text()

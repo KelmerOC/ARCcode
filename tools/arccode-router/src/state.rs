@@ -66,7 +66,37 @@ pub struct KeyRecord {
     pub last_error: Option<String>,
     #[serde(default)]
     pub models: Vec<ProbedModel>,
+    /// Explicit per-API model selection (model ids chosen by the user for this key).
+    #[serde(default)]
+    pub selected_models: BTreeSet<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Virtual key id used for the keyless local Ollama provider (no Credential Manager entry).
+pub const LOCAL_OLLAMA_KEY_ID: &str = "local-ollama";
+
+impl KeyRecord {
+    /// Virtual local keys have no Credential Manager entry.
+    pub fn is_virtual(&self) -> bool {
+        self.credential_target.is_empty()
+    }
+
+    pub fn new_local_virtual() -> Self {
+        Self {
+            key_id: LOCAL_OLLAMA_KEY_ID.to_owned(),
+            label: "Local (Ollama)".to_owned(),
+            fingerprint: "local".to_owned(),
+            credential_target: String::new(),
+            enabled: true,
+            status: KeyStatus::Active,
+            cooldown_until_ms: None,
+            consecutive_429s: 0,
+            last_error: None,
+            models: Vec::new(),
+            selected_models: BTreeSet::new(),
+            created_at: Utc::now(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -81,6 +111,9 @@ pub struct ProviderState {
     pub active_index: usize,
     pub last_refreshed_at: Option<DateTime<Utc>>,
     pub catalog_error: Option<String>,
+    /// True when the last catalog refresh failed because the endpoint was unreachable.
+    #[serde(default)]
+    pub catalog_offline: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,16 +143,91 @@ impl Default for ThinkingLevel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Target of a combo/orchestrator slot: `<provider>/<model>` optionally pinned to one API key.
+/// Deserializes from legacy `"provider/model"` strings, legacy `{provider, model}` objects and
+/// the new `{provider, key_id?, model_id}` objects. Serializes with both `model` and `model_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelTarget {
     pub provider: String,
     pub model: String,
+    pub key_id: Option<String>,
+}
+
+pub type TargetRef = ModelTarget;
+
+#[derive(Serialize)]
+struct ModelTargetOut<'a> {
+    provider: &'a str,
+    model: &'a str,
+    model_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_id: Option<&'a str>,
+}
+
+impl Serialize for ModelTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ModelTargetOut {
+            provider: &self.provider,
+            model: &self.model,
+            model_id: &self.model,
+            key_id: self.key_id.as_deref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawModelTarget {
+    Str(String),
+    Obj {
+        provider: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        model_id: Option<String>,
+        #[serde(default)]
+        key_id: Option<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for ModelTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match RawModelTarget::deserialize(deserializer)? {
+            RawModelTarget::Str(s) => ModelTarget::parse(&s).map_err(serde::de::Error::custom),
+            RawModelTarget::Obj {
+                provider,
+                model,
+                model_id,
+                key_id,
+            } => {
+                let model = model
+                    .or(model_id)
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty())
+                    .ok_or_else(|| serde::de::Error::custom("Modelo vacio en target."))?;
+                Ok(ModelTarget {
+                    provider: crate::providers::normalize_provider_id(&provider),
+                    model,
+                    key_id: key_id.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()),
+                })
+            }
+        }
+    }
 }
 
 impl ModelTarget {
     #[allow(dead_code)]
     pub fn canonical(&self) -> String {
         format!("{}/{}", self.provider, self.model)
+    }
+
+    pub fn new(provider: &str, model: &str, key_id: Option<&str>) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            key_id: key_id.map(str::to_owned),
+        }
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -138,6 +246,7 @@ impl ModelTarget {
         Ok(Self {
             provider: norm_prov,
             model: model.to_owned(),
+            key_id: None,
         })
     }
 }
@@ -153,6 +262,64 @@ pub struct ComboConfig {
     #[serde(default)]
     pub thinking: ThinkingLevel,
     pub updated_at: DateTime<Utc>,
+}
+
+fn default_combo_updated() -> DateTime<Utc> {
+    Utc::now()
+}
+
+/// Orchestrator entity: a pool of orchestrator targets and a pool of worker targets.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OrchestratorConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub orchestrators: Vec<TargetRef>,
+    #[serde(default)]
+    pub workers: Vec<TargetRef>,
+    #[serde(default)]
+    pub allow_shared_key: bool,
+    #[serde(default)]
+    pub thinking: Option<ThinkingLevel>,
+    #[serde(default = "default_combo_updated")]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One routed turn (or sub-task call) recorded for per-turn auditing.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TurnAuditEntry {
+    pub id: String,
+    pub session_id: Option<String>,
+    pub subtask: Option<String>,
+    pub orch_id: Option<String>,
+    /// direct | combo | orchestrator | worker | worker_solo
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub key_id: Option<String>,
+    pub masked_api: String,
+    pub latency_ms: u64,
+    pub queued_ms: u64,
+    /// ok | error | rate_limited | context_window_too_small | missing_api
+    pub status: String,
+    pub http_status: u16,
+    pub rotations: u64,
+    pub model_fallbacks: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub timestamp_ms: i64,
+}
+
+pub const MAX_AUDIT_ENTRIES: usize = 500;
+
+pub fn push_audit(state: &mut RouterState, entry: TurnAuditEntry) {
+    state.audit.push(entry);
+    if state.audit.len() > MAX_AUDIT_ENTRIES {
+        let excess = state.audit.len() - MAX_AUDIT_ENTRIES;
+        state.audit.drain(0..excess);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -190,6 +357,10 @@ pub struct RouterState {
     pub combos: Vec<ComboConfig>,
     #[serde(default)]
     pub usage: UsageTotals,
+    #[serde(default)]
+    pub orchestrators: Vec<OrchestratorConfig>,
+    #[serde(default)]
+    pub audit: Vec<TurnAuditEntry>,
 }
 
 fn default_version() -> u32 {
@@ -204,6 +375,8 @@ impl Default for RouterState {
             favorites: BTreeSet::new(),
             combos: Vec::new(),
             usage: UsageTotals::default(),
+            orchestrators: Vec::new(),
+            audit: Vec::new(),
         }
     }
 }
