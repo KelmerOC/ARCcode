@@ -18,3 +18,11 @@ Desktop.ini
 upstream/
 dist/
 tools/*/target/
+
+# Secrets & temp verification
+.env
+*.key
+*.pem
+state.json
+auth.json
+verify-arccode-live.ps1
